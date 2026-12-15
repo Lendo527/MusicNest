@@ -1,0 +1,806 @@
+"""音乐库（扫描 / 列表 / 收藏 / 封面 / 转码 / 元数据）（P2-10 从 app/main.py 拆分，逻辑未改动）。"""
+
+from fastapi import APIRouter, Request
+from pathlib import Path
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+import asyncio
+import contextlib
+import hashlib
+import httpx
+import os
+import time
+
+import app.core as core
+from app.core import (
+    KUWO_HEADERS,
+    TRANSCODE_CACHE_DIR,
+    _ALLOWED_AUDIO_EXTS,
+    _alarm_tasks,
+    _apply_metadata_sync,
+    _batch_remove_files,
+    _cleanup_cover_cache,
+    _cleanup_dir_after_index_delete,
+    _create_background_task,
+    _delete_song_by_filepath,
+    _ensure_transcode_cached,
+    _fix_play_state_after_delete,
+    _get_proxy_client,
+    _is_allowed_proxy_host,
+    _is_safe_path,
+    _is_token_invalid_cached,
+    _online_urls,
+    _serve_cover_from_dir,
+    _songs_with_index,
+    _transcode_status,
+    config,
+    get_favorite_filepaths,
+    get_history_filepaths,
+    logger,
+    play_state,
+    scanner,
+    search_by_keyword,
+    toggle_favorite,
+)
+
+
+router = APIRouter()
+
+
+@router.post("/api/search")
+async def api_search(body: dict) -> dict:
+    """搜索歌曲"""
+    keyword = body.get("keyword", "")
+    if not keyword:
+        return {"code": 400, "msg": "缺少keyword", "data": None}
+
+    local_results = await asyncio.to_thread(scanner.search, keyword)
+    if local_results:
+        return {
+            "code": 0,
+            "msg": "success",
+            "data": {
+                "source": "local",
+                "results": local_results[:10],
+            },
+        }
+
+    # F1: 启用聚合搜索时用多音源，否则单源
+    if config.get("aggregate_search_enabled", True):
+        from app.search.aggregate import aggregate_search_by_keyword
+        return await aggregate_search_by_keyword(keyword)
+    return await search_by_keyword(keyword)
+
+
+@router.get("/api/music/scan")
+async def api_music_scan() -> dict:
+    """手动扫描 NAS 音乐库（P1-10: 改为后台任务，立即返回，前端轮询进度）"""
+    if scanner.get_scan_progress().get("running"):
+        return {"code": 0, "data": {"started": False, "running": True,
+                                    "progress": scanner.get_scan_progress()}}
+
+    async def _do_scan():
+        try:
+            songs = await scanner.scan()
+            stats = scanner.get_stats()
+            logger.info(f"音乐库扫描完成: {stats['total_songs']} 首歌曲 (本次索引 {len(songs)})")
+        except Exception as e:
+            logger.error(f"音乐库扫描失败: {e}", exc_info=True)
+
+    _create_background_task(_do_scan(), "manual_scan")
+    return {"code": 0, "data": {"started": True, "running": True,
+                                "progress": scanner.get_scan_progress()}}
+
+
+@router.get("/api/music/scan/progress")
+async def api_music_scan_progress() -> dict:
+    """P1-10: 扫描进度与差异摘要（已处理/总数/当前文件/新增/移除/失败）"""
+    return {"code": 0, "data": scanner.get_scan_progress()}
+
+
+@router.get("/api/music/stats")
+async def api_music_stats() -> dict:
+    """音乐库统计"""
+    stats = scanner.get_stats()
+    return {"code": 0, "data": stats}
+
+
+@router.get("/api/stats/dashboard")
+async def api_stats_dashboard() -> dict:
+    """综合统计仪表板
+
+    返回音乐库、下载队列、播放状态、系统运行状态等综合信息。
+    """
+    import os
+    import shutil
+    import time as _time
+
+    # 音乐库统计
+    library_stats = scanner.get_stats()
+
+    # 下载队列统计
+    download_stats = {"waiting": 0, "loading": 0, "done": 0, "error": 0}
+    try:
+        from app.download.tracker import get_tasks
+        all_tasks = await get_tasks(limit=10000)
+        for t in all_tasks:
+            status = t.status if hasattr(t, "status") else "unknown"
+            if status in download_stats:
+                download_stats[status] += 1
+    except Exception as e:
+        logger.debug(f"[Stats] 下载统计失败: {e}")
+
+    # 播放状态
+    play_info = {
+        "is_playing": play_state.is_playing,
+        "current_song": play_state.current_song(),
+        "device_id": play_state.device_id,
+        "playlist_size": len(play_state.playlist),
+        "mode": play_state.mode.value if hasattr(play_state.mode, "value") else str(play_state.mode),
+    }
+
+    # 定时器状态
+    timer_info = {
+        "active": core._sleep_timer_task is not None and not core._sleep_timer_task.done(),
+        "remaining_seconds": core._sleep_timer_remaining,
+        "mode": core._sleep_timer_mode,
+    }
+
+    # 系统状态
+    system_info = {
+        "uptime_seconds": int(_time.time() - core._app_start_time) if core._app_start_time else 0,
+        "disk_free_gb": 0,
+        "miot_configured": config.is_miot_configured(),
+        "miot_token_valid": not _is_token_invalid_cached(),
+    }
+    try:
+        # NAS 挂载上的 disk_usage 是同步系统调用，放入线程避免阻塞事件循环
+        disk = await asyncio.to_thread(shutil.disk_usage, "/music")
+        system_info["disk_free_gb"] = round(disk.free / (1024 ** 3), 2)
+        system_info["disk_total_gb"] = round(disk.total / (1024 ** 3), 2)
+    except Exception:
+        pass
+
+    # 闹钟数量
+    alarm_count = len(_alarm_tasks)
+
+    return {
+        "code": 0,
+        "data": {
+            "library": library_stats,
+            "downloads": download_stats,
+            "player": play_info,
+            "timer": timer_info,
+            "system": system_info,
+            "alarms_active": alarm_count,
+        }
+    }
+
+
+@router.get("/api/music/songs")
+async def api_music_songs(limit: int = 500, offset: int = 0) -> dict:
+    """获取歌曲列表（服务端分页）
+
+    H-5: 上限从 1000 放宽到 20000，并在响应中回传 limit/offset/returned/truncated，
+    前端可据此判断是否还有未加载的歌曲；L-5: offset 为负时归零而不是返回空列表。
+    """
+    limit = min(max(limit, 1), 20000)
+    offset = max(offset, 0)
+    songs = scanner.get_songs(limit=limit, offset=offset)
+    stats = scanner.get_stats()
+    total = stats["total_songs"]
+    return {
+        "code": 0,
+        "data": {
+            "songs": songs,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "returned": len(songs),
+            "truncated": offset + len(songs) < total,
+        },
+    }
+
+
+@router.get("/api/music/favorites/ids")
+async def api_music_favorites_ids() -> dict:
+    """P1-7: 仅返回收藏文件路径，供列表页标记爱心（比返回完整歌曲轻量）"""
+    paths = await get_favorite_filepaths()
+    return {"code": 0, "data": {"paths": paths}}
+
+
+@router.get("/api/music/favorites")
+async def api_music_favorites() -> dict:
+    """获取收藏列表"""
+    paths = await get_favorite_filepaths()
+    songs = await asyncio.to_thread(_songs_with_index, paths)
+    return {"code": 0, "data": {"songs": songs, "total": len(songs)}}
+
+
+@router.post("/api/music/favorite")
+async def api_music_favorite(body: dict) -> dict:
+    """切换歌曲收藏状态 {filepath, favorite?}"""
+    filepath = body.get("filepath", "")
+    if not filepath or not isinstance(filepath, str):
+        return {"code": 1, "msg": "缺少 filepath"}
+    if not _is_safe_path(filepath):
+        return {"code": 1, "msg": "非法路径"}
+    new_state = await toggle_favorite(filepath)
+    return {"code": 0, "data": {"favorite": new_state}}
+
+
+@router.get("/api/music/history")
+async def api_music_history(limit: int = 100) -> dict:
+    """获取最近播放（按最近一次播放时间倒序、去重）"""
+    limit = min(max(limit, 1), 500)
+    paths = await get_history_filepaths(limit)
+    songs = await asyncio.to_thread(_songs_with_index, paths)
+    for s in songs:
+        s["favorite"] = False
+    return {"code": 0, "data": {"songs": songs, "total": len(songs)}}
+
+
+@router.get("/api/music/suspects")
+async def api_music_suspects(limit: int = 200) -> dict:
+    """P2-3: 列出疑似脏 tag（缺歌手/缺专辑/乱码），供用户逐条修正
+
+    判定规则保守：仅标记明显异常的条目，避免把正常中文当乱码。
+    """
+    limit = min(max(limit, 1), 2000)
+    snapshot = await asyncio.to_thread(scanner.iter_songs)
+    suspects = []
+    for idx, s in enumerate(snapshot):
+        artist = str(s.get("artist") or "")
+        album = str(s.get("album") or "")
+        title = str(s.get("title") or "")
+        reasons = []
+        if not artist or artist in ("未知歌手", "Unknown Artist"):
+            reasons.append("缺歌手")
+        if not album or album in ("未知专辑", "Unknown Album"):
+            reasons.append("缺专辑")
+        if "\ufffd" in (artist + album + title):
+            reasons.append("乱码")
+        if reasons:
+            item = dict(s)
+            item["_idx"] = idx
+            item["suspect_reason"] = "、".join(reasons)
+            suspects.append(item)
+            if len(suspects) >= limit:
+                break
+    return {"code": 0, "data": {"songs": suspects, "total": len(suspects)}}
+
+
+@router.get("/api/music/recent")
+async def api_music_recent(limit: int = 100) -> dict:
+    """获取最近添加（按文件 mtime 倒序）"""
+    limit = min(max(limit, 1), 1000)
+    snapshot = await asyncio.to_thread(scanner.iter_songs)
+    indexed = list(enumerate(snapshot))
+    indexed.sort(key=lambda x: x[1].get("mtime", 0) or 0, reverse=True)
+    songs = []
+    for idx, s in indexed[:limit]:
+        s = dict(s)
+        s["_idx"] = idx
+        songs.append(s)
+    return {"code": 0, "data": {"songs": songs, "total": len(songs)}}
+
+
+@router.get("/api/music/transcode/status/{song_index}")
+async def api_music_transcode_status(song_index: int) -> JSONResponse:
+    """查询指定歌曲的转码状态（供前端展示转码进度）"""
+    songs = scanner.get_songs(limit=1, offset=song_index)
+    if not songs:
+        return JSONResponse({"code": 1, "msg": "歌曲不存在"}, status_code=404)
+    filepath = songs[0].get("filepath", "")
+
+    # 不需要转码的文件直接返回 not_required
+    if filepath.lower().endswith('.mp3'):
+        return JSONResponse({"code": 0, "data": {"status": "not_required"}})
+
+    file_hash = hashlib.md5(filepath.encode()).hexdigest()[:16]
+    tmp_path = TRANSCODE_CACHE_DIR / f"{file_hash}_v2.mp3"
+
+    # 缓存文件存在 = 已完成（即使状态字典被清理过）
+    if os.path.isfile(tmp_path):
+        return JSONResponse({"code": 0, "data": {
+            "status": "done",
+            "size": os.path.getsize(tmp_path),
+        }})
+
+    # 查状态字典
+    st = _transcode_status.get(file_hash)
+    if st:
+        return JSONResponse({"code": 0, "data": {
+            "status": st["status"],
+            "elapsed": (time.time() - st.get("started_at", 0)) if st["status"] == "transcoding" else 0,
+        }})
+
+    # 未开始
+    return JSONResponse({"code": 0, "data": {"status": "not_started"}})
+
+
+@router.get("/api/music/play/{song_index}")
+async def api_music_play(song_index: int, request: Request) -> Response:
+    """播放指定索引的歌曲（返回音频流）"""
+    songs = scanner.get_songs(limit=1, offset=song_index)
+    if not songs:
+        return JSONResponse({"code": 1, "msg": "歌曲不存在"}, status_code=404)
+    song = songs[0]
+    filepath = song.get("filepath", "")
+    if not filepath or not os.path.isfile(filepath):
+        return JSONResponse({"code": 1, "msg": "文件不存在"}, status_code=404)
+
+    # MIME 类型自动检测
+    _MIME_MAP = {'.mp3': 'audio/mpeg', '.flac': 'audio/flac', '.wav': 'audio/wav',
+                 '.ogg': 'audio/ogg', '.m4a': 'audio/mp4', '.aac': 'audio/aac',
+                 '.wma': 'audio/x-ms-wma'}
+    ext = os.path.splitext(filepath)[1].lower()
+    mime = _MIME_MAP.get(ext, 'audio/mpeg')
+
+    # 根据请求参数决定是否转码 MP3（针对仅支持 MP3 的 音箱）
+    transcode = request.query_params.get("transcode", "0") == "1"
+    if transcode and not filepath.lower().endswith('.mp3'):
+        # 预转码到缓存文件 + FileResponse 返回
+        # 原因：L05C 音箱不支持无 Content-Length 的流式响应（5-7秒断开重连），
+        # 边转边播会导致音箱反复重连，每次重连又启动新转码，恶性循环。
+        # 必须用 FileResponse（带 Content-Length + Range 支持）。
+        # 首次转码需5-8秒，但播放不会中断；后续缓存命中秒开。
+        await _ensure_transcode_cached(filepath)
+        file_hash = hashlib.md5(filepath.encode()).hexdigest()[:16]
+        tmp_path = TRANSCODE_CACHE_DIR / f"{file_hash}_v2.mp3"
+
+        if not os.path.isfile(tmp_path):
+            # 转码失败（_ensure_transcode_cached 已记录日志）
+            return JSONResponse({"code": 1, "msg": "转码失败"}, status_code=500)
+
+        return FileResponse(str(tmp_path), media_type="audio/mpeg",
+                            filename=os.path.basename(tmp_path))
+
+    return FileResponse(filepath, media_type=mime, filename=os.path.basename(filepath))
+
+
+@router.get("/api/music/proxy/{url_hash}")
+async def api_music_proxy(url_hash: str) -> Response:
+    """代理在线音频流（带上正确 header 拉取 KUWO），流式传输避免 OOM
+
+    O9: _online_urls 现在存储 (url, timestamp) tuple，TTL 6 小时。
+    """
+    cached = _online_urls.get(url_hash)
+    if not cached:
+        return JSONResponse({"code": 1, "msg": "URL not found"}, status_code=404)
+    # O9: TTL 校验 — 超过 6 小时的 URL 视为过期
+    kuwo_url, created_ts = cached
+    if time.time() - created_ts > 6 * 3600:
+        _online_urls.pop(url_hash, None)
+        return JSONResponse({"code": 1, "msg": "URL expired"}, status_code=410)
+    # 更新访问时间，避免 LRU 驱逐正在播放的 URL
+    _online_urls.move_to_end(url_hash)
+
+    # SSRF 纵深防御：代理目标 URL 域名必须在已知音源 CDN 白名单内
+    # （重定向由 _validate_proxy_request_hook 逐跳校验）
+    if not _is_allowed_proxy_host(kuwo_url):
+        logger.warning(f"[API] /api/music/proxy 拒绝非白名单域名: {kuwo_url[:100]}")
+        return JSONResponse({"code": 1, "msg": "代理目标域名不在白名单"}, status_code=403)
+
+    # 使用共享客户端复用连接池（不在请求结束时关闭）
+    client = await _get_proxy_client()
+    try:
+        req = client.build_request("GET", kuwo_url, headers=KUWO_HEADERS)
+        resp = await client.send(req, follow_redirects=True)
+        if resp.status_code != 200:
+            await resp.aclose()
+            return JSONResponse({"code": 1, "msg": f"KUWO返回{resp.status_code}"}, status_code=502)
+
+        media_type = resp.headers.get("content-type", "audio/mpeg")
+
+        async def _stream_and_close():
+            try:
+                async for chunk in resp.aiter_bytes():
+                    yield chunk
+            finally:
+                await resp.aclose()
+
+        return StreamingResponse(_stream_and_close(), media_type=media_type)
+    except Exception as e:
+        logger.error(f"[API] /api/music/proxy 代理音频流失败: {e}", exc_info=True)
+        if "resp" in locals() and resp is not None:
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
+        return JSONResponse({"code": 1, "msg": str(e)}, status_code=502)
+
+
+@router.get("/api/music/preview")
+async def api_music_preview(request: Request, url: str = "") -> Response:
+    """P1-1: 在线歌曲试听（浏览器直接播放，不占用音箱）
+
+    与 /api/music/proxy 相同的域名白名单 + 逐跳校验，支持 Range 以便拖动进度。
+    """
+    if not url or not _is_allowed_proxy_host(url):
+        return JSONResponse({"code": 1, "msg": "试听 URL 不在白名单"}, status_code=403)
+    headers = dict(KUWO_HEADERS)
+    range_header = request.headers.get("range")
+    if range_header:
+        headers["Range"] = range_header
+    client = await _get_proxy_client()
+    resp = None
+    try:
+        req = client.build_request("GET", url, headers=headers)
+        resp = await client.send(req, stream=True)
+        if resp.status_code not in (200, 206):
+            await resp.aclose()
+            return JSONResponse({"code": 1, "msg": f"音源返回{resp.status_code}"}, status_code=502)
+
+        media_type = resp.headers.get("content-type", "audio/mpeg")
+        passthrough = {}
+        for h in ("content-range", "accept-ranges", "content-length"):
+            if h in resp.headers:
+                passthrough[h] = resp.headers[h]
+
+        async def _stream_and_close():
+            try:
+                async for chunk in resp.aiter_bytes():
+                    yield chunk
+            finally:
+                await resp.aclose()
+
+        return StreamingResponse(
+            _stream_and_close(), status_code=resp.status_code,
+            media_type=media_type, headers=passthrough,
+        )
+    except Exception as e:
+        if resp is not None:
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
+        logger.error(f"[API] /api/music/preview 试听失败: {e}", exc_info=True)
+        return JSONResponse({"code": 1, "msg": str(e)}, status_code=502)
+
+
+@router.get("/api/music/preview/resolve")
+async def api_music_preview_resolve(source: str = "", music_id: str = "") -> dict:
+    """P1-1: 解析在线歌曲的试听地址（返回后由 /api/music/preview 代理播放）"""
+    if not source or not music_id:
+        return {"code": 1, "msg": "缺少 source 或 music_id"}
+    try:
+        if source == "kuwo":
+            from app.search.kuwo import _get_music_formats
+            formats = await _get_music_formats(music_id)
+            for fmt in formats:
+                if fmt.url:
+                    return {"code": 0, "data": {"url": fmt.url, "format": fmt.type}}
+            return {"code": 1, "msg": "未获取到试听地址"}
+        elif source == "netease":
+            from app.search.netease import get_download_url
+            cookie = (config.get("netease", {}) or {}).get("cookie", "")
+            url = await get_download_url(music_id, br=320000, cookie=cookie)
+            if url:
+                return {"code": 0, "data": {"url": url, "format": "mp3"}}
+            return {"code": 1, "msg": "未获取到试听地址（可能需要配置 Cookie）"}
+        return {"code": 1, "msg": f"不支持的音源: {source}"}
+    except Exception as e:
+        logger.warning(f"[Preview] 解析试听地址失败: {e}")
+        return {"code": 1, "msg": f"解析失败: {e}"}
+
+
+@router.get("/api/music/cover/{song_index}")
+async def api_music_cover(song_index: int) -> Response:
+    """获取歌曲封面图片（无封面时返回默认黑胶唱片图）"""
+    songs = scanner.get_songs(limit=1, offset=song_index)
+    if not songs:
+        return Response(status_code=404)
+    filepath = songs[0].get("filepath", "")
+    if not filepath or not os.path.isfile(filepath):
+        return Response(status_code=404)
+
+    cache_dir = Path("/tmp/musicnest_cover")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    # 缓存大小控制：超过上限时清理最老的封面（避免大曲库场景下无限增长）
+    # 节流 + 放入线程：glob+stat 遍历数千缓存文件是同步 IO，
+    # 封面是高频接口，每次请求都同步执行会阻塞事件循环
+    now = time.time()
+    if now - core._last_cover_cleanup_at > 60.0:
+        core._last_cover_cleanup_at = now
+        await asyncio.to_thread(_cleanup_cover_cache, cache_dir)
+    cache_key = hashlib.md5(filepath.encode()).hexdigest()
+    cache_path = cache_dir / f"{cache_key}.jpg"
+
+    if not cache_path.exists():
+        # 提取到唯一临时文件后原子替换：多个请求并发提取同一封面时，
+        # 直接 -y 写最终路径会出现一个请求读到另一 ffmpeg 写了一半的图片
+        tmp_cover = cache_dir / f"{cache_key}.{os.getpid()}.{int(time.time() * 1000)}.part"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-i", filepath, "-an", "-vcodec", "mjpeg",
+                 "-vframes", "1", "-y", str(tmp_cover),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                # 超时必须 kill 子进程，否则 ffmpeg 成为孤儿进程占用资源
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+                logger.warning(f"[Cover] ffmpeg 提取封面超时: {filepath}")
+                with contextlib.suppress(OSError):
+                    tmp_cover.unlink(missing_ok=True)
+                default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
+                if os.path.isfile(default_svg):
+                    return FileResponse(default_svg, media_type="image/svg+xml")
+                return Response(status_code=404)
+            if proc.returncode != 0 or not tmp_cover.exists():
+                # 无封面 → 返回默认黑胶唱片图
+                with contextlib.suppress(OSError):
+                    tmp_cover.unlink(missing_ok=True)
+                default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
+                if os.path.isfile(default_svg):
+                    return FileResponse(default_svg, media_type="image/svg+xml")
+                return Response(status_code=404)
+            os.replace(tmp_cover, cache_path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_cover.unlink(missing_ok=True)
+            default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
+            if os.path.isfile(default_svg):
+                return FileResponse(default_svg, media_type="image/svg+xml")
+            return Response(status_code=404)
+
+    return FileResponse(str(cache_path), media_type="image/jpeg")
+
+
+@router.get("/api/music/artist_cover")
+async def api_music_artist_cover(artist: str = "") -> Response:
+    """获取歌手封面图片（优先 artist.jpg/png，其次 cover.jpg/png）"""
+    if not artist:
+        return Response(status_code=404)
+    music_path = config.get("music_path", "/music")
+    artist_dir = Path(music_path) / artist
+    # 安全校验：防止 artist 参数包含 ../ 造成路径遍历
+    if not _is_safe_path(str(artist_dir)):
+        default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
+        if os.path.isfile(default_svg):
+            return FileResponse(default_svg, media_type="image/svg+xml")
+        return Response(status_code=404)
+    if not artist_dir.exists() or not artist_dir.is_dir():
+        default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
+        if os.path.isfile(default_svg):
+            return FileResponse(default_svg, media_type="image/svg+xml")
+        return Response(status_code=404)
+    # 优先查找 artist.jpg（与扫描器逻辑一致），其次 cover.jpg
+    for prefix in ("artist", "cover"):
+        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+            cover_path = artist_dir / f"{prefix}{ext}"
+            if cover_path.exists():
+                media_type_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                                  ".png": "image/png", ".webp": "image/webp"}
+                return FileResponse(str(cover_path), media_type=media_type_map.get(ext, "image/jpeg"))
+    default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
+    if os.path.isfile(default_svg):
+        return FileResponse(default_svg, media_type="image/svg+xml")
+    return Response(status_code=404)
+
+
+@router.get("/api/music/album_cover")
+async def api_music_album_cover(artist: str = "", album: str = "") -> Response:
+    """获取专辑封面图片（专辑目录下的 cover.jpg/png）"""
+    if not artist or not album:
+        return Response(status_code=404)
+    music_path = config.get("music_path", "/music")
+    album_dir = Path(music_path) / artist / album
+    # 安全校验：防止 artist/album 参数包含 ../ 造成路径遍历
+    if not _is_safe_path(str(album_dir)):
+        default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
+        if os.path.isfile(default_svg):
+            return FileResponse(default_svg, media_type="image/svg+xml")
+        return Response(status_code=404)
+    return _serve_cover_from_dir(album_dir)
+
+
+@router.get("/api/music/artists")
+async def api_music_artists() -> dict:
+    """获取歌手列表（名、歌曲数、封面路径）"""
+    artists: dict[str, dict] = {}
+    for s in scanner.iter_songs():
+        name = s.get("artist", "未知歌手") or "未知歌手"
+        if name not in artists:
+            artists[name] = {"name": name, "song_count": 0, "cover": None}
+        artists[name]["song_count"] += 1
+        if not artists[name]["cover"]:
+            # 尝试从本地取歌手图
+            ap = s.get("artist_path", "")
+            if ap:
+                for ext in [".jpg", ".jpeg", ".png", ".webp"]:
+                    p = os.path.join(ap, f"artist{ext}")
+                    if os.path.isfile(p):
+                        artists[name]["cover"] = p
+                        break
+    return {"code": 0, "data": sorted(artists.values(), key=lambda x: x["name"].lower())}
+
+
+@router.get("/api/music/albums")
+async def api_music_albums() -> dict:
+    """获取专辑列表（名、歌手、歌曲数、封面路径）"""
+    albums: dict[str, dict] = {}
+    for s in scanner.iter_songs():
+        album_name = s.get("album", "未知专辑") or "未知专辑"
+        artist = s.get("artist", "") or ""
+        key = (album_name, artist)
+        if key not in albums:
+            albums[key] = {"name": album_name, "artist": artist, "song_count": 0, "cover": None}
+        albums[key]["song_count"] += 1
+        if not albums[key]["cover"]:
+            ap = s.get("album_path", "")
+            if ap:
+                for ext in [".jpg", ".jpeg", ".png", ".webp"]:
+                    p = os.path.join(ap, f"cover{ext}")
+                    if os.path.isfile(p):
+                        albums[key]["cover"] = p
+                        break
+    return {"code": 0, "data": sorted(albums.values(), key=lambda x: (x["artist"].lower(), x["name"].lower()))}
+
+
+@router.post("/api/music/metadata")
+async def api_music_metadata(body: dict) -> dict:
+    """P2-3: 手动修正歌曲元数据，可选从在线源补齐封面"""
+    filepath = str(body.get("filepath", "") or "")
+    if not filepath or not _is_safe_path(filepath):
+        return {"code": 1, "msg": "非法文件路径"}
+    src = Path(filepath)
+    if not src.is_file() or src.suffix.lower() not in _ALLOWED_AUDIO_EXTS:
+        return {"code": 1, "msg": "文件不存在或不是支持的音频格式"}
+
+    title = str(body.get("title", "") or "").strip()
+    artist = str(body.get("artist", "") or "").strip()
+    album = str(body.get("album", "") or "").strip()
+    if not (title or artist or album):
+        return {"code": 1, "msg": "标题/歌手/专辑至少填写一项"}
+    if any(len(x) > 200 for x in (title, artist, album)):
+        return {"code": 1, "msg": "标签长度不能超过 200 字符"}
+
+    metadata = {"title": title, "artist": artist, "album": album}
+
+    # 封面补齐：从酷我搜索取封面并嵌入（可选）
+    cover_tmp = ""
+    if body.get("fetch_cover"):
+        try:
+            from app.search.kuwo import search as kuwo_search
+            kw = f"{artist} {title}".strip()
+            results = await kuwo_search(kw, limit=1, search_type="song", skip_formats=True)
+            cover_url = results[0].cover if results else ""
+            if cover_url and _is_allowed_proxy_host(cover_url):
+                client = await _get_proxy_client()
+                resp = await client.get(cover_url, timeout=httpx.Timeout(10.0))
+                if resp.status_code == 200 and resp.content:
+                    tmp_dir = Path("/data/tmp_covers")
+                    tmp_dir.mkdir(parents=True, exist_ok=True)
+                    cover_tmp = str(tmp_dir / f"{src.stem[:40]}.jpg")
+                    with open(cover_tmp, "wb") as f:
+                        f.write(resp.content)
+        except Exception as e:
+            logger.warning(f"[Metadata] 在线封面获取失败（继续只改标签）: {e}")
+            cover_tmp = ""
+
+    ok = await asyncio.to_thread(_apply_metadata_sync, str(src), metadata, cover_tmp)
+    if cover_tmp:
+        with contextlib.suppress(OSError):
+            os.remove(cover_tmp)
+    if not ok:
+        return {"code": 1, "msg": "写入标签失败（文件可能损坏或被占用）"}
+
+    # 重新扫描以刷新索引与展示
+    await scanner.scan()
+    song = scanner.get_song_by_filepath(str(src))
+    return {"code": 0, "msg": "已保存", "data": {"song": song} if song else {}}
+
+
+@router.delete("/api/music/song")
+async def api_music_song_delete(request: Request) -> dict:
+    """删除单首歌曲（按 filepath 定位，删文件+歌词），如果歌手目录无音频则删歌手目录"""
+    # M-5: body 非 JSON 时给出明确错误而不是 500
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"code": 1, "msg": "请求体必须是 JSON"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"code": 1, "msg": "请求体必须是 JSON 对象"}, status_code=400)
+    filepath = body.get("filepath", "")
+    # 兼容旧接口：如果没传 filepath 但传了 index，按 index 查找 filepath
+    if not filepath and "index" in body:
+        songs = scanner.get_songs(limit=5000)
+        idx_legacy = body["index"]
+        if 0 <= idx_legacy < len(songs):
+            filepath = songs[idx_legacy].get("filepath", "")
+    return await _delete_song_by_filepath(filepath)
+
+
+@router.post("/api/music/song/{index}/delete")
+async def api_music_song_delete_by_index(index: int) -> dict:
+    """[旧接口] 按 index 删除，内部转调 filepath 删除逻辑"""
+    songs = scanner.get_songs(limit=5000)
+    if index < 0 or index >= len(songs):
+        return {"code": 1, "msg": "歌曲索引越界"}
+    filepath = songs[index].get("filepath", "")
+    if not filepath:
+        return {"code": 1, "msg": "歌曲不存在"}
+    return await _delete_song_by_filepath(filepath)
+
+
+@router.post("/api/music/artist/{artist_name}/delete")
+async def api_music_artist_delete(artist_name: str) -> dict:
+    """删除整个歌手文件夹下的已入索引歌曲（M-9: 不 rmtree 未索引文件）"""
+    from urllib.parse import unquote
+    name = unquote(artist_name)
+    # 校验路径安全性
+    artist_dir_path = os.path.join(config.get("music_path", "/music"), name)
+    if not _is_safe_path(artist_dir_path):
+        return {"code": 1, "msg": "路径不在音乐库范围内，已拒绝删除"}
+    songs = scanner.iter_songs()
+    # 大歌手目录数百文件的逐个 os.remove 是同步 IO，放入线程避免阻塞事件循环秒级
+    files_to_delete = [
+        s.get("filepath", "") for s in songs
+        if s.get("artist") == name and s.get("filepath")
+    ]
+    deleted = await asyncio.to_thread(_batch_remove_files, files_to_delete)
+    # 清理空目录与附属文件（保留未入索引的新文件，避免误删）
+    for s in songs:
+        ap = s.get("artist_path", "")
+        if ap and s.get("artist") == name and os.path.isdir(ap):
+            if _is_safe_path(ap):
+                await asyncio.to_thread(_cleanup_dir_after_index_delete, ap)
+            else:
+                logger.error(f"[API] unsafe artist path: {ap}")
+            break
+    if deleted > 0:
+        await asyncio.to_thread(scanner.remove_artist, name)
+        await _fix_play_state_after_delete()  # 检查当前播放是否被删
+    return {"code": 0, "msg": f"已删除 {deleted} 首歌曲"}
+
+
+@router.post("/api/music/album/{album_name}/{artist_name}/delete")
+async def api_music_album_delete(album_name: str, artist_name: str) -> dict:
+    """删除整个专辑文件夹下的已入索引歌曲（M-9: 不 rmtree 未索引文件）"""
+    from urllib.parse import unquote
+    aname = unquote(album_name)
+    artname = unquote(artist_name)
+    # 校验路径安全性
+    album_dir_path = os.path.join(config.get("music_path", "/music"), artname, aname)
+    if not _is_safe_path(album_dir_path):
+        return {"code": 1, "msg": "路径不在音乐库范围内，已拒绝删除"}
+    album_dir = ""
+    songs = scanner.iter_songs()
+    files_to_delete = []
+    for s in songs:
+        if s.get("album") == aname and s.get("artist") == artname:
+            fp = s.get("filepath", "")
+            ap = s.get("album_path", "")
+            if ap and not album_dir:
+                album_dir = ap
+            if fp:
+                files_to_delete.append(fp)
+    # 逐个 os.remove 是同步 IO，放入线程避免阻塞事件循环
+    deleted = await asyncio.to_thread(_batch_remove_files, files_to_delete)
+    if album_dir and os.path.isdir(album_dir):
+        if _is_safe_path(album_dir):
+            await asyncio.to_thread(_cleanup_dir_after_index_delete, album_dir)
+        else:
+            logger.error(f"[API] unsafe album path: {album_dir}")
+    # 检查歌手目录是否还有音频（仅清理附属文件与空目录，不整目录删除）
+    artist_path = ""
+    for s in songs:
+        if s.get("artist") == artname:
+            artist_path = s.get("artist_path", "")
+            break
+    if artist_path and os.path.isdir(artist_path):
+        if _is_safe_path(artist_path):
+            await asyncio.to_thread(_cleanup_dir_after_index_delete, artist_path)
+        else:
+            logger.error(f"[API] unsafe artist path: {artist_path}")
+    if deleted > 0:
+        await asyncio.to_thread(scanner.remove_album, aname, artname)
+        await _fix_play_state_after_delete()  # 检查当前播放是否被删
+    return {"code": 0, "msg": f"已删除 {deleted} 首歌曲"}

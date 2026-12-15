@@ -1,0 +1,435 @@
+"""配置 / 设备授权 / 日志 / 健康度 / Cookie 校验（P2-10 从 app/main.py 拆分，逻辑未改动）。"""
+
+from fastapi import APIRouter
+from fastapi import HTTPException, Response
+from pathlib import Path
+import asyncio
+import copy
+import httpx
+import os
+import yaml
+
+import app.core as core
+from app.core import (
+    DEFAULT_CONFIG,
+    _CONFIG_IGNORED_KEYS,
+    _CONFIG_WRITE_BLOCKED_KEYS,
+    _COOKIE_SENTINEL,
+    _DEBUG_LOG_PATH,
+    __version__,
+    _check_miot,
+    _create_background_task,
+    _ensure_server_host,
+    _generate_device_id,
+    _init_miot_client,
+    _is_token_invalid_cached,
+    _merge_config_updates,
+    _miot_init_lock,
+    _redact_config,
+    _redact_log_text,
+    _restart_monitor_if_running,
+    _setup_debug_logging,
+    _start_monitor,
+    _validate_config_updates,
+    _validate_music_path,
+    config,
+    logger,
+    miauth,
+    netease_verify_cookie,
+    scanner,
+    voice_engine,
+)
+
+
+router = APIRouter()
+
+
+@router.get("/api/status")
+async def api_status() -> dict:
+    """服务状态"""
+    return {
+        "status": "running",
+        "miot_configured": config.is_miot_configured(),
+        "monitor_running": core.monitor.is_running if core.monitor else False,
+        "voice_engine_enabled": voice_engine.enabled,
+        "voice_commands_count": len(voice_engine.commands),
+        "version": __version__,
+    }
+
+
+@router.get("/api/sources/health")
+async def api_sources_health() -> dict:
+    """P2-6: 外部依赖健康度（网易云网关 / Cookie / 小米账号）"""
+    from app.search.netease import get_gateway_status, get_last_verify_ok_at
+    netease_cfg = config.get("netease", {}) or {}
+    return {
+        "code": 0,
+        "data": {
+            "netease": {
+                "enabled": bool(netease_cfg.get("enabled", True)),
+                "cookie_set": bool(netease_cfg.get("cookie")),
+                "last_verify_ok_at": get_last_verify_ok_at() or None,
+                "gateways": get_gateway_status(),
+            },
+            "miot": {
+                "configured": config.is_miot_configured(),
+                "token_invalid": _is_token_invalid_cached(),
+            },
+            "kuwo": {"enabled": True, "note": "酷我 CDN 直连，无 Cookie 依赖"},
+        },
+    }
+
+
+@router.get("/api/config/export")
+async def api_config_export() -> Response:
+    """导出配置（凭据脱敏）"""
+    redacted = _redact_config(config.get_all())
+    redacted.pop("netease_cookie_set", None)
+    body = yaml.safe_dump(redacted, allow_unicode=True, default_flow_style=False)
+    return Response(
+        content=body, media_type="application/x-yaml",
+        headers={"Content-Disposition": "attachment; filename=musicnest-config.yaml"},
+    )
+
+
+@router.post("/api/config/import")
+async def api_config_import(body: dict) -> dict:
+    """导入配置（仅接受 YAML 文本，走与 /api/config 相同的校验）"""
+    raw = body.get("yaml", "") if isinstance(body, dict) else ""
+    if not isinstance(raw, str) or not raw.strip():
+        raise HTTPException(status_code=400, detail="缺少 yaml 内容")
+    try:
+        loaded = yaml.safe_load(raw) or {}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"YAML 解析失败: {e}")
+    if not isinstance(loaded, dict):
+        raise HTTPException(status_code=400, detail="配置必须是 YAML 对象")
+    updates = {}
+    for key, value in loaded.items():
+        if key in _CONFIG_WRITE_BLOCKED_KEYS or key in _CONFIG_IGNORED_KEYS or key == "netease_cookie_set":
+            continue
+        if key not in DEFAULT_CONFIG:
+            continue
+        updates[key] = value
+    if isinstance(updates.get("netease"), dict):
+        # 导入的脱敏文件 cookie 为空 → 不覆盖现有 Cookie
+        if not str(updates["netease"].get("cookie", "") or "").strip():
+            updates["netease"].pop("cookie", None)
+    _validate_config_updates(updates)
+    if "music_path" in updates:
+        updates["music_path"] = _validate_music_path(updates["music_path"])
+    config.update(_merge_config_updates(config.get_all(), updates))
+    if "music_path" in updates:
+        scanner.set_music_path(updates["music_path"])
+    return {"code": 0, "msg": "配置已导入", "data": _redact_config(config.get_all())}
+
+
+@router.get("/api/logs")
+async def api_logs(lines: int = 200) -> dict:
+    """查看最近日志（脱敏后展示，用于网页排障）"""
+    lines = min(max(lines, 10), 1000)
+    path = Path(_DEBUG_LOG_PATH)
+    if not path.exists():
+        return {"code": 0, "data": {"lines": [], "path": _DEBUG_LOG_PATH}}
+    def _tail() -> list[str]:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return [ln.rstrip("\n") for ln in f.readlines()[-lines:]]
+    try:
+        content = await asyncio.to_thread(_tail)
+    except Exception as e:
+        return {"code": 1, "msg": f"读取日志失败: {e}", "data": {"lines": []}}
+    return {"code": 0, "data": {"lines": [_redact_log_text(x) for x in content], "path": _DEBUG_LOG_PATH}}
+
+
+@router.get("/api/update/check")
+async def api_update_check() -> dict:
+    """检查更新（GitHub Releases，可选；失败静默返回当前版本）"""
+    repo = os.environ.get("UPDATE_CHECK_REPO", "lendo/MusicNest")
+    result = {"current": __version__, "latest": "", "update_available": False, "url": ""}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=8.0)) as client:
+            resp = await client.get(
+                f"https://api.github.com/repos/{repo}/releases/latest",
+                headers={"Accept": "application/vnd.github+json"},
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                latest = str(data.get("tag_name", "")).lstrip("v")
+                result["latest"] = latest
+                result["url"] = data.get("html_url", "")
+                result["update_available"] = bool(latest and latest != __version__)
+    except Exception as e:
+        logger.debug(f"[Update] 检查更新失败: {e}")
+    return {"code": 0, "data": result}
+
+
+@router.get("/api/devices")
+async def api_devices() -> dict:
+    """设备列表（含勾选状态）"""
+    try:
+        client = await _check_miot()
+        devices = await client.get_device_list()
+        # 合并本地勾选状态
+        selections: dict = config.get("device_selections", {})
+        for d in devices:
+            did = d.get("deviceID", "")
+            d["selected"] = bool(selections.get(did, False))
+        return {"code": 0, "data": devices}
+    except ValueError:
+        return {"code": 1, "msg": "未配置小米账号", "data": []}
+    except Exception as e:
+        logger.error(f"[API] /api/devices 获取设备列表失败: {e}", exc_info=True)
+        return {"code": 1, "msg": str(e), "data": []}
+
+
+@router.post("/api/devices/select")
+async def api_devices_select(body: dict) -> dict:
+    """更新设备勾选状态"""
+    device_id = body.get("device_id", "")
+    selected = body.get("selected", False)
+    if not device_id:
+        return {"code": 1, "msg": "缺少 device_id"}
+    selections: dict = config.get("device_selections", {})
+    selections[device_id] = bool(selected)
+    config.set("device_selections", selections)
+    logger.info(f"[DeviceSelect] device={device_id[:12]}... selected={selected}")
+    return {"code": 0, "msg": "ok"}
+
+
+@router.post("/api/devices/auth")
+async def api_devices_auth(body: dict) -> dict:
+    """小米登录"""
+    action = body.get("action", "")
+
+    if action == "get_qr":
+        result = await miauth.get_qr_code()
+        if not result:
+            return {"code": 1, "msg": "获取二维码失败"}
+        config.update({"_auth_lp_url": result["lp_url"], "_auth_device_id": result["device_id"]})
+        return {"code": 0, "data": result}
+
+    elif action == "password_login":
+        username = body.get("username", "").strip()
+        password = body.get("password", "")
+        if not username or not password:
+            return {"code": 1, "msg": "请输入账号和密码"}
+        result = await miauth.login_with_password(username, password)
+        if result.get("ok"):
+            service_token = result.get("serviceToken", "")
+            user_id = result.get("userId", "")
+            ssecurity = result.get("ssecurity", "")
+            pass_token = result.get("passToken", "")  # 密码登录也可能返回 passToken
+            device_id = _generate_device_id()
+            if service_token and user_id:
+                config.update({
+                    "miot_token": service_token,
+                    "miot_user_id": user_id,
+                    "miot_ssecurity": ssecurity,
+                    "miot_device_id": device_id,
+                    "miot_pass_token": pass_token,  # 持久化 passToken 用于后续自动刷新
+                })
+                await _init_miot_client(user_id, service_token)
+                # 重置 token 失效标志，恢复 core.monitor/core.media_watcher 轮询
+                from app.miot.token_refresh import reset_token_invalid
+                reset_token_invalid()
+                # H-1: 首次登录后立即探测 LAN IP，避免容器内 localhost 导致音箱拉流失败
+                _ensure_server_host()
+                # 启动对话监控和媒体状态轮询
+                if config.get("conversation_monitor_enabled", True):
+                    await _start_monitor()
+                return {"code": 0, "msg": "登录成功", "data": {"userId": user_id}}
+        return {"code": 1, "msg": result.get("msg", "登录失败")}
+
+    elif action == "poll_qr":
+        lp_url = body.get("lp_url") or config.get("_auth_lp_url", "")
+        device_id = body.get("device_id") or config.get("_auth_device_id", "")
+        if not lp_url or not device_id:
+            return {"code": 1, "msg": "请先生成二维码"}
+
+        result = await miauth.poll_qr_result(lp_url, device_id)
+        if not result:
+            return {"code": 0, "msg": "等待扫码...", "data": None}
+
+        if result.get("state") == "expired":
+            return {
+                "code": 0,
+                "msg": result.get("message", "二维码已过期"),
+                "data": {"expired": True},
+            }
+
+        if result.get("state") == "confirmed":
+            pass_token = result.get("passToken", "")
+            user_id = result.get("userId", "")
+            c_user_id = result.get("cUserId", "")
+
+            # 用 passToken 交换 micoapi 的 serviceToken
+            token_result = await miauth.exchange_token(pass_token, user_id, c_user_id)
+            if token_result:
+                service_token = token_result["serviceToken"]
+                user_id = token_result["userId"]
+                ssecurity = token_result.get("ssecurity", "")
+
+                config.update({
+                    "miot_token": service_token,
+                    "miot_user_id": user_id,
+                    "miot_ssecurity": ssecurity,
+                    "miot_device_id": device_id,
+                    "miot_pass_token": pass_token,  # 持久化 passToken 用于后续自动刷新
+                })
+                config.update({"_auth_lp_url": "", "_auth_device_id": ""})
+
+                await _init_miot_client(user_id, service_token)
+                # 重置 token 失效标志，恢复 core.monitor/core.media_watcher 轮询
+                from app.miot.token_refresh import reset_token_invalid
+                reset_token_invalid()
+                # H-1: 首次登录后立即探测 LAN IP，避免容器内 localhost 导致音箱拉流失败
+                _ensure_server_host()
+                # 启动对话监控和媒体状态轮询
+                if config.get("conversation_monitor_enabled", True):
+                    await _start_monitor()
+                return {
+                    "code": 0,
+                    "msg": "登录成功",
+                    "data": {"userId": user_id},
+                }
+
+            return {"code": 1, "msg": "Token 交换失败"}
+
+        # state == "waiting" / "failed"
+        return {"code": 0, "msg": result.get("message", "等待扫码..."), "data": None}
+
+    elif action == "check":
+        if config.is_miot_configured():
+            return {"code": 0, "data": {"configured": True, "userId": config.get("miot_user_id")}}
+        return {"code": 0, "data": {"configured": False}}
+
+    elif action == "logout":
+        config.update({
+            "miot_token": "",
+            "miot_user_id": "",
+            "miot_ssecurity": "",
+            "miot_pass_token": "",
+        })
+        # B10: stop_refresh_loop 已是 no-op（纯被动 401 模式），移除死代码
+        # 持有 _miot_init_lock 销毁单例：防止与 _check_miot/_init_miot_client 并发交错，
+        # 出现"旧 client 被 close 后仍被其他请求使用"或"刚重建的 client 被 logout 置 None"
+        async with _miot_init_lock:
+            if core.miot_client:
+                await core.miot_client.close()
+                core.miot_client = None
+            if core.monitor:
+                await core.monitor.stop()
+                core.monitor = None
+            if core.media_watcher:
+                await core.media_watcher.stop()
+                core.media_watcher = None
+        return {"code": 0, "msg": "已登出"}
+
+    return {"code": 1, "msg": f"未知操作: {action}"}
+
+
+@router.post("/api/config")
+async def api_config(body: dict) -> dict:
+    """更新配置"""
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+
+    # M-8：凭据/结构化业务数据不允许走通用配置写入
+    blocked = [k for k in body if k in _CONFIG_WRITE_BLOCKED_KEYS]
+    if blocked:
+        raise HTTPException(
+            status_code=400,
+            detail=f"配置键不允许通过该接口写入: {', '.join(sorted(blocked)[:5])}",
+        )
+
+    # S-2：嵌套 netease.cookie 的空值/哨兵值视为"不修改"，避免静默清空已存凭据
+    updates = copy.deepcopy(body)
+    netease_patch = updates.get("netease")
+    if isinstance(netease_patch, dict):
+        cookie = netease_patch.get("cookie", None)
+        if cookie is None or not str(cookie).strip() or str(cookie).strip() == _COOKIE_SENTINEL:
+            netease_patch.pop("cookie", None)
+        if not netease_patch:
+            updates.pop("netease", None)
+
+    # 兼容旧写法 netease_cookie（顶层字符串），空值同样忽略
+    cookie_val = updates.pop("netease_cookie", "")
+    if cookie_val and str(cookie_val).strip() not in ("", _COOKIE_SENTINEL):
+        updates.setdefault("netease", {})
+        if isinstance(updates["netease"], dict):
+            updates["netease"]["cookie"] = str(cookie_val).strip()
+            logger.info("[Config] 网易云 Cookie 已更新: %d 字符", len(str(cookie_val).strip()))
+
+    # M-10: 兼容旧前端顶层 flac_priority 写法，映射到 download.flac_priority
+    legacy_flac = updates.pop("flac_priority", None)
+    if legacy_flac is not None:
+        updates.setdefault("download", {})
+        if isinstance(updates["download"], dict):
+            updates["download"]["flac_priority"] = bool(legacy_flac)
+
+    updates.pop("version", None)
+
+    # S-3：先完成全部校验，再落盘（避免"500 但配置已改"的半生效状态）
+    _validate_config_updates(updates)
+
+    if "music_path" in updates:
+        updates["music_path"] = _validate_music_path(updates["music_path"])
+
+    old_music_path = config.get("music_path", "/music")
+    merged = _merge_config_updates(config.get_all(), updates)
+    config.update(merged)
+
+    # S-4：music_path 变更后同步扫描器根目录并重建索引
+    if "music_path" in updates and updates["music_path"] != old_music_path:
+        scanner.set_music_path(updates["music_path"])
+        _create_background_task(scanner.scan(), "rescan_after_music_path")
+
+    # 如果更新了定时扫描间隔，实时生效
+    if "auto_scan_interval" in updates:
+        scanner.set_auto_scan(int(updates["auto_scan_interval"]))
+
+    # 如果更新了语音引擎开关，实时生效
+    if "voice_engine_enabled" in updates:
+        voice_engine.enabled = bool(updates["voice_engine_enabled"])
+
+    # 如果更新了对话监控开关，实时生效
+    if "conversation_monitor_enabled" in updates:
+        enabled = bool(updates["conversation_monitor_enabled"])
+        if enabled and core.miot_client:
+            if core.monitor is None or not core.monitor.is_running:
+                await _start_monitor()
+                logger.info("[Config] 对话监控已实时启动")
+        else:
+            if core.monitor and core.monitor.is_running:
+                await core.monitor.stop()
+                logger.info("[Config] 对话监控已实时停止")
+
+    # 如果更新了 debug_logging，重新设置调试日志
+    if "debug_logging" in updates:
+        _setup_debug_logging()
+
+    # 轮询间隔 / 轨道2 开关变更后重启监控使其立即生效
+    if any(k in updates for k in ("poll_interval", "media_watcher_interval", "media_watcher_enabled")):
+        _restart_monitor_if_running()
+
+    return {"code": 0, "data": _redact_config(config.get_all())}
+
+
+@router.get("/api/config")
+async def api_get_config() -> dict:
+    """获取配置（凭据字段脱敏，不返回 token/cookie 明文）"""
+    return {"code": 0, "data": {**_redact_config(config.get_all()), "version": __version__}}
+
+
+@router.post("/api/netease/verify-cookie")
+async def api_netease_verify_cookie(body: dict) -> dict:
+    """验证网易云 Cookie（S-2: 未传 cookie 时验证已保存的 Cookie）"""
+    cookie = str(body.get("cookie", "") or "").strip()
+    if not cookie:
+        cookie = (config.get("netease", {}) or {}).get("cookie", "") or ""
+    if not cookie:
+        return {"code": 1, "msg": "请输入 Cookie"}
+    valid = await netease_verify_cookie(cookie)
+    if valid:
+        return {"code": 0, "msg": "Cookie 有效", "data": {"valid": True}}
+    return {"code": 1, "msg": "Cookie 无效，请重新获取", "data": {"valid": False}}
