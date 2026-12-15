@@ -381,6 +381,13 @@ docker compose up -d --build
 
 最终镜像约 463MB（含 ffmpeg + Python + 依赖）。
 
+Stage 1 的 ffmpeg 下载带自动重试（`curl --retry 3 --retry-all-errors`），网络抖动不会直接中断构建；
+如需强制校验完整性，构建时传 `--build-arg FFMPEG_SHA256=<sha256>`（不传则跳过校验并打印 WARN）：
+
+```bash
+docker build --build-arg FFMPEG_SHA256=<sha256> -t musicnest:latest .
+```
+
 ### CI 自动构建（GitHub Actions）
 
 [.github/workflows/docker-build.yml](.github/workflows/docker-build.yml) 在每次改动后自动构建镜像，push / tag / PR 均会触发：

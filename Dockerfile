@@ -8,6 +8,7 @@ ARG FFMPEG_VERSION=7.0.2
 ARG TARGETARCH=amd64
 # 校验用 sha256（可选）：维护者可从官方 md5/发布页换算后传入，构建时会强制校验
 ARG FFMPEG_SHA256=""
+# 下载偶发被截断（表现为 tar: short read），curl 失败自动重试；-f 让 HTTP 错误立即失败而不是写入错误页
 RUN apk add --no-cache curl xz \
     && case "${TARGETARCH}" in \
          amd64) FF_ARCH=amd64 ;; \
@@ -16,7 +17,10 @@ RUN apk add --no-cache curl xz \
          *) echo "不支持的架构: ${TARGETARCH}" >&2; exit 1 ;; \
        esac \
     && ASSET="ffmpeg-${FFMPEG_VERSION}-${FF_ARCH}-static.tar.xz" \
-    && curl -sSL "https://johnvansickle.com/ffmpeg/releases/${ASSET}" -o /tmp/ffmpeg.tar.xz \
+    && if ! curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 --connect-timeout 15 \
+         "https://johnvansickle.com/ffmpeg/releases/${ASSET}" -o /tmp/ffmpeg.tar.xz; then \
+         echo "ERROR: 下载失败（已重试 3 次）: ${ASSET}" >&2 ; exit 1 ; \
+       fi \
     && if [ -n "${FFMPEG_SHA256}" ]; then \
          echo "${FFMPEG_SHA256}  /tmp/ffmpeg.tar.xz" | sha256sum -c - ; \
        else \
