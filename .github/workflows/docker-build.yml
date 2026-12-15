@@ -45,7 +45,7 @@ jobs:
             exit 1
           fi
 
-      - name: JS syntax check (A11: 单文件前端无构建链，用 node --check 兜底)
+      - name: "JS syntax check (A11: 单文件前端无构建链，用 node --check 兜底)"
         run: node --check app/static/js/app.js
 
       - name: Pytest (A6 探针入库 / A11 覆盖率)
