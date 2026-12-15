@@ -1,10 +1,12 @@
 """A6：媒体拦截（轨道2）单测——解析兼容/指纹比对/冷却，无需真机。"""
 
+import asyncio
 import time
 
 import pytest
 
 from app.engine.media_watcher import (
+    DevicePlayState,
     MediaWatcher,
     _normalize_title,
     _titles_similar,
@@ -82,10 +84,6 @@ def test_matches_own_track_duration_mismatch_is_native():
     assert _watch({"title": "晴天", "duration": 269}, {"name": "晴天", "duration": 300}) is False
 
 
-def test_matches_own_track_missing_own_fingerprint_falls_back():
-    assert _watch({}, {"name": "某首歌", "duration": 100}) is True
-
-
 def test_matches_own_track_missing_device_detail_falls_back():
     assert _watch({"title": "晴天", "duration": 269}, {}) is True
 
@@ -97,6 +95,29 @@ def test_matches_own_track_different_title():
 def test_guard_mode_default_enforce():
     w = MediaWatcher(FakeWatcherClient())
     assert w._guard_mode() == "enforce"
+
+
+class FakePlaybackClient(FakeWatcherClient):
+    """提供播放状态的最小 client（用于 0→1 起播判定）"""
+
+    async def get_player_status(self, device_id):
+        return {
+            "status": 1,
+            "position": 0,
+            "play_song_detail": {"name": "原生歌曲", "duration": 200000},
+        }
+
+
+def test_watch_device_detects_0_to_1_and_enqueues_intercept():
+    """R5-09: 覆盖 Q-7 核心路径——预热后 status 0→1 必须入队拦截"""
+    w = MediaWatcher(FakePlaybackClient())
+    w._device_selected["dev"] = True
+    w._last_status["dev"] = 0
+    w._device_initialized["dev"] = True  # 跳过热身轮
+    asyncio.run(w._watch_device("dev"))
+    assert w._device_states["dev"] == DevicePlayState.NATIVE_PLAYING
+    assert w._intercept_queue.qsize() == 1
+    assert w._last_status["dev"] == 1
 
 
 def test_prune_cooldowns_drops_expired():

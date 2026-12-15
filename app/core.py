@@ -197,6 +197,12 @@ voice_engine = VoiceEngine()
 
 # ===== 播放状态（全局） =====
 
+# 播放队列窗口字段（R5-14：轮询只回传渲染/播放必需字段）
+_PLAYLIST_WINDOW_KEYS = (
+    "_idx", "filepath", "title", "artist", "album", "duration", "cover_url", "format",
+)
+
+
 class PlayMode(str, Enum):
     SINGLE = "single"            # 单曲播放（播完停）
     SINGLE_LOOP = "single_loop"  # 单曲循环
@@ -300,7 +306,13 @@ class PlayState:
         elif total > limit:
             idx = self.current_index if isinstance(self.current_index, int) else 0
             start = max(0, min(idx - limit // 2, total - limit))
-            playlist = playlist[start:start + limit]
+            # R5-14: 窗口只保留前端渲染/播放必需字段（完整元数据走
+            # /api/player/playlist），60 首约 10KB，满足“轮询 <20KB”目标。
+            playlist = [
+                {k: s[k] for k in _PLAYLIST_WINDOW_KEYS if k in s}
+                for s in playlist[start:start + limit]
+                if isinstance(s, dict)
+            ]
             offset = start
             truncated = True
         return {

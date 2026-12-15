@@ -85,8 +85,11 @@ def validate_webhook_url(url: str, allow_loopback: Optional[bool] = None) -> boo
 
 
 def _event_allowed(event: str, cfg: dict) -> bool:
+    """事件白名单：支持精确名与类别前缀（如 download 覆盖 download_start）"""
     allow = cfg.get("events") or []
-    return not allow or event in allow
+    if not allow:
+        return True
+    return any(event == a or event.startswith(f"{a}_") for a in allow)
 
 
 def emit(event: str, **data) -> None:

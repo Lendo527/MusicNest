@@ -143,6 +143,18 @@ def test_claim_query_within_sec_zero_ignores_age():
     assert monitor.try_claim_query("d1", "播放", within_sec=0) is True
 
 
+def test_core_claim_query_passes_zero_window():
+    """R5-09: 守住 core 调用点确实传了 within_sec=0（改回 30s 必须失败）"""
+    tree = ast.parse((ROOT / "app" / "core.py").read_text(encoding="utf-8"))
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "try_claim_query":
+            for kw in node.keywords:
+                if kw.arg == "within_sec" and isinstance(kw.value, ast.Constant):
+                    found.append(kw.value.value)
+    assert 0 in found, f"core 未以 within_sec=0 认领语音指令（实际: {found}）"
+
+
 # ===== R5-05: move_next 不能移除当前播放曲 =====
 
 def test_move_next_ignores_current_song():
@@ -167,6 +179,30 @@ def test_move_next_ignores_current_song():
         core.play_state.playlist, core.play_state.current_index = backup
 
 
+def test_player_state_window_is_slim_and_small():
+    """R5-14: 60 首窗口只保留必需字段，序列化后应 <20KB"""
+    import json
+    backup = (list(core.play_state.playlist), core.play_state.current_index)
+    try:
+        core.play_state.playlist = [
+            {
+                "_idx": i, "filepath": f"/music/song_{i}.flac", "title": f"歌曲{i}",
+                "artist": "歌手", "album": "专辑", "duration": 240,
+                "cover_url": "/api/music/cover/1", "format": "flac",
+                "extra_field_should_be_dropped": "x" * 200,
+            }
+            for i in range(500)
+        ]
+        core.play_state.current_index = 200
+        state = core.play_state.get_state_dict()
+        assert len(state["playlist"]) == 60
+        assert state["playlist_offset"] > 0
+        assert all("extra_field_should_be_dropped" not in s for s in state["playlist"])
+        assert len(json.dumps(state, ensure_ascii=False).encode()) < 20 * 1024
+    finally:
+        core.play_state.playlist, core.play_state.current_index = backup
+
+
 # ===== R5-11: playlist_limit 不能被负数绕过窗口 =====
 
 def test_player_state_playlist_limit_zero_and_negative():
@@ -181,6 +217,45 @@ def test_player_state_playlist_limit_zero_and_negative():
         assert negative["data"]["playlist"] == []
     finally:
         core.play_state.playlist, core.play_state.current_index = backup
+
+
+# ===== R5-A6: FakeMiotClient 执行层护栏（压制/播放顺序）=====
+
+class FakeMiotClient:
+    """最小假设备客户端：只记录 stop/play 的调用顺序"""
+
+    def __init__(self):
+        self.calls = []
+
+    async def _ubus_request(self, device_id, method, service, params):
+        self.calls.append("stop")
+        await asyncio.sleep(0.01)
+        return {"code": 0}
+
+    def mark_own_play(self, *args, **kwargs):
+        pass
+
+
+def test_fake_miot_suppressor_stops_before_play(monkeypatch):
+    """压制上下文：play 之后不能再出现 stop（否则会把自己停掉）"""
+    fake = FakeMiotClient()
+
+    async def _fake_check():
+        return fake
+
+    monkeypatch.setattr(core, "_check_miot", _fake_check)
+
+    async def scenario():
+        async with core._suppress_native("dev1") as suppressor:
+            await asyncio.sleep(0.05)   # 让压制循环至少发一次 stop
+            await suppressor.stop()
+            fake.calls.append("play")
+            await asyncio.sleep(0.05)   # __aexit__ 不应再发 stop
+
+    run(scenario())
+    assert "play" in fake.calls
+    assert fake.calls[-1] == "play", f"play 之后仍有 stop: {fake.calls}"
+    assert fake.calls.count("stop") >= 1
 
 
 # ===== R5-08 / 优化 O2: 失败不缓存，配置指纹进 key =====
@@ -380,6 +455,99 @@ def test_provider_extension_interface():
             assert callable(getattr(provider, "playlist_tracks", None))
         if caps.get("formats"):
             assert all(isinstance(f, str) for f in caps["formats"])
+
+
+# ===== R5-A1: 插件文件 → 注册中心 → 能力表/搜索 → 配置停用 =====
+
+def test_plugin_provider_end_to_end(monkeypatch):
+    import app.search as search_mod
+    from app.search import plugin_manager as pm_mod
+
+    plugin_file = ROOT / "app" / "search" / "plugins" / "unit_fake_provider.py"
+    plugin_file.write_text(
+        "from app.search.base import SearchProvider, SearchResult\n\n"
+        "class UnitFakeProvider(SearchProvider):\n"
+        "    @property\n"
+        "    def name(self):\n"
+        "        return 'fakeunit'\n\n"
+        "    async def search(self, keyword, limit=10, search_type='music', "
+        "skip_formats=False, cookie=''):\n"
+        "        return [SearchResult(id='fake_1', title='A', artist='x', album='y', source='fakeunit'),\n"
+        "                SearchResult(id='fake_2', title='B', artist='x', album='y', source='fakeunit')]\n\n"
+        "    async def get_artist_detail(self, artist_id):\n"
+        "        return {}\n\n"
+        "    async def get_album_detail(self, album_id):\n"
+        "        return {}\n"
+    )
+    global_pm = pm_mod.plugin_manager
+    monkeypatch.setattr(global_pm, "_available", None)  # 清发现缓存，让新文件可见
+    monkeypatch.setattr(global_pm, "_loaded", set())
+    try:
+        pm = pm_mod.PluginManager()
+        pm.load_all(["unit_fake_provider"])
+        assert search_mod._PROVIDERS["fakeunit"].name == "fakeunit"
+
+        names = [p["name"] for p in run(download_router.api_search_providers())["data"]]
+        assert "fakeunit" in names, "插件音源必须出现在能力表"
+
+        res = run(download_router.api_search_online(keyword="x", source="fakeunit", limit=5))
+        assert len(res["data"]) == 2, "插件音源必须能被搜索"
+
+        # 配置里只启用内置两源 → 插件从注册中心移除，能力表不再出现
+        pm.apply_enabled(["kuwo", "netease"])
+        assert "fakeunit" not in search_mod._PROVIDERS
+        names = [p["name"] for p in run(download_router.api_search_providers())["data"]]
+        assert "fakeunit" not in names
+    finally:
+        plugin_file.unlink(missing_ok=True)
+        search_mod._PROVIDERS.pop("fakeunit", None)
+        global_pm._available = None
+        global_pm._loaded = set()
+
+
+def test_plugin_lyrics_is_used_by_worker(monkeypatch):
+    """R5-A3: worker 歌词获取优先走 Provider 扩展接口"""
+    import app.search as search_mod
+    from app.download import worker as download_worker
+
+    class _LyricsProvider:
+        def __init__(self):
+            self.calls = 0
+
+        async def get_lyrics(self, music_id, cookie=""):
+            self.calls += 1
+            return "[00:01.00]测试歌词"
+
+    provider = _LyricsProvider()
+    monkeypatch.setitem(search_mod._PROVIDERS, "fakeunit", provider)
+    lrc = run(download_worker._fetch_lyrics("fakeunit", "1", "歌", "人"))
+    assert lrc == "[00:01.00]测试歌词"
+    assert provider.calls == 1
+
+
+def test_builtin_provider_lyrics_offline_returns_none(monkeypatch):
+    """R5-A3: 无网络时内置音源 get_lyrics 返回 None/空且不抛异常"""
+    from app.search import kuwo, netease
+    from app.search.kuwo import KuwoProvider
+    from app.search.netease import NeteaseProvider
+
+    async def _raise_client(*a, **k):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(kuwo, "_get_client", _raise_client)
+    assert run(KuwoProvider().get_lyrics("1")) is None
+
+    async def _raise_req(*a, **k):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(netease, "_netease_request", _raise_req)
+    assert run(NeteaseProvider().get_lyrics("1")) is None
+
+
+def test_webhook_event_whitelist_prefix():
+    assert events._event_allowed("download_start", {"events": ["download"]}) is True
+    assert events._event_allowed("play", {"events": ["download"]}) is False
+    assert events._event_allowed("play", {"events": []}) is True
 
 
 # ===== 优化 O1: ID3 临时文件保留音频扩展名 =====

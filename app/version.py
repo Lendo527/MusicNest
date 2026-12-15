@@ -7,6 +7,30 @@ app/main.py 和 build_oci.py 也从本文件读取；
 每次发版只需修改本文件的 __version__ 和下方版本历史注释。
 
 版本历史：
+  0.0.94 - 第五轮汇总修复(缺陷21+优化17+可拓展13):
+           缺陷:
+             cover: 临时文件改 *.jpg.part + -f image2(muxer 推断失败导致封面全量失败);
+                    缓存签名 v2 前缀, 启动清理旧 .nocover/.meta;
+             alarms/play: play 移到 suppressor.stop() 之后(不再被 __aexit__ 的 stop 停掉);
+             CI: pyflakes 不再被 pipefail+tee 卡死, 清空 unused import(0 行);
+             device: 自动勾选账号记录落盘, 登出保留勾选, 换账号才复位;
+             playlist: move_next 忽略当前曲; playlist_limit 负数钳 0/0 只回状态;
+             plugin: Provider 注册进 app.search, search_sources 启停即时生效;
+             search: 失败不缓存 + 配置指纹进 key; music_id 编码; 歌词 4s 预算;
+             M3U skipped 计数; 进度 stale 降频; 设备列表复用;
+             回调按消息时间戳认领; Webhook 拒绝 loopback; 试说超长报错;
+           优化:
+             ID3 临时后缀/终态修正/下载统计补 upgraded+skipped+canceled;
+             音源失败原因分级配色; 健康度三态 ok/stale/failed; 本机播放不依赖设备;
+             移动端搜索/统计/音质下拉; 网易云网关分波(首波≤3); 试听 ID/Range 自洽;
+             错误条自动收起; 音量"静音/最大"映射; 歌词偏移持久化 + 缓存上限 200;
+           可拓展:
+             A1 插件注册中心; A2 能力表驱动前端; A8+C2 事件面/签名/白名单/自测;
+             A3 Provider 扩展 download_url/lyrics/playlist_tracks(歌词已迁移);
+             A6 FakeMiotClient/执行层护栏(tests/test_round5_regressions.py);
+             A11 CI node --check + 覆盖率; A12 死代码/依赖清理;
+             B1 闹钟歌单/音量/渐入/一次性; B2 睡眠淡出; B4a 歌词偏移+缓存上限;
+             C1 docs/HA-INTEGRATION.md; C3 SSE /api/events/stream;
   0.0.93 - 第四轮汇总修复(缺陷17+优化15+可拓展11):
            缺陷:
              core.py: 认领窗口 within_sec=30 → 0(排队5分钟后指令不再被静默丢弃);
@@ -1089,4 +1113,4 @@ app/main.py 和 build_oci.py 也从本文件读取；
 # F14: 语音指令自然语言增强 — "这是什么歌"(播报当前歌曲)、"快进30秒"/"后退10秒"(seek)、
 #   "回到开头"(重播)、"播放XX的歌"(按歌手搜索本地库播放)。
 
-__version__ = "0.0.93"
+__version__ = "0.0.94"

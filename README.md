@@ -649,15 +649,18 @@ docker compose up -d --build
 
 ### 可拓展（本版 13 条）
 - **R5-A1 插件音源接注册中心**：插件 Provider 注册/注销幂等，`search_sources`
-  启停即时生效，内置 kuwo/netease 不可被插件卸载。
+  启停即时生效，内置 kuwo/netease 不可被插件卸载。往 `app/search/plugins/` 放一个
+  实现 `SearchProvider` 的 `.py` 文件即可出现在能力表与在线搜索中；在
+  `search_sources` 里只列内置两源即可停用插件。
 - **R5-A2/O13 能力表驱动前端**：音质下拉、`needs_cookie` 徽标来自
   `/api/search/providers`，接口失败回退内置 4 档。
 - **R5-A8 + C2 事件面**：补齐 `play`/`download_start`/`device_offline`/`test` 事件；
   `GET /api/events?type=&since=`、`POST /api/events/test`、HMAC-SHA256 签名头
   `X-MusicNest-Signature`、事件白名单。
-- **R5-A6 测试护栏**：新增 `tests/test_round5_regressions.py`（20 例），覆盖封面提取、
-  压制块 play 顺序（AST 护栏）、认领去重、move_next、缓存失效、Webhook 安全、
-  能力表契约等；`pytest` 共 78 例全通过。
+- **R5-A6 测试护栏**：新增 `tests/test_round5_regressions.py`（27 例），覆盖封面提取、
+  压制块 play 顺序（AST + FakeMiotClient 调用序列）、认领去重、move_next、缓存失效、
+  Webhook 安全、能力表契约、插件文件→注册中心→搜索→停用全链路等；
+  `pytest` 共 85 例全通过。
 - **R5-A3 Provider 扩展接口**：`SearchProvider` 新增 `get_download_url`/`get_lyrics`/
   `playlist_tracks` 默认实现，酷我/网易云已实现；下载器歌词获取改为优先走 Provider。
 - **R5-A8/C3 SSE**：`GET /api/events/stream` 有界订阅队列 + keep-alive，断连清理。
@@ -667,7 +670,8 @@ docker compose up -d --build
 - **R5-B4a 歌词**：偏移按歌曲记忆 + 在线缓存上限。
 - **R5-A11/A12 CI**：test job 增加 `node --check`、覆盖率报告、清空 pyflakes；
   移除未使用的 `websocket-client` 依赖。
-- **R5-C1 Home Assistant**：见下方 Webhook/SSE 示例。
+- **R5-C1 Home Assistant**：契约与示例见 [docs/HA-INTEGRATION.md](docs/HA-INTEGRATION.md)
+  （rest_command / REST 传感器 / Webhook automation / 签名校验 / SSE）。
 
 ### Home Assistant / 自动化示例（C1/C2/C3）
 
@@ -698,7 +702,7 @@ Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secre
 需要免轮询实时事件时用 `GET /api/events/stream`（SSE）。
 
 ### 本轮手工验证步骤
-1. `pytest -q tests`（78 passed）、`pyflakes app tests`（0 行）、
+1. `pytest -q tests`（85 passed）、`pyflakes app tests`（0 行）、
    `node --check app/static/js/app.js`。
 2. 启动服务后 `GET /api/status`、`GET /api/player/state`、`GET /api/search/providers`、
    `GET /api/events?limit=5` 冒烟。

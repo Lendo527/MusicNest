@@ -61,8 +61,10 @@ def test_scan_real_file_and_progress(tmp_path, monkeypatch):
          "-y", str(wav)],
         check=True,
     )
-    monkeypatch.setenv("SCANNER_CACHE_FILE", str(tmp_path / "cache.json"))
+    # R5-09: CACHE_FILE 是类属性（导入期常量），setenv 不会生效；
+    # 直接改实例属性，避免写入 conftest 共享缓存造成跨用例污染。
     scanner = MusicScanner(str(music))
+    monkeypatch.setattr(scanner, "CACHE_FILE", str(tmp_path / "cache.json"))
     songs = asyncio.run(scanner.scan())
     assert len(songs) == 1
     assert songs[0]["title"] == "测试歌曲"
@@ -75,7 +77,7 @@ def test_scan_real_file_and_progress(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="需要 ffmpeg 生成测试音频")
-def test_cancelled_scan_keeps_previous_index(tmp_path):
+def test_cancelled_scan_keeps_previous_index(tmp_path, monkeypatch):
     music = tmp_path / "music"
     music.mkdir()
     for name in ("a.wav", "b.wav"):
@@ -85,6 +87,7 @@ def test_cancelled_scan_keeps_previous_index(tmp_path):
             check=True,
         )
     scanner = MusicScanner(str(music))
+    monkeypatch.setattr(scanner, "CACHE_FILE", str(tmp_path / "cache.json"))
     assert len(asyncio.run(scanner.scan())) == 2
 
     # 第二次扫描一开始就取消：必须保留原索引而不是写入半截结果

@@ -38,6 +38,7 @@ class PluginManager:
     def __init__(self, plugins_dir: str = ""):
         self._plugins_dir = plugins_dir or str(Path(__file__).parent / "plugins")
         self._providers: dict[str, SearchProvider] = {}  # name -> provider instance
+        self._provider_source: dict[str, str] = {}  # provider.name -> 插件文件名
         self._loaded: set[str] = set()  # 已尝试加载的插件文件名（避免重复 import）
         self._available: Optional[list[str]] = None  # discover() 进程级缓存
         self._empty_logged = False
@@ -82,6 +83,7 @@ class PluginManager:
                     try:
                         provider = attr()
                         self._providers[provider.name] = provider
+                        self._provider_source[provider.name] = plugin_name
                         # R5-A1: 关键一步——写入全局注册中心
                         register_provider(provider)
                         logger.info(f"[Plugins] 加载插件成功: {plugin_name} -> {provider.name}")
@@ -137,15 +139,19 @@ class PluginManager:
         return self._providers
 
     def apply_enabled(self, enabled_list: Optional[list[str]]) -> None:
-        """R5-A1: 配置变更后即时启停插件音源（未启用/被删除的插件从注册中心移除）"""
+        """R5-A1: 配置变更后即时启停插件音源（未启用/被删除的插件从注册中心移除）
+
+        enabled_list 为空表示"启用全部插件"；非空时只保留其中列出的插件文件。
+        """
         from app.search import unregister_provider
 
         available = set(self.discover())
         enabled = set(enabled_list or []) or available
         for name in list(self._providers):
-            plugin_file = name
-            if plugin_file not in enabled:
+            source_file = self._provider_source.get(name, name)
+            if source_file not in enabled:
                 self._providers.pop(name, None)
+                self._provider_source.pop(name, None)
                 unregister_provider(name)
                 logger.info(f"[Plugins] 音源已停用: {name}")
         for plugin_name in available & enabled:
@@ -164,6 +170,7 @@ class PluginManager:
         """卸载插件（同时从全局注册中心移除）"""
         if name in self._providers:
             del self._providers[name]
+            self._provider_source.pop(name, None)
             try:
                 from app.search import unregister_provider
                 unregister_provider(name)
