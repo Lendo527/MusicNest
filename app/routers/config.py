@@ -19,6 +19,7 @@ from app.core import (
     __version__,
     _check_miot,
     _create_background_task,
+    _detect_lan_server_host,
     _ensure_server_host,
     _generate_device_id,
     _init_miot_client,
@@ -163,12 +164,56 @@ async def api_update_check() -> dict:
     return {"code": 0, "data": result}
 
 
+async def _ensure_default_device_selection() -> None:
+    """R3-03: 首次登录/首次发现设备时默认勾选，避免语音/拦截/播放静默失效
+
+    规则：当前没有任何已勾选设备时，自动启用第一台在线设备（多设备由前端提示继续选择）。
+    """
+    try:
+        if config.get("_device_autoselect_done", False):
+            return
+        selections: dict = dict(config.get("device_selections", {}) or {})
+        if any(bool(v) for v in selections.values()):
+            config.set("_device_autoselect_done", True)
+            return
+        client = await _check_miot()
+        devices = await client.get_device_list()
+        if not devices:
+            return
+        online = [d for d in devices if d.get("presence") == "online"]
+        target = (online or devices)[0]
+        did = target.get("deviceID", "")
+        if not did:
+            return
+        selections[did] = True
+        config.set("device_selections", selections)
+        # 只自动启用一次：用户之后主动取消全部勾选时不再被重新打开
+        config.set("_device_autoselect_done", True)
+        logger.info(
+            "[DeviceSelect] 首次发现设备，默认启用: %s (%s...)；其余设备可在设备页勾选",
+            target.get("name", ""), did[:12],
+        )
+    except Exception as e:
+        logger.debug(f"[DeviceSelect] 默认勾选设备失败（忽略）: {e}")
+
+
+@router.get("/api/config/server_host/detect")
+async def api_detect_server_host() -> dict:
+    """R3-18: 自动检测本机局域网地址，供设置页一键填回 server_host（NAS 换网后自救）"""
+    host = _detect_lan_server_host()
+    if not host:
+        return {"code": 1, "msg": "未检测到可用的局域网地址，请手动填写"}
+    return {"code": 0, "data": {"server_host": host}}
+
+
 @router.get("/api/devices")
 async def api_devices() -> dict:
     """设备列表（含勾选状态）"""
     try:
         client = await _check_miot()
         devices = await client.get_device_list()
+        # R3-03: 老用户/首装都自愈一次默认勾选
+        await _ensure_default_device_selection()
         # 合并本地勾选状态
         selections: dict = config.get("device_selections", {})
         for d in devices:
@@ -189,10 +234,15 @@ async def api_devices_select(body: dict) -> dict:
     selected = body.get("selected", False)
     if not device_id:
         return {"code": 1, "msg": "缺少 device_id"}
-    selections: dict = config.get("device_selections", {})
-    selections[device_id] = bool(selected)
-    config.set("device_selections", selections)
+    # N-6: 先校验再写配置——旧实现先落盘再用 int 切片打日志，500 后配置已被污染
+    if not isinstance(device_id, str):
+        return {"code": 1, "msg": "device_id 必须是字符串"}
+    if not isinstance(selected, bool):
+        return {"code": 1, "msg": "selected 必须是布尔值"}
     logger.info(f"[DeviceSelect] device={device_id[:12]}... selected={selected}")
+    selections: dict = config.get("device_selections", {})
+    selections[device_id] = selected
+    config.set("device_selections", selections)
     return {"code": 0, "msg": "ok"}
 
 
@@ -234,6 +284,8 @@ async def api_devices_auth(body: dict) -> dict:
                 reset_token_invalid()
                 # H-1: 首次登录后立即探测 LAN IP，避免容器内 localhost 导致音箱拉流失败
                 _ensure_server_host()
+                # R3-03: 首次登录后默认勾选设备，避免语音/拦截/播放静默失效
+                await _ensure_default_device_selection()
                 # 启动对话监控和媒体状态轮询
                 if config.get("conversation_monitor_enabled", True):
                     await _start_monitor()
@@ -284,6 +336,8 @@ async def api_devices_auth(body: dict) -> dict:
                 reset_token_invalid()
                 # H-1: 首次登录后立即探测 LAN IP，避免容器内 localhost 导致音箱拉流失败
                 _ensure_server_host()
+                # R3-03: 首次登录后默认勾选设备，避免语音/拦截/播放静默失效
+                await _ensure_default_device_selection()
                 # 启动对话监控和媒体状态轮询
                 if config.get("conversation_monitor_enabled", True):
                     await _start_monitor()

@@ -231,8 +231,12 @@ class MinaHTTPClient:
         message = {"action": "stop", "media": "app_ios"}
         return await self._ubus_request(device_id, "player_play_operation", "mediaplayer", message) is not None
 
-    async def stop_all_media(self, device_id: str) -> None:
-        """停止音箱所有媒体通道的播放（并发发送，最快停止）"""
+    async def stop_all_media(self, device_id: str) -> bool:
+        """停止音箱所有媒体通道的播放（并发发送，最快停止）
+
+        Returns:
+            True 表示至少有一个通道 stop 成功；全部失败返回 False（供调用方重试）
+        """
         tasks = [
             asyncio.wait_for(self.player_pause(device_id), timeout=3.0),
             asyncio.wait_for(self._ubus_request(
@@ -262,6 +266,7 @@ class MinaHTTPClient:
             logger.warning(f"[MIoT] stop_all_media 全部失败: device_id={device_id[:12]}...")
         else:
             logger.info(f"[MIoT] stop_all_media 成功 {success_count}/{len(results)}: {device_id[:12]}...")
+        return success_count > 0
 
     async def set_volume(self, device_id: str, volume: int) -> bool:
         """设置音量 (0-100)"""
@@ -318,14 +323,23 @@ class MinaHTTPClient:
 
         V-8: 0.2s 轮询链路对每次请求加请求级短超时（默认 3s），
         避免单个接口抖动把整个轮询（以及后续指令）阻塞 15~30s。
+        R-13: 内外层共用一个 deadline，避免 "userprofile 3s + UBus 3s" 超出外层
+        轮询超时；userprofile 超时同样计入失败/冷却。
         """
+        deadline = time.monotonic() + timeout
+
+        def _remaining() -> float:
+            return max(0.5, deadline - time.monotonic())
+
         # 方法一：userprofile API
         try:
             messages = await asyncio.wait_for(
-                self._get_latest_ask_via_userprofile(device_id, hardware, limit), timeout=timeout
+                self._get_latest_ask_via_userprofile(device_id, hardware, limit), timeout=_remaining()
             )
         except asyncio.TimeoutError:
             logger.debug("[MIoT] userprofile API 超时(%.1fs)，回退 UBus", timeout)
+            # R-13: 超时也算一次失败，避免慢接口永远不进冷却
+            self._note_userprofile_failure("timeout")
             messages = []
         if messages:
             return messages
@@ -333,7 +347,9 @@ class MinaHTTPClient:
         # 方法二：UBus nlp_result_get（userprofile 无结果是常态，不打 INFO 避免 0.2s 轮询刷屏）
         logger.debug("[MIoT] userprofile API 无结果，尝试 UBus nlp_result_get...")
         try:
-            messages = await asyncio.wait_for(self.get_latest_ask_by_ubus(device_id), timeout=timeout)
+            messages = await asyncio.wait_for(
+                self.get_latest_ask_by_ubus(device_id), timeout=_remaining()
+            )
         except asyncio.TimeoutError:
             logger.debug("[MIoT] UBus nlp_result_get 超时(%.1fs)", timeout)
             messages = []

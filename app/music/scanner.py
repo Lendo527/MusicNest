@@ -1,6 +1,7 @@
 """NAS 音乐库扫描器 - 支持多层文件夹结构 + 歌词关联"""
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -10,6 +11,11 @@ from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+
+def song_key(filepath: str) -> str:
+    """N-9: 稳定的播放键（filepath 的 md5 前 16 位），与 core._song_key 保持同一算法"""
+    return hashlib.md5((filepath or "").encode("utf-8")).hexdigest()[:16]
 
 # 支持的音乐文件扩展名
 SUPPORTED_EXTENSIONS = {".mp3", ".flac", ".wav", ".ogg", ".m4a", ".wma", ".aac"}
@@ -143,6 +149,8 @@ class MusicScanner:
             "started_at": 0.0, "finished_at": 0.0,
             "added": 0, "removed": 0, "failed": 0,
         }
+        # N-9: 播放键 → filepath 索引（扫描/增删时同步维护），播放请求 O(1) 反查
+        self._key_index: dict[str, str] = {}
         self._load_cache()  # 启动时立即加载缓存
 
     def _get_async_lock(self) -> asyncio.Lock:
@@ -224,6 +232,7 @@ class MusicScanner:
         B13: 文件存在性检查改为惰性 — 大库启动时不阻塞，首次 scan 时再校验。
         """
         cache_path = Path(self.CACHE_FILE)
+        self._key_index = {}  # N-9: 重新加载前清空旧索引
         if not cache_path.exists():
             return False
         import json
@@ -274,6 +283,7 @@ class MusicScanner:
         # 标记需要惰性校验，get_songs/search 等读取时按需过滤
         self._songs = valid_songs
         self._cache_validated = False  # 标记未校验文件存在性
+        self._rebuild_key_index_locked()  # N-9: 同步播放键索引
 
         # 不在此设置 _scan_time：仅从缓存加载不代表执行过扫描，
         # _scan_time 应只在 scan()/scan_new() 实际扫描后设置
@@ -338,6 +348,7 @@ class MusicScanner:
                 return
             self._music_path = new_path
             self._songs = []
+            self._key_index = {}  # N-9
             self._scan_time = None
             self._cache_validated = False
         logger.info(f"[Scanner] 音乐库根目录已切换: {new_path}（等待重新扫描）")
@@ -446,77 +457,128 @@ class MusicScanner:
     async def scan(self) -> list[dict]:
         """扫描音乐目录，返回歌曲列表"""
         async with self._get_async_lock():
-            songs: list[dict] = []
-            root = Path(self._music_path)
+            # N-2: 一进锁就置 running=True——大目录遍历/ffprobe 期间进度保持"扫描中"，
+            # 前端轮询与重复点击守卫都不会误判为已完成；异常也保证复位
+            self.begin_scan_progress(force=True)
+            try:
+                return await self._scan_locked()
+            except Exception as e:
+                logger.error("[Scanner] 扫描失败: %s", e, exc_info=True)
+                raise
+            finally:
+                self.end_scan_progress()
 
-            if not root.exists():
+    async def _scan_locked(self) -> list[dict]:
+        """扫描主体（调用方已持有 async 锁并置 running=True）"""
+        songs: list[dict] = []
+        root = Path(self._music_path)
+
+        if not root.exists():
+            with self._thread_lock:
                 self._songs = []
                 self._scan_time = time.time()
-                return []
+                self._key_index = {}
+            return []
 
-            # P1-10: 记录旧索引用于差异统计
-            with self._thread_lock:
-                old_paths = {s.get("filepath", "") for s in self._songs}
-            failed_count = 0
+        # P1-10: 记录旧索引用于差异统计
+        with self._thread_lock:
+            old_paths = {s.get("filepath", "") for s in self._songs}
+        failed_count = 0
 
-            # 第一步：收集所有音乐文件
-            # rglob + 每文件多次 stat 是同步 IO（NAS 上每次 stat 都是一次网络往返），
-            # 放入线程执行避免阻塞事件循环（万首库同步遍历会卡住 0.2s 轮询数秒）
-            audio_files = await asyncio.to_thread(self._collect_audio_files, root)
+        # 第一步：收集所有音乐文件
+        # rglob + 每文件多次 stat 是同步 IO（NAS 上每次 stat 都是一次网络往返），
+        # 放入线程执行避免阻塞事件循环（万首库同步遍历会卡住 0.2s 轮询数秒）
+        audio_files = await asyncio.to_thread(self._collect_audio_files, root)
+        with self._thread_lock:
             self._scan_progress.update({
-                "running": True, "processed": 0, "total": len(audio_files),
-                "current": "", "started_at": time.time(),
-                "finished_at": 0.0, "added": 0, "removed": 0, "failed": 0,
+                "total": len(audio_files), "processed": 0, "current": "",
             })
 
-            # 第二步：并发解析歌曲信息
-            sem = asyncio.Semaphore(10)  # 最多 10 个并发 ffprobe
+        # 第二步：并发解析歌曲信息
+        sem = asyncio.Semaphore(10)  # 最多 10 个并发 ffprobe
 
-            async def process_file(filepath):
-                async with sem:
-                    self._scan_progress["current"] = str(filepath)
-                    try:
-                        result = await self._build_song_metadata(filepath, root)
-                        return result
-                    except Exception:
-                        nonlocal failed_count
-                        failed_count += 1
-                        raise
-                    finally:
-                        self._scan_progress["processed"] = self._scan_progress.get("processed", 0) + 1
+        async def process_file(filepath):
+            async with sem:
+                self._scan_progress["current"] = str(filepath)
+                try:
+                    result = await self._build_song_metadata(filepath, root)
+                    return result
+                except Exception:
+                    nonlocal failed_count
+                    failed_count += 1
+                    raise
+                finally:
+                    self._scan_progress["processed"] = self._scan_progress.get("processed", 0) + 1
 
-            tasks = [process_file(fp) for fp in audio_files]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            songs = [s for s in results if isinstance(s, dict)]
+        tasks = [process_file(fp) for fp in audio_files]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        songs = [s for s in results if isinstance(s, dict)]
 
-            # 按 artist → album → title 排序
-            songs.sort(key=lambda s: (s["artist"].lower(), s["album"].lower(), s["title"].lower()))
+        # 按 artist → album → title 排序
+        songs.sort(key=lambda s: (s["artist"].lower(), s["album"].lower(), s["title"].lower()))
 
-            # H2: 赋值与取快照打包进同一 _thread_lock 临界区，
-            # 避免与 remove_* 之间的 TOCTOU 竞态（remove_* 可能在赋值与写缓存之间改写 self._songs）
-            with self._thread_lock:
-                self._songs = songs
-                self._scan_time = time.time()
-                self._cache_validated = True  # scan 已全量校验文件存在性
-                snapshot = list(self._songs)
-            new_paths = {s.get("filepath", "") for s in snapshot}
+        # H2: 赋值与取快照打包进同一 _thread_lock 临界区，
+        # 避免与 remove_* 之间的 TOCTOU 竞态（remove_* 可能在赋值与写缓存之间改写 self._songs）
+        with self._thread_lock:
+            self._songs = songs
+            self._scan_time = time.time()
+            self._cache_validated = True  # scan 已全量校验文件存在性
+            self._rebuild_key_index_locked()  # N-9
+            snapshot = list(self._songs)
+        new_paths = {s.get("filepath", "") for s in snapshot}
+        with self._thread_lock:
             self._scan_progress.update({
-                "running": False,
                 "processed": len(audio_files),
-                "current": "",
-                "finished_at": time.time(),
                 "added": len(new_paths - old_paths),
                 "removed": len(old_paths - new_paths),
                 "failed": failed_count,
             })
-            # 锁外写文件，snapshot 已固定；json 序列化大库可达数 MB，放入线程避免阻塞事件循环
-            await asyncio.to_thread(self._write_cache_with_snapshot, snapshot)
-            return songs
+        # 锁外写文件，snapshot 已固定；json 序列化大库可达数 MB，放入线程避免阻塞事件循环
+        await asyncio.to_thread(self._write_cache_with_snapshot, snapshot)
+        return songs
 
     def get_scan_progress(self) -> dict:
         """P1-10: 返回当前/最近一次扫描进度与差异摘要"""
         with self._thread_lock:
             return dict(self._scan_progress)
+
+    def begin_scan_progress(self, force: bool = False) -> bool:
+        """N-2: 扫描入口立即置 running=True
+
+        Returns:
+            True=可以开始扫描；False=已有扫描在跑（API 守卫用）
+        """
+        with self._thread_lock:
+            if self._scan_progress.get("running") and not force:
+                return False
+            self._scan_progress.update({
+                "running": True, "processed": 0, "total": 0, "current": "",
+                "started_at": time.time(), "finished_at": 0.0,
+                "added": 0, "removed": 0, "failed": 0,
+            })
+            return True
+
+    def end_scan_progress(self) -> None:
+        """N-2: 扫描结束（含异常）保底复位 running"""
+        with self._thread_lock:
+            self._scan_progress["running"] = False
+            self._scan_progress["current"] = ""
+            self._scan_progress["finished_at"] = time.time()
+
+    def _rebuild_key_index_locked(self) -> None:
+        """N-9: 重建播放键索引（调用方需持有 _thread_lock）"""
+        self._key_index = {
+            song_key(s.get("filepath", "")): s.get("filepath", "")
+            for s in self._songs if s.get("filepath")
+        }
+
+    def get_filepath_by_key(self, key: str) -> Optional[str]:
+        """N-9: 播放键 O(1) 反查 filepath（替代每次请求全库 md5 扫描）"""
+        if not key:
+            return None
+        self._ensure_validated()
+        with self._thread_lock:
+            return self._key_index.get(key)
 
     async def scan_new(self, filepaths: list[str]) -> int:
         """增量扫描指定路径，将新文件合并到现有缓存"""
@@ -561,6 +623,7 @@ class MusicScanner:
                     self._songs.extend(new_songs)
                     self._songs.sort(key=lambda s: (s["artist"].lower(), s["album"].lower(), s["title"].lower()))
                     self._scan_time = time.time()  # 增量扫描也更新扫描时间
+                    self._rebuild_key_index_locked()  # N-9
                 await asyncio.to_thread(self._save_cache)
             return len(new_songs)
 
@@ -592,6 +655,7 @@ class MusicScanner:
         with self._thread_lock:
             if 0 <= index < len(self._songs):
                 removed = self._songs.pop(index)
+                self._rebuild_key_index_locked()  # N-9
                 self._save_cache()
                 return removed
             return None
@@ -610,6 +674,7 @@ class MusicScanner:
             for i, s in enumerate(self._songs):
                 if s.get("filepath") == filepath:
                     self._songs.pop(i)
+                    self._rebuild_key_index_locked()  # N-9
                     self._save_cache()
                     return True
             return False
@@ -621,6 +686,7 @@ class MusicScanner:
             self._songs = [s for s in self._songs if (s.get("artist") or "").strip() != artist_name.strip()]
             removed = before - len(self._songs)
             if removed > 0:
+                self._rebuild_key_index_locked()  # N-9
                 self._save_cache()
             return removed
 
@@ -641,6 +707,7 @@ class MusicScanner:
             ]
             removed = before - len(self._songs)
             if removed > 0:
+                self._rebuild_key_index_locked()  # N-9
                 self._save_cache()
             return removed
 

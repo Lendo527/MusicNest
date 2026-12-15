@@ -21,7 +21,7 @@
 MusicNest 是一个运行在 NAS / 服务器上的 Docker 化音乐管理服务，把你的本地音乐库（按 `歌手/专辑/歌曲` 多层目录组织）接入小米生态：通过**小爱同学语音指令**或**Web 管理界面**即可在小爱音箱上播放 NAS 上的音乐，并支持**在线搜索下载**（酷我 / 网易云）以补充曲库。
 
 - **后端**：FastAPI + uvicorn + asyncio（Python 3.11+）
-- **前端**：单文件 HTML + Bootstrap 5 + 原生 JS（无构建步骤，零依赖）
+- **前端**：单文件 HTML + Bootstrap 5 + 原生 JS（无构建步骤，零依赖）；Bootstrap CSS/JS/Icons 已内置到 `app/static/vendor/`，NAS 断外网也能正常布局与弹窗
 - **设备侧**：小米 MiOT / MiNA HTTP API（设备控制、播放、UBus 请求）
 - **运行**：Docker / docker compose（含静态编译 ffmpeg）
 
@@ -33,7 +33,7 @@ MusicNest 是一个运行在 NAS / 服务器上的 Docker 化音乐管理服务�
 - **多层目录扫描**：支持 `Artist/Album/song.mp3`、`Artist - Album/01 - song.flac`、`Disc 1/...` 等常见结构
 - **ffprobe 元数据**：自动读取 tag（标题/歌手/专辑/时长），路径作为 fallback
 - **歌词关联**：自动匹配同名 `.lrc` / `.txt` 歌词文件
-- **封面提取**：从音频文件中提取封面图缓存到 `/data`，无封面回退黑胶唱片 SVG
+- **封面提取**：从音频文件中提取封面图缓存到 `/data`，无封面回退黑胶唱片 SVG（并用 `.nocover` 标记，避免每次请求重跑 ffmpeg）
 - **原子缓存**：扫描结果持久化为 `songs_cache.json`（原子写入 + schema 校验），启动秒级恢复
 - **增量扫描**：新增歌曲无需全库重扫，`scan_new` 增量合并
 - **流式转码**：`wav/flac/ogg/m4a/wma/aac` → `mp3` 实时转码播放，边转边播不占内存
@@ -124,7 +124,13 @@ MusicNest 是一个运行在 NAS / 服务器上的 Docker 化音乐管理服务�
 
 - **轨道 1（ConversationMonitor）**：轮询小爱的对话记录，捕获"播放 XX"等指令
 - **轨道 2（MediaWatcher）**：高频轮询媒体播放状态，检测到外部播放立即拦截
-- **协同**：轨道 2 拦截后调用 `mark_query_handled` 通知轨道 1 避免重复处理
+- **协同**：轨道 2 拦截后调用 `try_claim_query` 原子认领，通知轨道 1 避免重复处理
+- **解耦**：两条轨道都只负责"检出 + 入队"，stop 与语音执行放在独立 worker，
+  任一设备拦截（在线搜索最长 10s+）不会阻塞其它设备的状态轮询
+- **保守判定**：设备未回报曲名/时长（部分机型 `status=1` 时 detail 尚未填充）时按"自己播放"处理，
+  避免自己的播放被误杀；标题需近似相等（SequenceMatcher≥0.7），同名但时长明显不同判为原生
+- **重启不重放**：对话游标落盘到 `/data/monitor_state.json`，容器重启不会重放最近 15s 的指令
+- **开关成对**：关闭「对话监控」后不再自动拉起轨道 2（避免 monitor=None 时只 stop 不执行指令）
 
 ---
 
@@ -204,7 +210,7 @@ docker compose up -d --build
 | `voice_feedback_enabled` | `false` | 查询/失败类指令用一句 ≤10 字 TTS 反馈 |
 | `tts_duck_enabled` | `false` | 检测到小爱原生起播时先临时降音量，拦截完成后自动恢复 |
 | `tts_duck_volume` | `15` | 上面的临时音量值（0-100） |
-| `native_guard_mode` | `enforce` | 原生播放识别：`enforce` 指纹校验并拦截 / `shadow` 只告警不拦截 / `off` 仅按 15s 窗口判断 |
+| `native_guard_mode` | `enforce` | 原生播放识别：`enforce` 指纹校验并拦截 / `shadow` 只告警不拦截 / `off` 关闭指纹校验，仍按 15s 自播窗口拦截（不是"完全关闭"） |
 
 > 首次部署建议先跑 `shadow` 观察 1~3 天：`/data/debug.log` 过滤 `[MediaWatcher]`
 > 可见「起播观测」与「指纹不一致」记录，确认无误杀后再切回 `enforce`。
@@ -223,12 +229,12 @@ docker compose up -d --build
 
 | 模块 | 端点示例 | 说明 |
 |------|---------|------|
-| 系统 | `GET /api/status` `GET /api/config` `POST /api/config` | 服务状态、配置读写 |
-| 设备 | `GET /api/devices` `POST /api/devices/select` `POST /api/devices/auth` | 设备列表/勾选/扫码登录 |
+| 系统 | `GET /api/status` `GET /api/config` `POST /api/config` `GET /api/config/server_host/detect` | 服务状态、配置读写、局域网地址自动检测 |
+| 设备 | `GET /api/devices` `POST /api/devices/select` `POST /api/devices/auth` | 设备列表/勾选/扫码登录（首次登录自动启用首台设备） |
 | 音乐库 | `GET /api/music/songs` `GET /api/music/artists` `GET /api/music/albums` `GET /api/music/scan` | 扫描/浏览本地音乐 |
 | 播放控制 | `POST /api/player/play` `POST /api/player/next` `POST /api/player/volume` `GET /api/player/state` | 播放/切歌/音量/状态 |
 | 播放列表 | `POST /api/player/playlist` `GET /api/player/progress` `POST /api/player/seek` | 列表/进度/拖动 |
-| 流媒体 | `GET /api/music/play/{idx}` `GET /api/music/proxy/{hash}` `GET /api/music/cover/{idx}` | 流式播放/代理/封面 |
+| 流媒体 | `GET /api/music/play/{idx}` `GET /api/music/play/key/{key}` `GET /api/music/proxy/{hash}` `GET /api/music/cover/{idx}` | 流式播放（稳定 key 路由 O(1) 反查）/代理/封面 |
 | 在线搜索 | `GET /api/search/online` `GET /api/artist/{src}/{id}` `GET /api/album/{src}/{id}` | 酷我/网易云搜索 |
 | 下载 | `POST /api/download/song` `POST /api/download/album` `GET /api/download/tasks` | 下载歌曲/专辑/任务管理 |
 | 歌单 | `GET /api/playlist` `POST /api/playlist` `POST /api/playlist/{id}` | 本地歌单 CRUD |
@@ -329,6 +335,8 @@ musicnest/
 │   ├── templates/
 │   │   └── index.html       # 单文件前端
 │   └── static/
+│       ├── js/app.js        # 前端逻辑（ESM）
+│       ├── vendor/          # Bootstrap CSS/JS/Icons + 字体（离线内置，无 CDN 依赖）
 │       ├── musicnest-logo.svg
 │       ├── musicnest-logo.png
 │       └── vinyl.svg        # 默认封面
@@ -401,6 +409,35 @@ docker compose up -d --build
 | 播放卡顿 | 本地 flac 转码可能较慢，考虑预转 mp3 |
 | 进度条不更新 | 检查 `/api/player/progress` 响应，UBus 可能未返回 media_data |
 | 重复触发 | 确认 `_last_own_play_at` per-device 追踪生效，预热首轮不拦截 |
+| 断外网页面样式/弹窗崩 | 第三轮起 Bootstrap 已内置到 `app/static/vendor/`，如仍异常请确认镜像包含该目录 |
+| 手机端控件点不到 | 390px 下播放器改为"一层核心控制 + 更多面板"，音量/设备/定时/队列/歌词在「更多」里 |
+| 点了播放没声音 | 设备页确认该音箱已启用；设置页用「自动检测」核对 `server_host`，并检查 `[Player]` 日志 |
+
+---
+
+## 🔧 第三轮修复说明（2026-12-15）
+
+本轮合并三份复审报告（缺陷 N-1~N-18、拦截 R-1~R-20、体验 R3-01~R3-26），要点：
+
+- **拦截链路**：设备曲目详情缺失不再误杀自己的播放；拦截执行移到独立 worker（多设备不互相阻塞）；
+  在线播放先结束压制再下发并按 0.6s 状态校验补发；关闭对话监控后不再单独拉起轨道 2；
+  stop 失败按 3 次退避重试；指纹判定改为近似相等；shadow 置 NATIVE 保持 0.2s 采样；
+  冷却字典与设备列表定期裁剪；`last_error` 按设备记录。
+- **队列与重启**：认领窗口不再因排队过期；多设备去重按说话时刻计时；对话游标落盘，重启不重放指令。
+- **配置与接口**：`netease_cookie_set` 等派生字段可原样回传；歌单/闹钟/设备勾选/删除入参类型校验；
+  睡眠定时非法 `mode` 明确报错；下载 canceled 成为可统计/可清空的终态，取消 loading 任务不再假成功；
+  下载并发数修改后即时生效；播放键路由改为 O(1) 索引（不再 1 万首截断）；
+  下载音质显式选择优先（`flac/320k/192k/128k`），`flac_priority` 只决定未指定时的默认值。
+- **封面与静态资源**：修复拆分后默认封面 404；无封面打 `.nocover` 标记，避免每请求跑 ffmpeg。
+- **前端体验**：Bootstrap 本地化；390px 播放器分层；首次登录自动启用首台设备并在 0 台时给出横幅；
+  "下一首播放"插到当前播放之后；搜索空态与计数；收藏状态五视图一致；设置页分组 + sticky 保存；
+  拦截诊断卡；健康度区分"未验证"；设备页全选与说明；歌词/音乐库头部移动端适配；
+  在线搜索"已在库"；统一设备解析与批量播放；语音指令页可搜索并补全类型；下载时间线与搜索。
+
+**本轮未做（超出个人内网自用边界或收益偏低）**：service worker/PWA 离线壳、在线歌词抓取、
+重复歌曲检测视图、全屏歌词、账号鉴权体系。以上如需可单独立项。
+
+> ⚠️ 全站仍无鉴权，仅限内网单用户使用，请勿将 58092 端口映射到公网。
 
 ---
 

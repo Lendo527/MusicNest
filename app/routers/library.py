@@ -21,6 +21,7 @@ from app.core import (
     _cleanup_cover_cache,
     _cleanup_dir_after_index_delete,
     _create_background_task,
+    _default_cover_response,
     _delete_song_by_filepath,
     _ensure_transcode_cached,
     _fix_play_state_after_delete,
@@ -74,7 +75,9 @@ async def api_search(body: dict) -> dict:
 @router.get("/api/music/scan")
 async def api_music_scan() -> dict:
     """手动扫描 NAS 音乐库（P1-10: 改为后台任务，立即返回，前端轮询进度）"""
-    if scanner.get_scan_progress().get("running"):
+    # N-2: 守卫与感知都基于 scanner 的 running 标志（进入扫描前立即置位），
+    # 避免大目录遍历期间 running 仍为 false 导致重复投递扫描任务
+    if not scanner.begin_scan_progress():
         return {"code": 0, "data": {"started": False, "running": True,
                                     "progress": scanner.get_scan_progress()}}
 
@@ -230,14 +233,24 @@ async def api_music_favorite(body: dict) -> dict:
     return {"code": 0, "data": {"favorite": new_state}}
 
 
+async def _apply_favorites(songs: list[dict]) -> list[dict]:
+    """R3-08: 统一给歌曲列表打收藏标记，保证 全部/收藏/历史/最近/待整理 五个视图一致"""
+    try:
+        fav_paths = set(await get_favorite_filepaths())
+    except Exception:
+        fav_paths = set()
+    for s in songs:
+        s["favorite"] = s.get("filepath", "") in fav_paths
+    return songs
+
+
 @router.get("/api/music/history")
 async def api_music_history(limit: int = 100) -> dict:
     """获取最近播放（按最近一次播放时间倒序、去重）"""
     limit = min(max(limit, 1), 500)
     paths = await get_history_filepaths(limit)
     songs = await asyncio.to_thread(_songs_with_index, paths)
-    for s in songs:
-        s["favorite"] = False
+    await _apply_favorites(songs)
     return {"code": 0, "data": {"songs": songs, "total": len(songs)}}
 
 
@@ -268,6 +281,7 @@ async def api_music_suspects(limit: int = 200) -> dict:
             suspects.append(item)
             if len(suspects) >= limit:
                 break
+    await _apply_favorites(suspects)
     return {"code": 0, "data": {"songs": suspects, "total": len(suspects)}}
 
 
@@ -283,6 +297,7 @@ async def api_music_recent(limit: int = 100) -> dict:
         s = dict(s)
         s["_idx"] = idx
         songs.append(s)
+    await _apply_favorites(songs)
     return {"code": 0, "data": {"songs": songs, "total": len(songs)}}
 
 
@@ -326,14 +341,11 @@ async def api_music_play_by_key(song_key: str, request: Request) -> Response:
 
     必须先于 /api/music/play/{song_index} 注册，否则 "key" 会被当成 int 解析失败。
     """
-    target = None
-    for s in scanner.get_songs(limit=10000):
-        if hashlib.md5(s.get("filepath", "").encode("utf-8")).hexdigest()[:16] == song_key:
-            target = s
-            break
-    if target is None:
+    # N-9: O(1) 反查（扫描/增删时维护的 key→filepath 索引），不再每次请求遍历+md5 全库
+    filepath = scanner.get_filepath_by_key(song_key)
+    if not filepath:
         return JSONResponse({"code": 1, "msg": "歌曲不存在"}, status_code=404)
-    return await _serve_song_file(target.get("filepath", ""), request)
+    return await _serve_song_file(filepath, request)
 
 
 @router.get("/api/music/play/{song_index}")
@@ -526,8 +538,12 @@ async def api_music_cover(song_index: int) -> Response:
         await asyncio.to_thread(_cleanup_cover_cache, cache_dir)
     cache_key = hashlib.md5(filepath.encode()).hexdigest()
     cache_path = cache_dir / f"{cache_key}.jpg"
+    nocover_path = cache_dir / f"{cache_key}.nocover"
 
     if not cache_path.exists():
+        # R3-05: 已知无封面 → 直接返回默认图，不再为每个请求跑一次 ffmpeg
+        if nocover_path.exists():
+            return _default_cover_response()
         # 提取到唯一临时文件后原子替换：多个请求并发提取同一封面时，
         # 直接 -y 写最终路径会出现一个请求读到另一 ffmpeg 写了一半的图片
         tmp_cover = cache_dir / f"{cache_key}.{os.getpid()}.{int(time.time() * 1000)}.part"
@@ -550,48 +566,38 @@ async def api_music_cover(song_index: int) -> Response:
                 logger.warning(f"[Cover] ffmpeg 提取封面超时: {filepath}")
                 with contextlib.suppress(OSError):
                     tmp_cover.unlink(missing_ok=True)
-                default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
-                if os.path.isfile(default_svg):
-                    return FileResponse(default_svg, media_type="image/svg+xml")
-                return Response(status_code=404)
+                return _default_cover_response()
             if proc.returncode != 0 or not tmp_cover.exists():
-                # 无封面 → 返回默认黑胶唱片图
+                # 无封面 → 打标记并返回默认黑胶唱片图（后续请求不再重跑 ffmpeg）
                 with contextlib.suppress(OSError):
                     tmp_cover.unlink(missing_ok=True)
-                default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
-                if os.path.isfile(default_svg):
-                    return FileResponse(default_svg, media_type="image/svg+xml")
-                return Response(status_code=404)
+                with contextlib.suppress(OSError):
+                    nocover_path.touch()
+                return _default_cover_response()
             os.replace(tmp_cover, cache_path)
         except Exception:
             with contextlib.suppress(OSError):
                 tmp_cover.unlink(missing_ok=True)
-            default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
-            if os.path.isfile(default_svg):
-                return FileResponse(default_svg, media_type="image/svg+xml")
-            return Response(status_code=404)
+            return _default_cover_response()
 
-    return FileResponse(str(cache_path), media_type="image/jpeg")
+    return FileResponse(
+        str(cache_path), media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @router.get("/api/music/artist_cover")
 async def api_music_artist_cover(artist: str = "") -> Response:
     """获取歌手封面图片（优先 artist.jpg/png，其次 cover.jpg/png）"""
     if not artist:
-        return Response(status_code=404)
+        return _default_cover_response()
     music_path = config.get("music_path", "/music")
     artist_dir = Path(music_path) / artist
     # 安全校验：防止 artist 参数包含 ../ 造成路径遍历
     if not _is_safe_path(str(artist_dir)):
-        default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
-        if os.path.isfile(default_svg):
-            return FileResponse(default_svg, media_type="image/svg+xml")
-        return Response(status_code=404)
+        return _default_cover_response()
     if not artist_dir.exists() or not artist_dir.is_dir():
-        default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
-        if os.path.isfile(default_svg):
-            return FileResponse(default_svg, media_type="image/svg+xml")
-        return Response(status_code=404)
+        return _default_cover_response()
     # 优先查找 artist.jpg（与扫描器逻辑一致），其次 cover.jpg
     for prefix in ("artist", "cover"):
         for ext in (".jpg", ".jpeg", ".png", ".webp"):
@@ -600,25 +606,19 @@ async def api_music_artist_cover(artist: str = "") -> Response:
                 media_type_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                                   ".png": "image/png", ".webp": "image/webp"}
                 return FileResponse(str(cover_path), media_type=media_type_map.get(ext, "image/jpeg"))
-    default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
-    if os.path.isfile(default_svg):
-        return FileResponse(default_svg, media_type="image/svg+xml")
-    return Response(status_code=404)
+    return _default_cover_response()
 
 
 @router.get("/api/music/album_cover")
 async def api_music_album_cover(artist: str = "", album: str = "") -> Response:
     """获取专辑封面图片（专辑目录下的 cover.jpg/png）"""
     if not artist or not album:
-        return Response(status_code=404)
+        return _default_cover_response()
     music_path = config.get("music_path", "/music")
     album_dir = Path(music_path) / artist / album
     # 安全校验：防止 artist/album 参数包含 ../ 造成路径遍历
     if not _is_safe_path(str(album_dir)):
-        default_svg = os.path.join(os.path.dirname(__file__), "static", "vinyl.svg")
-        if os.path.isfile(default_svg):
-            return FileResponse(default_svg, media_type="image/svg+xml")
-        return Response(status_code=404)
+        return _default_cover_response()
     return _serve_cover_from_dir(album_dir)
 
 
@@ -732,8 +732,11 @@ async def api_music_song_delete(request: Request) -> dict:
     filepath = body.get("filepath", "")
     # 兼容旧接口：如果没传 filepath 但传了 index，按 index 查找 filepath
     if not filepath and "index" in body:
-        songs = scanner.get_songs(limit=5000)
         idx_legacy = body["index"]
+        # N-6: 非整数 index（null/"abc"/bool）直接拒绝，不能落进比较/下标运算导致 500
+        if type(idx_legacy) is not int:
+            return JSONResponse({"code": 1, "msg": "index 必须是整数"}, status_code=400)
+        songs = scanner.get_songs(limit=5000)
         if 0 <= idx_legacy < len(songs):
             filepath = songs[idx_legacy].get("filepath", "")
     return await _delete_song_by_filepath(filepath)

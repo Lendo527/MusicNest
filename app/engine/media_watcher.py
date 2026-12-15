@@ -18,10 +18,12 @@
 """
 
 import asyncio
+import difflib
 import json
 import logging
 import re
 import time
+from collections import deque
 from enum import Enum
 from typing import Awaitable, Callable, Optional
 
@@ -57,6 +59,16 @@ VOICE_ACTIVE_WINDOW_SEC = 30.0
 # 单次状态请求超时（秒）— 避免单个 UBus 卡住整轮轮询（V-8）
 STATUS_TIMEOUT_SEC = 3.0
 
+# R-2: 拦截执行 worker 数量（轮询只负责检出/入队，stop+回调在 worker 中执行）
+INTERCEPT_WORKERS = 2
+
+# R-9: stop_all_media 全失败后的重试次数与退避基数（秒）
+STOP_RETRY_ATTEMPTS = 3
+STOP_RETRY_BACKOFF = 0.4
+
+# R-15: 冷却字典惰性裁剪周期（秒）
+COOLDOWN_PRUNE_INTERVAL = 60.0
+
 VALID_GUARD_MODES = ("off", "shadow", "enforce")
 
 
@@ -75,6 +87,15 @@ InterceptCallback = Callable[[str, Optional[str]], Awaitable[None]]
 def _normalize_title(text: str) -> str:
     """归一化曲名：去空白/标点/大小写差异，用于指纹比较"""
     return re.sub(r"[\s\-_.,，。·・()（）\[\]【】'\"!！?？/]", "", (text or "")).lower()
+
+
+def _titles_similar(a: str, b: str) -> bool:
+    """R-5: 归一化后近似相等（而非任意子串），避免"夜"匹配"夜曲"这类漏杀"""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.7
 
 
 class MediaWatcher:
@@ -124,8 +145,24 @@ class MediaWatcher:
         # P2V-11: 最近一次设备/轮询错误，供 /api/monitor/status 观测
         self._last_error: str = ""
 
+        # R-14: 按设备分片记录最近错误（成功只清自己，避免被同轮其它设备成功覆盖）
+        self._device_last_error: dict[str, tuple[str, float]] = {}
+
+        # R-2: 拦截执行与状态轮询解耦（轮询只检出+入队，worker 负责 stop+回调）
+        self._intercept_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
+        self._intercept_tasks: list[asyncio.Task] = []
+        # 同设备串行、跨设备并行的执行锁（避免同一设备两条指令的 stop/播放互相打断）
+        self._device_locks: dict[str, asyncio.Lock] = {}
+        self._last_cooldown_prune: float = 0.0
+
+        # R3-10: 最近拦截事件（供前端"拦截诊断"卡片展示）
+        self._recent_events: deque = deque(maxlen=20)
+
         # P2V-10: 已提示过"原始 info 解析异常"的设备，避免刷屏
         self._parse_warned: set[str] = set()
+
+        # R-1: 已提示过"status=1 但 detail 为空"的设备（每设备仅一次，便于确认影响面）
+        self._detail_missing_warned: set[str] = set()
 
     @property
     def is_running(self) -> bool:
@@ -168,6 +205,26 @@ class MediaWatcher:
 
         self._enabled = True
         self._task = asyncio.create_task(self._watch_loop())
+        # R-2: 拦截 worker 独立于轮询循环（多个 worker 保证多设备拦截互不阻塞）
+        self._intercept_tasks = [
+            asyncio.create_task(self._intercept_worker(i)) for i in range(INTERCEPT_WORKERS)
+        ]
+
+    def _record_event(self, device_id: str, action: str, query: str = "",
+                      status=None, own_track: Optional[dict] = None,
+                      reason: str = "", mode: str = "") -> None:
+        """R3-10: 记录一条拦截事件（最多 20 条，供前端诊断卡片展示）"""
+        self._recent_events.append({
+            "at": time.time(),
+            "device_id": device_id,
+            "device": device_id[:12],
+            "action": action,
+            "query": (query or "")[:120],
+            "status": status,
+            "own_title": (own_track or {}).get("title", ""),
+            "reason": reason,
+            "mode": mode,
+        })
 
     def update_devices(self, devices: list[dict], log: bool = True) -> list[str]:
         """V-11: 运行期设备增补/更新（新增设备自动纳入监控）
@@ -192,24 +249,50 @@ class MediaWatcher:
                 added.append(did)
         if added and log:
             logger.info("[MediaWatcher] 新增设备纳入监控: %s", ", ".join(x[:12] for x in added))
+        # R-19: 设备被删除/改名后做差集清理，避免对已不存在的设备持续轮询
+        if devices:
+            valid = {d.get("deviceID", "") for d in devices if d.get("deviceID")}
+            removed = [did for did in self._device_states if did not in valid]
+            for did in removed:
+                self._device_states.pop(did, None)
+                self._device_selected.pop(did, None)
+                self._last_status.pop(did, None)
+                self._last_fingerprint.pop(did, None)
+                self._consecutive_failures.pop(did, None)
+                self._paused_at.pop(did, None)
+                self._device_initialized.pop(did, None)
+                self._device_last_error.pop(did, None)
+                self._parse_warned.discard(did)
+                self._detail_missing_warned.discard(did)
+                self._last_intercept_key = {
+                    k: v for k, v in self._last_intercept_key.items() if k[0] != did
+                }
+            if removed and log:
+                logger.info("[MediaWatcher] 移除已不存在的设备: %s", ", ".join(x[:12] for x in removed))
         return added
 
     async def stop(self) -> None:
         self._enabled = False
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        for task in [self._task, *self._intercept_tasks]:
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._task = None
+        self._intercept_tasks = []
 
     def get_status(self) -> dict:
+        # R-14: 顶层 last_error 取"最近一次按设备记录的失败"，不会被其它设备成功清空
+        latest_error = max(self._device_last_error.values(), key=lambda x: x[1], default=None)
         return {
             "is_running": self.is_running,
             "poll_interval": self._poll_interval,
             "native_guard_mode": self._guard_mode(),
-            "last_error": self._last_error,
+            "last_error": latest_error[0] if latest_error else self._last_error,
+            "pending_intercepts": self._intercept_queue.qsize(),
+            "recent_events": list(self._recent_events)[-20:],
             "devices": [
                 {
                     "device_id": did,
@@ -217,6 +300,7 @@ class MediaWatcher:
                     "last_status": self._last_status.get(did, 0),
                     "fingerprint": self._last_fingerprint.get(did, ""),
                     "failures": self._consecutive_failures.get(did, 0),
+                    "last_error": self._device_last_error.get(did, ("", 0.0))[0],
                 }
                 for did, state in self._device_states.items()
             ],
@@ -326,22 +410,23 @@ class MediaWatcher:
                 self._client.get_player_status(device_id), timeout=STATUS_TIMEOUT_SEC
             )
         except asyncio.TimeoutError:
-            self._last_error = f"get_player_status timeout ({device_id[:12]})"
+            self._device_error(device_id, f"get_player_status timeout ({device_id[:12]})")
             self._bump_failure(device_id, "请求超时")
             return
         except Exception as e:
-            self._last_error = f"get_player_status: {e}"
+            self._device_error(device_id, f"get_player_status: {e}")
             self._bump_failure(device_id, str(e))
             return
 
         detail = self._parse_status_detail(raw)
         if detail is None:
-            self._last_error = f"解析播放状态失败 ({device_id[:12]})"
+            self._device_error(device_id, f"解析播放状态失败 ({device_id[:12]})")
             self._bump_failure(device_id, "解析失败", parse=True, raw=raw)
             return
 
         self._consecutive_failures[device_id] = 0
-        self._last_error = ""
+        # R-14: 成功只清本设备的错误记录
+        self._device_last_error.pop(device_id, None)
 
         current_status = detail["status"]
         prev_status = self._last_status.get(device_id, 0)
@@ -379,16 +464,21 @@ class MediaWatcher:
         if not (started or replaced):
             return
 
+        # R-2: 只做检出/判定/入队，stop 与回调交给拦截 worker，避免阻塞其它设备轮询
         try:
-            await self._on_playback_started(
+            self._handle_detected_playback(
                 device_id, detail, "status_0_to_1" if started else "fingerprint_changed"
             )
         except Exception as e:
-            self._last_error = f"_on_playback_started: {e}"
+            self._device_error(device_id, f"_handle_detected_playback: {e}")
             logger.error(
-                "[MediaWatcher] _on_playback_started 异常: device=%s error=%s",
+                "[MediaWatcher] 起播处理异常: device=%s error=%s",
                 device_id[:12], e, exc_info=True
             )
+
+    def _device_error(self, device_id: str, message: str) -> None:
+        """R-14: 按设备记录最近错误（不被同轮其它设备成功覆盖）"""
+        self._device_last_error[device_id] = (message, time.time())
 
     def _bump_failure(self, device_id: str, reason: str, parse: bool = False, raw=None) -> None:
         """累计失败次数，达到阈值后暂停该设备"""
@@ -408,24 +498,53 @@ class MediaWatcher:
             )
 
     def _matches_own_track(self, own: dict, detail: dict) -> bool:
-        """判断设备回报的曲目是否就是我们下发的曲目（B 档指纹校验）"""
+        """判断设备回报的曲目是否就是我们下发的曲目（B 档指纹校验）
+
+        R-1/R-5 修正：
+          * 我方指纹缺失 → 无法判定，保守按"自己播放"（C8b 对称）
+          * 设备 detail 缺失（name/duration 都为空，部分机型 status=1 时尚未填充）
+            → 无法判定，同样保守按"自己播放"，避免自己的播放被误杀
+          * 标题要求规范化后近似相等（SequenceMatcher≥0.7），不再用任意子串
+          * 标题一致但时长明确超出容差 → 判为原生（同名不同版本）
+        """
         own_title = _normalize_title(own.get("title", ""))
         cur_title = _normalize_title(detail.get("name", ""))
         own_dur = float(own.get("duration") or 0)
         cur_dur = float(detail.get("duration") or 0)
 
-        # 指纹字段都缺失 → 保守回退（调用方按"自己播放"处理并记 WARNING）
-        if not own_title and not own_dur:
+        # 我方指纹缺失 → 保守回退
+        if not own_title and own_dur <= 0:
+            return True
+        # R-1: 设备侧 detail 缺失 → 无法判定，保守回退
+        if not cur_title and cur_dur <= 0:
             return True
         if own_title and cur_title:
-            if own_title == cur_title or own_title in cur_title or cur_title in own_title:
+            if _titles_similar(own_title, cur_title):
+                if own_dur > 0 and cur_dur > 0 and abs(own_dur - cur_dur) > OWN_TRACK_DURATION_TOLERANCE:
+                    return False  # 同名但时长明显不同（现场版/不同编曲）
                 return True
+            return False
+        # 仅一侧有标题 → 用时长兜底
         if own_dur > 0 and cur_dur > 0:
             return abs(own_dur - cur_dur) <= OWN_TRACK_DURATION_TOLERANCE
         return False
 
-    async def _on_playback_started(self, device_id: str, detail: dict, reason: str) -> None:
-        """检测到设备开始播放（或曲目被替换）"""
+    def _prune_cooldowns(self, now: float) -> None:
+        """R-15: 惰性清理过期冷却键，避免长期运行无限增长"""
+        if now - self._last_cooldown_prune < COOLDOWN_PRUNE_INTERVAL:
+            return
+        self._last_cooldown_prune = now
+        cutoff = now - max(INTERCEPT_COOLDOWN_SEC * 4, 60.0)
+        self._last_intercept_key = {
+            k: ts for k, ts in self._last_intercept_key.items() if ts >= cutoff
+        }
+
+    def _handle_detected_playback(self, device_id: str, detail: dict, reason: str) -> None:
+        """R-2: 起播判定（同步、无网络 IO）后投递到拦截队列
+
+        轮询协程只做判定与入队，`stop_all_media` 与语音回调由 `_intercept_worker` 执行，
+        保证任一设备拦截（最长 10s+）都不会阻塞其它设备的状态轮询。
+        """
         mode = self._guard_mode()
         now = time.time()
         own_recent = self._client.is_own_play_recent(device_id, OWN_PLAY_WINDOW_SEC)
@@ -442,11 +561,21 @@ class MediaWatcher:
 
         # 判断是否 musicnest 自己触发
         if mode == "off":
+            # R-20: off = 关闭指纹校验，仍按 15s 自播窗口拦截（设置页已说明）
             if own_recent:
                 self._device_states[device_id] = DevicePlayState.OWN_PLAYING
                 return
         else:
             if own_track:
+                # R-1: 记录"设备未回报曲目详情"的机型形态（每设备一次），便于确认影响面
+                if not (detail.get("name") or detail.get("duration")):
+                    if device_id not in self._detail_missing_warned:
+                        self._detail_missing_warned.add(device_id)
+                        logger.info(
+                            "[MediaWatcher] 设备 %s status=1 但 play_song_detail 为空，"
+                            "按自己播放保守处理（如需确认机型可查 /api/monitor/status）",
+                            device_id[:12],
+                        )
                 if self._matches_own_track(own_track, detail):
                     self._device_states[device_id] = DevicePlayState.OWN_PLAYING
                     logger.debug("[MediaWatcher] 设备 %s 指纹与下发曲目一致，判定为自己播放", device_id[:12])
@@ -471,7 +600,10 @@ class MediaWatcher:
             if getter is not None:
                 recent_query = getter(device_id, RECENT_QUERY_WINDOW_SEC)
 
-        # V-4: 冷却按 (设备, query/指纹) 维度，不同指令不共享冷却
+        self._prune_cooldowns(now)
+
+        # V-4: 冷却按 (设备, query/指纹) 维度，不同指令不共享冷却。
+        # R-2: 冷却时间戳在"投递"时记录，避免 worker 排队期间重复触发。
         cooldown_key = (device_id, (recent_query or detail.get("fingerprint") or ""))
         last_at = self._last_intercept_key.get(cooldown_key, 0.0)
         if now - last_at < INTERCEPT_COOLDOWN_SEC:
@@ -481,29 +613,110 @@ class MediaWatcher:
             )
             return
 
+        # R-18: shadow 也置 NATIVE，避免 all_idle 降频到 1s 影响观测精度（不影响拦截）
+        self._device_states[device_id] = DevicePlayState.NATIVE_PLAYING
+        self._last_intercept_key[cooldown_key] = now
+
         if mode == "shadow":
             # B 档 shadow：只观察不干预，日志用于验证指纹判定准确率
             logger.warning(
                 "[MediaWatcher] [shadow] 检测到疑似原生起播（不拦截）: device=%s query=%r fp=%r",
                 device_id[:12], (recent_query or "")[:40], detail.get("fingerprint", ""),
             )
+            self._record_event(
+                device_id, "shadow", recent_query or "", detail.get("status"),
+                own_track, reason, mode,
+            )
             return
 
-        self._device_states[device_id] = DevicePlayState.NATIVE_PLAYING
-        self._last_intercept_key[cooldown_key] = now
-        logger.warning(
-            "[MediaWatcher] ⚠️ 确认拦截: device=%s query=%r reason=%s",
-            device_id[:12], (recent_query or "")[:60], reason,
-        )
+        # R-2: 只入队，执行交给 _intercept_worker（同设备在 worker 内串行，跨设备并行）
+        try:
+            self._intercept_queue.put_nowait(
+                (device_id, detail, reason, recent_query, cooldown_key, own_track, mode)
+            )
+        except asyncio.QueueFull:
+            self._device_error(device_id, "intercept queue full")
+            logger.error(
+                "[MediaWatcher] 拦截队列已满，丢弃本次拦截: device=%s query=%r",
+                device_id[:12], (recent_query or "")[:40],
+            )
 
+    async def _intercept_worker(self, index: int) -> None:
+        """R-2: 串行消费拦截队列（多个 worker 让多设备互不阻塞）"""
+        while self._enabled:
+            try:
+                event = await self._intercept_queue.get()
+            except asyncio.CancelledError:
+                return
+            device_id = event[0]
+            lock = self._device_locks.setdefault(device_id, asyncio.Lock())
+            try:
+                # 同设备串行：防止两条指令的 stop/播放互相打断；跨设备由多 worker 并行
+                async with lock:
+                    await self._execute_intercept(*event)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                self._device_error(device_id, f"intercept worker: {e}")
+                logger.error(
+                    "[MediaWatcher] 拦截执行异常(worker=%d): device=%s error=%s",
+                    index, device_id[:12], e, exc_info=True,
+                )
+
+    async def _stop_with_retry(self, device_id: str) -> bool:
+        """R-9: stop_all_media 失败后按退避重试，返回是否已确认下发成功"""
+        for attempt in range(1, STOP_RETRY_ATTEMPTS + 1):
+            try:
+                ok = await self._client.stop_all_media(device_id)
+            except Exception as e:
+                ok = False
+                logger.debug("[MediaWatcher] stop_all_media 第 %d 次异常: %s", attempt, e)
+            if ok is None or ok is True:
+                return True
+            if attempt < STOP_RETRY_ATTEMPTS:
+                await asyncio.sleep(STOP_RETRY_BACKOFF * attempt)
+        return False
+
+    async def _execute_intercept(self, device_id: str, detail: dict, reason: str,
+                                 recent_query: Optional[str], cooldown_key: tuple,
+                                 own_track: Optional[dict], mode: str) -> None:
+        """执行一次拦截：降音量 → stop（带重试）→ 认领 → 语音回调"""
         # D 档可选：检测到原生起播时临时压低音量（默认关闭）
         restorable_volume = await self._duck_volume(device_id)
 
         # V-1: 无论 query 是否被轨道1 处理，都先停掉原生播放
-        await self._client.stop_all_media(device_id)
+        stopped = await self._stop_with_retry(device_id)
 
         if restorable_volume is not None:
-            asyncio.create_task(self._restore_volume_later(device_id, restorable_volume))
+            # N-15: 用 core 的后台任务集合托管，避免任务被 GC 回收导致音量不恢复
+            try:
+                from app import core as _core
+                _core._create_background_task(
+                    self._restore_volume_later(device_id, restorable_volume), "restore_volume"
+                )
+            except Exception:
+                asyncio.create_task(self._restore_volume_later(device_id, restorable_volume))
+
+        if stopped:
+            logger.warning(
+                "[MediaWatcher] ⚠️ 确认拦截: device=%s query=%r reason=%s",
+                device_id[:12], (recent_query or "")[:60], reason,
+            )
+            self._record_event(
+                device_id, "stopped", recent_query or "", detail.get("status"),
+                own_track, reason, mode,
+            )
+        else:
+            # R-9: 全部重试失败 → 明确记录，不再打"确认拦截"
+            self._device_error(device_id, "stop_all_media 全部重试失败")
+            logger.error(
+                "[MediaWatcher] 拦截失败：stop_all_media 重试 %d 次仍未成功: device=%s query=%r reason=%s",
+                STOP_RETRY_ATTEMPTS, device_id[:12], (recent_query or "")[:60], reason,
+            )
+            self._record_event(
+                device_id, "stop_failed", recent_query or "", detail.get("status"),
+                own_track, reason, mode,
+            )
 
         if not recent_query:
             logger.info(
@@ -513,10 +726,11 @@ class MediaWatcher:
             return
 
         # V-1: handled 只用于避免重复执行同一 query，不再阻断"停掉原生播放"
+        # R-6: 传 within_sec=0 关闭 age 过滤——排队耗时不应让指令过期
         claim = getattr(self._monitor, "try_claim_query", None)
         claimed = True
         if claim is not None:
-            claimed = claim(device_id, recent_query, within_sec=RECENT_QUERY_WINDOW_SEC)
+            claimed = claim(device_id, recent_query, within_sec=0)
         if not claimed:
             logger.info(
                 "[MediaWatcher] 设备 %s 原生播放已停止；query %r 已被轨道1 处理，跳过重复执行",

@@ -657,6 +657,9 @@ async def api_timer_sleep(body: dict) -> dict:
     """
 
     mode = body.get("mode", "")
+    # N-11: 非空且不在枚举内 → 明确报错，避免静默降级成 30 分钟倒计时（到点意外停播）
+    if mode and mode not in ("end_of_song", "end_of_album"):
+        return {"code": 1, "msg": f"不支持的 mode: {mode}（仅 end_of_song / end_of_album）"}
     if mode in ("end_of_song", "end_of_album"):
         # 智能模式
         if core._sleep_timer_task:

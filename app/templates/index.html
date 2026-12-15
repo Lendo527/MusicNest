@@ -11,8 +11,9 @@
     <link rel="apple-touch-icon" href="/static/musicnest-logo.png">
     <link rel="icon" type="image/svg+xml" href="/static/musicnest-logo.svg">
     <link rel="icon" type="image/png" href="/static/musicnest-logo.png">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css" rel="stylesheet">
+    <!-- R3-01: Bootstrap 等前端依赖内置到 app/static/vendor/，NAS 断外网也能正常布局与弹窗 -->
+    <link href="/static/vendor/bootstrap.min.css" rel="stylesheet">
+    <link href="/static/vendor/bootstrap-icons.css" rel="stylesheet">
     <style>
         :root {
             --bg-primary: #1a1d23;
@@ -28,6 +29,9 @@
             --sidebar-width: 220px;
         }
         * { margin: 0; padding: 0; box-sizing: border-box; }
+        /* R3-11: Bootstrap 默认 .text-muted 是深色（#212529/75%），在深色背景上不可见，
+           这里统一改为浅灰，保证"未验证/暂无数据/加载中"等状态可读 */
+        .text-muted, .text-body-secondary { color: #9aa4b2 !important; }
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
             background: var(--bg-primary);
@@ -622,6 +626,142 @@
             table.mn-cards tbody td .btn-group,
             table.mn-cards tbody td .d-flex { justify-content: flex-end; }
         }
+
+        /* ===== R3 前端整改：播放器分层 / 提示条 / 设置分组 / 空态 ===== */
+        .status-dot.warning { background: var(--accent-yellow); }
+        .mn-banner {
+            border-radius: 8px; padding: 10px 14px; font-size: 13px;
+            display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+            margin-bottom: 12px;
+        }
+        .mn-banner-warn { background: rgba(229,192,123,0.12); border: 1px solid rgba(229,192,123,0.45); color: var(--accent-yellow); }
+        .mn-banner-info { background: rgba(97,175,239,0.12); border: 1px solid rgba(97,175,239,0.45); color: var(--accent); }
+        .mn-banner .btn { flex: 0 0 auto; }
+        /* 播放器布局（桌面）：左侧信息 / 中间进度与控制 / 右侧扩展控制 */
+        .player-inner { display: flex; align-items: center; height: 64px; gap: 12px; padding: 0 16px; }
+        .player-left { flex: 0 0 auto; min-width: 0; max-width: 32%; }
+        .player-center { flex: 1 1 auto; min-width: 0; text-align: center; }
+        .player-right { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; position: static; }
+        .mobile-more-btn { display: none; }
+        /* 歌词面板：桌面 420px，窄屏全宽 bottom sheet（R3-13） */
+        .lyrics-panel { width: 420px; }
+        /* 音乐库移动端筛选 pill（R3-14） */
+        .music-pills { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; -webkit-overflow-scrolling: touch; }
+        .music-pills::-webkit-scrollbar { height: 0; }
+        .music-pills .btn { flex: 0 0 auto; white-space: nowrap; min-height: 36px; }
+        /* 统一空态（R3-07） */
+        .mn-empty { padding: 28px 16px; text-align: center; color: var(--text-secondary); }
+        .mn-empty i { display: block; font-size: 30px; margin-bottom: 8px; color: var(--border-color); }
+        .mn-empty-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 10px; }
+        /* 设置页分组（R3-09） */
+        .settings-group {
+            background: var(--bg-secondary); border: 1px solid var(--border-color);
+            border-radius: 8px; margin-bottom: 12px;
+        }
+        .settings-group > summary {
+            list-style: none; cursor: pointer; padding: 12px 16px; margin: 0;
+            font-weight: 600; font-size: 14px; color: #fff;
+            display: flex; align-items: center; gap: 8px;
+        }
+        .settings-group > summary::-webkit-details-marker { display: none; }
+        .settings-group > summary::after { content: '\F282'; font-family: bootstrap-icons; margin-left: auto; color: var(--text-secondary); font-size: 12px; }
+        .settings-group[open] > summary { border-bottom: 1px solid var(--border-color); }
+        .settings-group[open] > summary::after { content: '\F286'; }
+        .settings-group .settings-body { padding: 16px; }
+        .settings-eff {
+            font-size: 10px; padding: 1px 6px; border-radius: 10px; margin-left: 6px;
+            border: 1px solid var(--border-color); color: var(--text-secondary); white-space: nowrap;
+        }
+        .settings-eff.now { color: var(--accent-green); border-color: rgba(152,195,121,0.5); }
+        .settings-eff.restart { color: var(--accent-yellow); border-color: rgba(229,192,123,0.5); }
+        .config-save-bar {
+            position: sticky; bottom: 78px; z-index: 20;
+            display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+            background: rgba(33,37,43,0.97); border: 1px solid var(--border-color);
+            border-radius: 8px; padding: 10px 14px; margin: 4px 0 16px;
+        }
+        /* 拦截诊断卡（R3-10） */
+        .diag-kv { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed rgba(62,68,82,0.5); }
+        .diag-kv:last-child { border-bottom: none; }
+        .diag-events { max-height: 220px; overflow-y: auto; font-size: 12px; }
+        .diag-events .diag-ev { padding: 4px 0; border-bottom: 1px solid rgba(62,68,82,0.4); }
+        /* 在线搜索历史（R3-19） */
+        .search-history {
+            position: absolute; left: 0; right: 0; top: 100%; z-index: 50;
+            background: var(--bg-secondary); border: 1px solid var(--border-color);
+            border-radius: 6px; margin-top: 4px; overflow: hidden;
+            box-shadow: 0 6px 18px rgba(0,0,0,0.45);
+        }
+        .search-history .sh-item {
+            padding: 8px 12px; font-size: 13px; cursor: pointer; color: var(--text-primary);
+            display: flex; align-items: center; gap: 8px;
+        }
+        .search-history .sh-item:hover { background: var(--bg-tertiary); }
+        @media (max-width: 576px) {
+            .lyrics-panel { width: 100vw; right: 0; left: 0; max-height: 60vh; }
+            .lyrics-panel .playlist-header { flex-wrap: wrap; gap: 6px; }
+        }
+        /* R3-02: 移动端播放器两层布局 */
+        @media (max-width: 767.98px) {
+            .player-bar { height: 56px; }
+            .player-bar .container-fluid { padding: 0 !important; }
+            .player-inner {
+                height: 56px; padding: 0 8px; gap: 6px; flex-wrap: nowrap; align-items: center;
+            }
+            .player-left { flex: 1 1 auto; max-width: none; overflow: hidden; }
+            .player-center { flex: 0 0 auto; }
+            .player-center .player-progress-row { display: none !important; }
+            .player-center .player-controls { margin: 0; }
+            .player-center .pc-extra { display: none !important; }
+            #localPlayBtn { display: none !important; }
+            .player-center .btn { min-width: 36px; min-height: 36px; }
+            .mobile-more-btn { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; }
+            .player-right {
+                display: none; position: fixed; left: 0; right: 0; bottom: 56px;
+                flex-wrap: wrap; align-items: center; gap: 10px;
+                padding: 12px 12px 14px; background: var(--bg-secondary);
+                border-top: 1px solid var(--border-color); border-radius: 12px 12px 0 0;
+                box-shadow: 0 -6px 20px rgba(0,0,0,0.5); z-index: 1061;
+                max-height: 70vh; overflow-y: auto;
+            }
+            .player-right.open { display: flex; }
+            .player-right > .btn { min-width: 36px; min-height: 36px; }
+            .player-right #playerModeBtn, .player-right #timerBtn,
+            .player-right #playlistToggleBtn, .player-right #lyricsToggleBtn {
+                display: inline-flex; align-items: center; justify-content: center;
+                border: 1px solid var(--border-color); border-radius: 6px;
+                background: var(--bg-tertiary); color: var(--text-primary);
+            }
+            .player-right .sheet-title {
+                flex: 1 0 100%; display: flex; align-items: center; justify-content: space-between;
+                font-size: 13px; font-weight: 600; color: #fff; margin-bottom: 2px;
+            }
+            .player-right .sheet-row { flex: 1 0 100%; display: flex; align-items: center; gap: 10px; }
+            .player-right .sheet-btn {
+                min-width: 36px; min-height: 36px; display: inline-flex; align-items: center;
+                justify-content: center; gap: 6px; border: 1px solid var(--border-color);
+                border-radius: 6px; background: var(--bg-tertiary); color: var(--text-primary);
+                font-size: 12px; padding: 0 10px;
+            }
+            #playerDeviceSelect { display: block !important; width: 100% !important; max-width: none; min-height: 36px; }
+            #playerVolume { display: block !important; width: 100% !important; height: 30px !important; }
+            .player-right .volume-wrap { flex: 1 1 100%; display: flex; align-items: center; gap: 8px; max-width: none !important; }
+            #timerPopup {
+                position: static; width: 100%; min-width: 0; margin-top: 8px;
+                border-radius: 8px; box-shadow: none;
+            }
+            .config-save-bar { bottom: 64px; }
+            .main { padding-bottom: 76px !important; }
+        }
+        /* R3-14: 窄屏音乐库两行头部 */
+        @media (max-width: 576px) {
+            #page-music .music-head { flex-direction: column; align-items: stretch; }
+            #page-music .music-head-row1 { display: flex; align-items: center; gap: 8px; }
+            #page-music .music-head-row1 h5 { margin-bottom: 0; }
+            #page-music .music-head-row1 .music-head-actions { margin-left: auto; display: flex; gap: 6px; }
+            .music-pills { margin-top: 8px; }
+            .music-pills .btn { font-size: 12px; padding: 4px 10px; }
+        }
     </style>
 </head>
 <body>
@@ -663,6 +803,20 @@
 
 <!-- Main Content -->
 <div class="main">
+
+    <!-- R3-26: 内网部署提示（首次访问展示，可关闭） -->
+    <div id="intranetTip" class="mn-banner mn-banner-info d-none">
+        <i class="bi bi-shield-lock"></i>
+        <span class="flex-grow-1">仅限内网单用户使用，请勿将 58092 端口暴露到公网</span>
+        <button class="btn btn-sm btn-outline-accent" onclick="MN.dismissIntranetTip()">我已知晓</button>
+    </div>
+
+    <!-- R3-03: 0 台启用设备时的提示横幅 -->
+    <div id="deviceEnableBanner" class="mn-banner mn-banner-warn d-none">
+        <i class="bi bi-exclamation-triangle"></i>
+        <span class="flex-grow-1">语音点歌、原生拦截与播放仅对已启用设备生效</span>
+        <button class="btn btn-sm btn-accent" onclick="MN.navTo('devices')">去启用</button>
+    </div>
 
     <!-- ===== 仪表盘 ===== -->
     <section class="page-section active" id="page-dashboard">
@@ -763,6 +917,11 @@
     <!-- ===== 设备管理 ===== -->
     <section class="page-section" id="page-devices">
         <h5 class="mb-3 text-white">设备管理</h5>
+        <!-- R3-03 / R3-12: 启用语义固定说明 -->
+        <div class="mn-banner mn-banner-info">
+            <i class="bi bi-info-circle"></i>
+            <span class="flex-grow-1">仅启用设备参与语音、拦截与播放</span>
+        </div>
         <div class="row">
             <div class="col-md-6">
                 <div class="card-dark">
@@ -824,39 +983,109 @@
                     <div class="card-body p-0">
                         <table class="table table-dark mb-0 mn-cards">
                             <thead>
-                                <tr><th>启用</th><th>设备</th><th>型号</th><th>状态</th></tr>
+                                <tr>
+                                    <th style="width:70px;">
+                                        <div class="form-check d-inline-flex align-items-center gap-1 mb-0">
+                                            <input class="form-check-input" type="checkbox" id="deviceSelectAll"
+                                                   onclick="MN.toggleAllDevices(this.checked)" title="全选/全不选">
+                                        </div>
+                                    </th>
+                                    <th>设备</th><th>型号</th><th>状态</th>
+                                </tr>
                             </thead>
                             <tbody id="deviceTableBody">
-                                <tr><td colspan="5" class="text-muted text-center">请先授权小米账号</td></tr>
+                                <tr><td colspan="4" class="text-muted text-center">请先授权小米账号</td></tr>
                             </tbody>
                         </table>
                     </div>
                 </div>
             </div>
         </div>
+        <!-- R3-10: 拦截诊断卡 -->
+        <div class="card-dark mt-3">
+            <div class="card-header d-flex justify-content-between align-items-center">
+                <span><i class="bi bi-activity me-1"></i>拦截诊断</span>
+                <span class="d-flex gap-1">
+                    <button class="btn btn-outline-accent btn-sm" onclick="MN.copyDiagnostics()">
+                        <i class="bi bi-clipboard"></i> 复制诊断信息
+                    </button>
+                    <button class="btn btn-outline-accent btn-sm" onclick="MN.refreshDiagnostics()">
+                        <i class="bi bi-arrow-clockwise"></i> 刷新
+                    </button>
+                </span>
+            </div>
+            <div class="card-body" id="interceptDiagnostics">
+                <div class="text-muted small">加载中...</div>
+            </div>
+        </div>
     </section>
 
     <!-- ===== 音乐库 ===== -->
     <section class="page-section" id="page-music">
-        <div class="d-flex justify-content-between align-items-center mb-3">
-            <h5 class="text-white mb-0">音乐库</h5>
-            <div class="btn-group btn-group-sm" id="viewToggleGroup" style="display:none;">
-                <button class="btn btn-outline-accent active" id="viewSongBtn" onclick="MN.setSongView('list')">
-                    <i class="bi bi-music-note-list"></i> 歌曲
-                </button>
-                <button class="btn btn-outline-accent" id="viewArtistBtn" onclick="MN.setSongView('artist')">
-                    <i class="bi bi-person-badge"></i> 歌手
-                </button>
-                <button class="btn btn-outline-accent" id="viewAlbumBtn" onclick="MN.setSongView('grid')">
-                    <i class="bi bi-disc"></i> 专辑
-                </button>
+        <div class="music-head d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+            <div class="music-head-row1 d-flex align-items-center gap-2">
+                <h5 class="text-white mb-0">音乐库</h5>
+                <!-- R3-14: 窄屏第一行只保留 扫描/更多 -->
+                <div class="music-head-actions d-md-none d-flex gap-1 ms-auto">
+                    <button class="btn btn-accent btn-sm js-scan-btn" onclick="MN.scanMusic()">
+                        <i class="bi bi-arrow-repeat"></i> 扫描
+                    </button>
+                    <button class="btn btn-outline-accent btn-sm" id="musicMoreBtn" onclick="MN.toggleMusicMore()">
+                        <i class="bi bi-three-dots"></i> 更多
+                    </button>
+                </div>
             </div>
-            <div class="btn-group btn-group-sm ms-2" id="quickViewGroup">
-                <button class="btn btn-outline-accent active" data-view="all" onclick="MN.setMusicView('all')">全部</button>
-                <button class="btn btn-outline-accent" data-view="favorites" onclick="MN.setMusicView('favorites')">我的收藏</button>
-                <button class="btn btn-outline-accent" data-view="history" onclick="MN.setMusicView('history')">最近播放</button>
-                <button class="btn btn-outline-accent" data-view="recent" onclick="MN.setMusicView('recent')">最近添加</button>
-                <button class="btn btn-outline-accent" data-view="suspects" onclick="MN.setMusicView('suspects')">待整理</button>
+            <div class="d-none d-md-flex align-items-center gap-2" id="musicDesktopActions">
+                <!-- R3-16: 批量播放当前筛选结果 -->
+                <button class="btn btn-sm btn-accent" onclick="MN.playAllFiltered()">
+                    <i class="bi bi-play-fill"></i> 播放全部
+                </button>
+                <button class="btn btn-sm btn-outline-accent" onclick="MN.shuffleFiltered()">
+                    <i class="bi bi-shuffle"></i> 随机播放
+                </button>
+                <div class="btn-group btn-group-sm" id="viewToggleGroup" style="display:none;">
+                    <button class="btn btn-outline-accent active" id="viewSongBtn" onclick="MN.setSongView('list')">
+                        <i class="bi bi-music-note-list"></i> 歌曲
+                    </button>
+                    <button class="btn btn-outline-accent" id="viewArtistBtn" onclick="MN.setSongView('artist')">
+                        <i class="bi bi-person-badge"></i> 歌手
+                    </button>
+                    <button class="btn btn-outline-accent" id="viewAlbumBtn" onclick="MN.setSongView('grid')">
+                        <i class="bi bi-disc"></i> 专辑
+                    </button>
+                </div>
+                <div class="btn-group btn-group-sm ms-2" id="quickViewGroup">
+                    <button class="btn btn-outline-accent active" data-view="all" onclick="MN.setMusicView('all')">全部</button>
+                    <button class="btn btn-outline-accent" data-view="favorites" onclick="MN.setMusicView('favorites')">我的收藏</button>
+                    <button class="btn btn-outline-accent" data-view="history" onclick="MN.setMusicView('history')">最近播放</button>
+                    <button class="btn btn-outline-accent" data-view="recent" onclick="MN.setMusicView('recent')">最近添加</button>
+                    <button class="btn btn-outline-accent" data-view="suspects" onclick="MN.setMusicView('suspects')">待整理</button>
+                </div>
+            </div>
+            <!-- R3-14: 窄屏第二行横向滚动筛选 pill -->
+            <div class="music-pills d-md-none w-100" id="musicFilterPills">
+                <button class="btn btn-outline-accent btn-sm active" data-musicview="all" onclick="MN.setMusicView('all')">全部</button>
+                <button class="btn btn-outline-accent btn-sm" data-mview-type="list" onclick="MN.setSongView('list')">歌曲</button>
+                <button class="btn btn-outline-accent btn-sm" data-mview-type="artist" onclick="MN.setSongView('artist')">歌手</button>
+                <button class="btn btn-outline-accent btn-sm" data-mview-type="grid" onclick="MN.setSongView('grid')">专辑</button>
+                <button class="btn btn-outline-accent btn-sm" data-musicview="favorites" onclick="MN.setMusicView('favorites')">收藏</button>
+                <button class="btn btn-outline-accent btn-sm" data-musicview="history" onclick="MN.setMusicView('history')">最近播放</button>
+                <button class="btn btn-outline-accent btn-sm" data-musicview="recent" onclick="MN.setMusicView('recent')">最近添加</button>
+                <button class="btn btn-outline-accent btn-sm" data-musicview="suspects" onclick="MN.setMusicView('suspects')">待整理</button>
+            </div>
+            <!-- R3-16: 窄屏「更多」里的批量播放 -->
+            <div class="d-md-none w-100 d-none mt-2" id="musicMorePanel">
+                <div class="d-flex gap-2 flex-wrap">
+                    <button class="btn btn-sm btn-accent" onclick="MN.playAllFiltered()">
+                        <i class="bi bi-play-fill"></i> 播放全部
+                    </button>
+                    <button class="btn btn-sm btn-outline-accent" onclick="MN.shuffleFiltered()">
+                        <i class="bi bi-shuffle"></i> 随机播放
+                    </button>
+                    <button class="btn btn-sm btn-outline-accent" onclick="MN.filterSongs(document.getElementById('searchKeyword').value)">
+                        <i class="bi bi-arrow-clockwise"></i> 刷新列表
+                    </button>
+                </div>
             </div>
         </div>
         <div class="card-dark mb-3">
@@ -875,10 +1104,14 @@
             <div class="card-header d-flex justify-content-between align-items-center">
                 <span>歌曲列表 <span class="text-info small" id="songCount"></span></span>
                 <span id="songListSearchSlot">
-                    <span id="searchGroup" class="d-flex align-items-center gap-2">
+                    <span id="searchGroup" class="d-flex align-items-center gap-1">
                         <input type="text" class="form-control form-control-dark" id="searchKeyword"
                                placeholder="搜索歌曲..." oninput="MN.filterSongs(this.value)" onkeydown="if(event.key==='Enter')MN.filterSongs(this.value)"
                                style="width:200px;color:#ddd;">
+                        <button class="btn btn-sm btn-outline-accent d-none" id="searchClearBtn"
+                                onclick="MN.clearSearch()" title="清除搜索">
+                            <i class="bi bi-x-lg"></i>
+                        </button>
                     </span>
                 </span>
             </div>
@@ -970,9 +1203,16 @@
     <section class="page-section" id="page-voice">
         <h5 class="mb-3 text-white">语音指令管理</h5>
         <div class="card-dark mb-3">
-            <div class="card-header d-flex justify-content-between align-items-center">
+            <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
                 指令列表
-                <div>
+                <div class="d-flex gap-2 align-items-center flex-wrap">
+                    <!-- R3-17: 关键词搜索 + 仅启用筛选 -->
+                    <input type="text" class="form-control form-control-dark form-control-sm" id="voiceCmdSearch"
+                           placeholder="搜索类型/关键词..." style="width:180px;" oninput="MN.filterVoiceCmds()">
+                    <div class="form-check form-switch mb-0">
+                        <input class="form-check-input" type="checkbox" role="switch" id="voiceOnlyEnabled" onchange="MN.filterVoiceCmds()">
+                        <label class="form-check-label small" for="voiceOnlyEnabled">仅启用</label>
+                    </div>
                     <button class="btn btn-accent btn-sm" onclick="MN.showAddVoiceCmd()">
                         <i class="bi bi-plus-lg"></i> 新增指令
                     </button>
@@ -997,116 +1237,111 @@
     <!-- ===== 设置 ===== -->
     <section class="page-section" id="page-settings">
         <h5 class="mb-3 text-white">设置</h5>
-        <div class="card-dark" style="max-width:600px;">
-            <div class="card-header">服务配置</div>
-            <div class="card-body">
+        <!-- R3-09: 设置项按分组折叠，每项标注生效方式 -->
+        <details class="settings-group" open>
+            <summary><i class="bi bi-hdd-network"></i> 服务与地址</summary>
+            <div class="settings-body">
                 <div class="mb-3">
-                    <label class="form-label">Server Host</label>
-                    <input type="text" class="form-control form-control-dark" id="cfgServerHost"
-                           placeholder="http://localhost:58092" oninput="MN.onConfigFieldChanged()">
+                    <label class="form-label">Server Host<span class="settings-eff now">即时生效</span></label>
+                    <div class="d-flex gap-2 flex-wrap">
+                        <input type="text" class="form-control form-control-dark flex-grow-1" id="cfgServerHost"
+                               placeholder="http://localhost:58092" oninput="MN.onConfigFieldChanged()" style="min-width:160px;">
+                        <button class="btn btn-outline-accent btn-sm" onclick="MN.detectServerHost()" id="btnDetectHost">
+                            <i class="bi bi-magic"></i> 自动检测
+                        </button>
+                        <button class="btn btn-outline-accent btn-sm" onclick="MN.testServerHost()" id="btnTestHost">
+                            <i class="bi bi-plug"></i> 测试连通
+                        </button>
+                    </div>
+                    <small class="text-muted" id="serverHostHint">音箱访问本服务的地址，NAS 换网后可用「自动检测」重新填写</small>
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">音乐库路径</label>
+                    <label class="form-label">音乐库路径<span class="settings-eff now">即时生效</span></label>
                     <input type="text" class="form-control form-control-dark" id="cfgMusicPath"
                            placeholder="/music" oninput="MN.onConfigFieldChanged()">
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">轮询间隔（秒）</label>
+                    <label class="form-label">轮询间隔（秒）<span class="settings-eff now">保存后即时</span></label>
                     <input type="number" class="form-control form-control-dark" id="cfgPollInterval"
                            min="0.1" max="30" step="0.1" value="0.5" oninput="MN.onConfigFieldChanged()">
                 </div>
-                <div class="mb-3">
-                    <label class="form-label">曲库扫描间隔（分钟，0=禁用）</label>
-                    <input type="number" class="form-control form-control-dark" id="cfgAutoScanInterval"
-                           min="0" max="1440" value="0" oninput="MN.onConfigFieldChanged()">
-                </div>
+            </div>
+        </details>
+
+        <details class="settings-group" open>
+            <summary><i class="bi bi-play-circle"></i> 播放与拦截</summary>
+            <div class="settings-body">
                 <div class="form-check form-switch mb-3">
                     <input class="form-check-input" type="checkbox" role="switch" id="cfgMonitorEnabled" onchange="MN.onConfigFieldChanged()">
-                    <label class="form-check-label" for="cfgMonitorEnabled">启用对话监控</label>
+                    <label class="form-check-label" for="cfgMonitorEnabled">启用对话监控<span class="settings-eff restart">重启生效</span></label>
                 </div>
                 <div class="form-check form-switch mb-3">
                     <input class="form-check-input" type="checkbox" role="switch" id="cfgVoiceEnabled" checked onchange="MN.onConfigFieldChanged()">
-                    <label class="form-check-label" for="cfgVoiceEnabled">启用语音指令引擎</label>
-                </div>
-                <div class="form-check form-switch mb-3">
-                    <input class="form-check-input" type="checkbox" role="switch" id="cfgDebugLogging" checked onchange="MN.onConfigFieldChanged()">
-                    <label class="form-check-label" for="cfgDebugLogging">
-                        启用调试日志
-                        <span style="font-size:11px;color:#c8ccd4;margin-left:8px;">输出详细日志到 /data/debug.log，排查问题时开启</span>
-                    </label>
+                    <label class="form-check-label" for="cfgVoiceEnabled">启用语音指令引擎<span class="settings-eff restart">重启生效</span></label>
                 </div>
                 <div class="form-check form-switch mb-3">
                     <input class="form-check-input" type="checkbox" role="switch" id="cfgMediaWatcher" checked onchange="MN.onConfigFieldChanged()">
                     <label class="form-check-label" for="cfgMediaWatcher">
-                        启用媒体状态拦截（轨道2）
+                        启用媒体状态拦截（轨道2）<span class="settings-eff restart">重启生效</span>
                         <span style="font-size:11px;color:#c8ccd4;margin-left:8px;">监控音箱原生播放并接管，关闭后只保留对话监控</span>
                     </label>
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">媒体状态轮询间隔（秒）</label>
+                    <label class="form-label">媒体状态轮询间隔（秒）<span class="settings-eff now">保存后即时</span></label>
                     <input type="number" class="form-control form-control-dark" id="cfgMediaWatcherInterval"
                            min="0.5" max="10" step="0.5" value="1.5" oninput="MN.onConfigFieldChanged()">
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">原生播放识别模式（第二轮 B 档）</label>
+                    <label class="form-label">原生播放识别模式（第二轮 B 档）<span class="settings-eff now">即时生效</span></label>
                     <select class="form-select form-select-dark" id="cfgNativeGuardMode" onchange="MN.onConfigFieldChanged()">
-                        <option value="enforce">enforce — 指纹不一致立即拦截（默认）</option>
-                        <option value="shadow">shadow — 只记录告警，不拦截（观测定准）</option>
-                        <option value="off">off — 关闭指纹校验，仅按 15s 窗口判断</option>
+                        <option value="enforce">enforce — 指纹校验并拦截（推荐）</option>
+                        <option value="shadow">shadow — 只记录"本会拦截"，不实际 stop</option>
+                        <option value="off">off — 关闭指纹校验，仍按 15s 自播窗口 stop（不是关闭拦截）</option>
                     </select>
                     <div style="font-size:11px;color:#7f848e;margin-top:4px;">
+                        off 不等于关闭拦截：关掉的只是音频指纹比对，15 秒自播窗口内的原生播放仍会被接管。<br>
                         指纹缺失时会保守回退为"自己播放"并记 WARNING。
                     </div>
                 </div>
                 <div class="form-check form-switch mb-3">
                     <input class="form-check-input" type="checkbox" role="switch" id="cfgTtsDuck" onchange="MN.onConfigFieldChanged()">
                     <label class="form-check-label" for="cfgTtsDuck">
-                        拦截前临时降音量
+                        拦截前临时降音量<span class="settings-eff now">即时生效</span>
                         <span style="font-size:11px;color:#c8ccd4;margin-left:8px;">默认关闭；开启后检测到原生播放先降到指定音量，拦截完成后恢复</span>
                     </label>
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">临时降到（0-100）</label>
+                    <label class="form-label">临时降到（0-100）<span class="settings-eff now">即时生效</span></label>
                     <input type="number" class="form-control form-control-dark" id="cfgTtsDuckVolume"
                            min="0" max="100" step="1" value="15" oninput="MN.onConfigFieldChanged()">
                 </div>
                 <div class="form-check form-switch mb-3">
                     <input class="form-check-input" type="checkbox" role="switch" id="cfgVoiceFeedback" onchange="MN.onConfigFieldChanged()">
                     <label class="form-check-label" for="cfgVoiceFeedback">
-                        语音反馈（查询/失败时播报）
+                        语音反馈（查询/失败时播报）<span class="settings-eff now">即时生效</span>
                         <span style="font-size:11px;color:#c8ccd4;margin-left:8px;">开启后查询歌曲、未找到歌曲等结果会通过音箱播报一句</span>
                     </label>
                 </div>
                 <div class="form-check form-switch mb-3">
-                    <input class="form-check-input" type="checkbox" role="switch" id="cfgAggregateSearch" checked onchange="MN.onConfigFieldChanged()">
-                    <label class="form-check-label" for="cfgAggregateSearch">语音搜索聚合酷我+网易云双源</label>
-                </div>
-                <div class="form-check form-switch mb-3">
-                    <input class="form-check-input" type="checkbox" role="switch" id="cfgAutoMusicApi" checked onchange="MN.onConfigFieldChanged()">
-                    <label class="form-check-label" for="cfgAutoMusicApi">自动选择设备播放 API（按型号）</label>
-                </div>
-                <div class="mb-3">
-                    <label class="form-label">歌单同步间隔（秒）</label>
-                    <input type="number" class="form-control form-control-dark" id="cfgPlaylistSyncInterval"
-                           min="60" max="86400" step="60" value="600" oninput="MN.onConfigFieldChanged()">
-                </div>
-                <div class="mb-3">
-                    <label class="form-label">日志展示行数</label>
-                    <input type="number" class="form-control form-control-dark" id="cfgLogLines"
-                           min="10" max="5000" step="10" value="200" oninput="MN.onConfigFieldChanged()">
-                </div>
-                <div class="form-check form-switch mb-3">
                     <input class="form-check-input" type="checkbox" role="switch" id="cfgOnlineOnlyVoice" onchange="MN.onConfigFieldChanged()">
                     <label class="form-check-label" for="cfgOnlineOnlyVoice">
-                        只播放在线歌曲
+                        只播放在线歌曲<span class="settings-eff now">即时生效</span>
                         <span style="font-size:11px;color:#c8ccd4;margin-left:8px;">语音指令全走在线播放（不播NAS，避免转码耗时）；web页面点播不受影响</span>
                     </label>
                 </div>
-                <hr style="border-color:var(--border-color);">
-                <h6 class="text-white mb-2">音源绑定</h6>
+                <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfgAutoMusicApi" checked onchange="MN.onConfigFieldChanged()">
+                    <label class="form-check-label" for="cfgAutoMusicApi">自动选择设备播放 API（按型号）<span class="settings-eff now">即时生效</span></label>
+                </div>
+            </div>
+        </details>
+
+        <details class="settings-group">
+            <summary><i class="bi bi-music-note-beamed"></i> 音源</summary>
+            <div class="settings-body">
                 <div class="mb-3">
                     <label class="form-label">
-                        <span class="text-danger">●</span> 网易云音乐 Cookie
+                        <span class="text-danger">●</span> 网易云音乐 Cookie<span class="settings-eff now">即时生效</span>
                         <a href="javascript:void(0)" class="small text-accent ms-1" onclick="MN.toggleCookieHelp()">如何获取？</a>
                     </label>
                     <div class="d-flex gap-2">
@@ -1124,31 +1359,61 @@
                         3. 复制完整的 Cookie 字符串，包含 MUSIC_U=...; __csrf=...;
                     </div>
                 </div>
-                <hr style="border-color:var(--border-color);">
-                <h6 class="text-white mb-2">下载设置</h6>
                 <div class="form-check form-switch mb-3">
-                    <input class="form-check-input" type="checkbox" role="switch" id="cfgFlacPriority" checked onchange="MN.onConfigFieldChanged()">
-                    <label class="form-check-label" for="cfgFlacPriority">优先下载 FLAC 格式</label>
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfgAggregateSearch" checked onchange="MN.onConfigFieldChanged()">
+                    <label class="form-check-label" for="cfgAggregateSearch">语音搜索聚合酷我+网易云双源<span class="settings-eff now">即时生效</span></label>
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">并发下载数（1-6）</label>
+                    <label class="form-label">歌单同步间隔（秒）<span class="settings-eff restart">重启生效</span></label>
+                    <input type="number" class="form-control form-control-dark" id="cfgPlaylistSyncInterval"
+                           min="60" max="86400" step="60" value="600" oninput="MN.onConfigFieldChanged()">
+                </div>
+            </div>
+        </details>
+
+        <details class="settings-group">
+            <summary><i class="bi bi-cloud-download"></i> 下载</summary>
+            <div class="settings-body">
+                <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfgFlacPriority" checked onchange="MN.onConfigFieldChanged()">
+                    <label class="form-check-label" for="cfgFlacPriority">优先下载 FLAC 格式<span class="settings-eff now">即时生效</span></label>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">并发下载数（1-6）<span class="settings-eff now">即时生效</span></label>
                     <input type="number" class="form-control form-control-dark" id="cfgMaxConcurrent"
                            min="1" max="6" step="1" value="2" oninput="MN.onConfigFieldChanged()">
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">落盘命名</label>
+                    <label class="form-label">落盘命名<span class="settings-eff now">即时生效</span></label>
                     <select class="form-select form-select-dark" id="cfgNamingPreset" onchange="MN.onConfigFieldChanged()">
                         <option value="artist_album_title">歌手/专辑/歌名（推荐）</option>
                         <option value="artist_title">歌手/歌名</option>
                         <option value="title">平铺歌名</option>
                     </select>
                 </div>
-                <button class="btn btn-accent" id="btnSaveConfig" onclick="MN.saveConfig()" disabled>
-                    <i class="bi bi-check-lg"></i> 保存配置
-                </button>
-                <span class="ms-2 text-success small" id="configSavedMsg" style="display:none;">已保存</span>
-                <hr style="border-color:var(--border-color);">
-                <h6 class="text-white mb-2">运维</h6>
+            </div>
+        </details>
+
+        <details class="settings-group">
+            <summary><i class="bi bi-tools"></i> 运维</summary>
+            <div class="settings-body">
+                <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfgDebugLogging" checked onchange="MN.onConfigFieldChanged()">
+                    <label class="form-check-label" for="cfgDebugLogging">
+                        启用调试日志<span class="settings-eff restart">重启生效</span>
+                        <span style="font-size:11px;color:#c8ccd4;margin-left:8px;">输出详细日志到 /data/debug.log，排查问题时开启</span>
+                    </label>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">曲库扫描间隔（分钟，0=禁用）<span class="settings-eff now">即时生效</span></label>
+                    <input type="number" class="form-control form-control-dark" id="cfgAutoScanInterval"
+                           min="0" max="1440" value="0" oninput="MN.onConfigFieldChanged()">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">日志展示行数<span class="settings-eff now">即时生效</span></label>
+                    <input type="number" class="form-control form-control-dark" id="cfgLogLines"
+                           min="10" max="5000" step="10" value="200" oninput="MN.onConfigFieldChanged()">
+                </div>
                 <div class="d-flex flex-wrap gap-2">
                     <button class="btn btn-outline-accent btn-sm" onclick="MN.exportConfig()">
                         <i class="bi bi-download"></i> 导出配置
@@ -1163,10 +1428,22 @@
                     <button class="btn btn-outline-accent btn-sm" onclick="MN.checkUpdate()">
                         <i class="bi bi-arrow-repeat"></i> 检查更新
                     </button>
+                    <button class="btn btn-outline-accent btn-sm" onclick="MN.showIntranetTip()">
+                        <i class="bi bi-shield-lock"></i> 内网提示
+                    </button>
                     <span class="small text-muted align-self-center" id="opsStatusText"></span>
                 </div>
                 <pre class="mt-2 d-none" id="logViewer" style="max-height:320px;overflow:auto;background:var(--bg-tertiary);padding:8px;border-radius:4px;font-size:11px;"></pre>
             </div>
+        </details>
+
+        <!-- R3-09: 保存条固定在底部 -->
+        <div class="config-save-bar" id="configSaveBar">
+            <button class="btn btn-accent" id="btnSaveConfig" onclick="MN.saveConfig()" disabled>
+                <i class="bi bi-check-lg"></i> 保存配置
+            </button>
+            <span class="text-success small" id="configSavedMsg" style="display:none;">已保存</span>
+            <span class="text-warning small ms-2" id="configDirtyHint" style="display:none;">有未保存的修改</span>
         </div>
         <!-- 闹钟管理 -->
         <div class="card-dark mt-3" style="max-width:600px;">
@@ -1244,9 +1521,14 @@
             <div class="card-header">搜索在线音乐</div>
             <div class="card-body">
                 <div class="d-flex gap-2 flex-wrap align-items-center">
-                    <input type="text" class="form-control form-control-dark flex-grow-1" id="onlineSearchKeyword"
-                           placeholder="输入歌曲名" style="max-width:400px;"
-                           onkeydown="if(event.key==='Enter')MN.searchOnline()">
+                    <!-- R3-19: 搜索历史（localStorage 最近 10 条，聚焦展开） -->
+                    <div class="position-relative flex-grow-1" style="max-width:400px;">
+                        <input type="text" class="form-control form-control-dark w-100" id="onlineSearchKeyword"
+                               placeholder="输入歌曲名" autocomplete="off"
+                               onfocus="MN.showSearchHistory()" onblur="MN.hideSearchHistoryDelayed()"
+                               onkeydown="if(event.key==='Enter')MN.searchOnline()">
+                        <div id="onlineSearchHistory" class="search-history d-none"></div>
+                    </div>
                     <select class="form-select form-select-dark" id="onlineSearchSource" style="width:120px;">
                         <option value="all">全部音源</option>
                         <option value="kuwo">酷我音乐</option>
@@ -1331,15 +1613,18 @@
             <div class="col-md-3 col-6 mb-2"><div class="stat-card"><div class="stat-icon text-success"><i class="bi bi-check-circle"></i></div><div><div class="stat-label">已完成</div><div class="stat-value" id="statDownloadSuccess">0</div></div></div></div>
             <div class="col-md-3 col-6 mb-2"><div class="stat-card"><div class="stat-icon text-danger"><i class="bi bi-x-circle"></i></div><div><div class="stat-label">失败</div><div class="stat-value" id="statDownloadError">0</div></div></div></div>
         </div>
-        <!-- 过滤标签 -->
-        <div class="mb-2">
-            <button class="btn btn-sm btn-outline-accent active me-1" onclick="MN.filterDownloadTasks('')">全部</button>
-            <button class="btn btn-sm btn-outline-accent me-1" onclick="MN.filterDownloadTasks('waiting')">等待中</button>
-            <button class="btn btn-sm btn-outline-accent me-1" onclick="MN.filterDownloadTasks('loading')">进行中</button>
-            <button class="btn btn-sm btn-outline-accent me-1" onclick="MN.filterDownloadTasks('success')">已完成</button>
-            <button class="btn btn-sm btn-outline-accent me-1" onclick="MN.filterDownloadTasks('error')">失败</button>
+        <!-- 过滤标签（N-16：显式传 event，避免 Firefox 全局 event 为 undefined） -->
+        <div class="mb-2 d-flex flex-wrap gap-1 align-items-center">
+            <button class="btn btn-sm btn-outline-accent active" data-dlfilter="" onclick="MN.filterDownloadTasks('', event)">全部</button>
+            <button class="btn btn-sm btn-outline-accent" data-dlfilter="waiting" onclick="MN.filterDownloadTasks('waiting', event)">等待中</button>
+            <button class="btn btn-sm btn-outline-accent" data-dlfilter="loading" onclick="MN.filterDownloadTasks('loading', event)">进行中</button>
+            <button class="btn btn-sm btn-outline-accent" data-dlfilter="success" onclick="MN.filterDownloadTasks('success', event)">已完成</button>
+            <button class="btn btn-sm btn-outline-accent" data-dlfilter="error" onclick="MN.filterDownloadTasks('error', event)">失败</button>
+            <button class="btn btn-sm btn-outline-accent" data-dlfilter="canceled" onclick="MN.filterDownloadTasks('canceled', event)">已取消</button>
             <button class="btn btn-sm btn-outline-danger ms-2" onclick="MN.clearDownloadTasks('success')">清空已完成</button>
             <button class="btn btn-sm btn-outline-danger ms-1" onclick="MN.clearDownloadTasks('error')">清空失败</button>
+            <button class="btn btn-sm btn-outline-danger ms-1" onclick="MN.clearDownloadTasks('canceled')">清空已取消</button>
+            <button class="btn btn-sm btn-outline-danger ms-1" onclick="MN.clearDownloadTasks('all')">清空全部终态</button>
             <button class="btn btn-sm btn-outline-accent ms-1" onclick="MN.retryAllFailed()">重试全部失败</button>
             <select class="form-select form-select-sm form-select-dark d-inline-block ms-2" id="downloadSourceFilter"
                     style="width:auto;" onchange="MN.setDownloadSourceFilter(this.value);MN.refreshDownloadTasks()">
@@ -1347,6 +1632,9 @@
                 <option value="kuwo">酷我</option>
                 <option value="netease">网易云</option>
             </select>
+            <!-- R3-20: 标题搜索 -->
+            <input type="text" class="form-control form-control-dark form-control-sm d-inline-block ms-2" id="downloadTitleSearch"
+                   placeholder="搜索标题..." style="width:160px;" oninput="MN.setDownloadTitleFilter(this.value)">
         </div>
         <div class="card-dark">
             <div class="card-body p-0" style="max-height:calc(100vh - 260px);overflow-y:auto;">
@@ -1421,15 +1709,15 @@
 
 </div>
 
-<!-- ===== 底部播放器 ===== -->
+<!-- ===== 底部播放器（R3-02：移动端两层布局，桌面保持单行） ===== -->
 <div id="bottomPlayer" class="fixed-bottom player-bar d-none">
-  <div class="container-fluid px-3 h-100">
-    <div class="row align-items-center h-100">
-      <!-- 左侧：封面 + 歌曲信息 -->
-      <div class="col-3">
+  <div class="container-fluid h-100">
+    <div class="player-inner">
+      <!-- 第一行（左）：封面 + 歌曲信息 -->
+      <div class="player-left">
         <div class="d-flex align-items-center gap-2">
           <img id="playerCover" src="" class="rounded" style="width:44px;height:44px;object-fit:cover;display:none;background:var(--bg-tertiary);"
-               onerror="this.style.display='none'" alt="cover">
+               onerror="this.src='/static/vinyl.svg'" alt="cover">
           <div class="player-song-info">
             <div class="player-song-name" id="playerSongName">未播放</div>
             <div class="d-flex align-items-center gap-2">
@@ -1446,9 +1734,9 @@
           </div>
         </div>
       </div>
-      <!-- 中间：进度条 + 控制按钮 -->
-      <div class="col-6 text-center">
-        <div class="d-flex align-items-center gap-2 mb-1">
+      <!-- 第一行（中）：进度条 + 播放/暂停（窄屏只留播放键） -->
+      <div class="player-center">
+        <div class="player-progress-row d-flex align-items-center gap-2 mb-1">
           <span class="small" id="playerCurrentTime" style="min-width:35px;text-align:right;color:#9ca3b0;">00:00</span>
           <div class="progress flex-grow-1" style="height:4px;cursor:pointer;background:#181a1f" id="playerProgressBar"
                onmousedown="MN.startSeekDrag(event)" onclick="MN.seekProgress(event)">
@@ -1457,25 +1745,40 @@
           <span class="small" id="playerTotalTime" style="min-width:35px;color:#9ca3b0;">00:00</span>
         </div>
         <div class="player-controls">
-          <button class="btn btn-sm btn-link text-light" onclick="MN.playerPrev()" title="上一曲">
+          <button class="btn btn-sm btn-link text-light pc-extra" onclick="MN.playerPrev()" title="上一曲">
             <i class="bi bi-skip-start-fill"></i>
           </button>
-          <button class="btn btn-sm btn-link text-light mx-2" onclick="MN.playerToggle()" title="播放/暂停">
+          <button class="btn btn-sm btn-link text-light mx-2" id="playerPlayBtn" onclick="MN.playerToggle()" title="播放/暂停">
             <i class="bi bi-play-fill" id="playerPlayIcon"></i>
           </button>
-          <button class="btn btn-sm btn-link text-light" onclick="MN.playerNext()" title="下一曲">
+          <button class="btn btn-sm btn-link text-light pc-extra" onclick="MN.playerNext()" title="下一曲">
             <i class="bi bi-skip-end-fill"></i>
           </button>
-          <button class="btn btn-sm btn-link text-light ms-2" id="localPlayBtn" onclick="MN.toggleLocalPlayback()" title="本机播放（浏览器出声）" style="color:#9ca3b0;">
+          <button class="btn btn-sm btn-link text-light ms-2 pc-extra" id="localPlayBtn" onclick="MN.toggleLocalPlayback()" title="本机播放（浏览器出声）" style="color:#9ca3b0;">
             <i class="bi bi-speaker"></i>
           </button>
         </div>
       </div>
-      <!-- 右侧：设备 + 音量 + 模式 + 歌单 -->
-      <div class="col-3 d-flex align-items-center justify-content-end gap-2">
-        <select class="form-select form-select-sm form-control-dark d-none d-md-block" id="playerDeviceSelect"
+      <!-- 第一行（右）：窄屏仅「更多」，点开为第二层 bottom sheet -->
+      <button class="btn btn-sm btn-link text-light mobile-more-btn" id="mobilePlayerMoreBtn" onclick="MN.toggleMobilePlayerMore()" title="更多控制">
+        <i class="bi bi-three-dots" style="font-size:1.25rem;"></i>
+      </button>
+      <!-- 第二层：桌面为右侧行内控制区，窄屏为展开面板 -->
+      <div class="player-right" id="playerMorePanel">
+        <div class="sheet-title d-md-none">
+          <span>更多控制</span>
+          <button class="btn btn-sm btn-link text-light p-0" onclick="MN.toggleMobilePlayerMore(false)" title="收起">
+            <i class="bi bi-x-lg"></i>
+          </button>
+        </div>
+        <div class="sheet-row d-md-none">
+          <button class="sheet-btn flex-grow-1" onclick="MN.playerPrev()"><i class="bi bi-skip-start-fill"></i> 上一首</button>
+          <button class="sheet-btn flex-grow-1" onclick="MN.playerNext()"><i class="bi bi-skip-end-fill"></i> 下一首</button>
+          <button class="sheet-btn" id="localPlayBtnM" onclick="MN.toggleLocalPlayback()" title="本机播放"><i class="bi bi-speaker"></i></button>
+        </div>
+        <select class="form-select form-select-sm form-control-dark" id="playerDeviceSelect"
                 style="width:130px;font-size:12px;" onchange="MN.changePreferredDevice(this.value)" title="播放设备"></select>
-        <div class="d-flex align-items-center gap-1" style="max-width:120px">
+        <div class="d-flex align-items-center gap-1 volume-wrap" style="max-width:120px">
           <i class="bi bi-volume-up small" style="color:#9ca3b0;"></i>
           <input type="range" class="form-range" id="playerVolume" min="0" max="100" value="50"
                  style="width:80px;height:4px"
@@ -1517,7 +1820,7 @@
           <i class="bi bi-music-note" id="playerModeIcon" style="font-size:1.1rem"></i>
         </button>
         <button class="btn btn-sm btn-link p-0" onclick="MN.togglePlaylist()" style="color:#9ca3b0;"
-                title="播放列表" id="playlistToggleBtn">
+                title="播放队列" id="playlistToggleBtn">
           <i class="bi bi-list-ol" style="font-size:1.1rem"></i>
         </button>
         <button class="btn btn-sm btn-link p-0" onclick="MN.toggleLyrics()" style="color:#9ca3b0;"
@@ -1543,8 +1846,8 @@
   <ul class="playlist-list" id="playlistItems"></ul>
 </div>
 
-<!-- P0-2: 歌词面板 -->
-<div id="lyricsPanel" class="playlist-panel d-none" style="width:420px;">
+<!-- P0-2 / R3-13: 歌词面板（宽度由 .lyrics-panel 控制，窄屏为全宽 bottom sheet） -->
+<div id="lyricsPanel" class="playlist-panel lyrics-panel d-none">
   <div class="playlist-header d-flex justify-content-between align-items-center">
     <span>歌词</span>
     <div class="d-flex align-items-center gap-2">
@@ -1613,7 +1916,7 @@
   </div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script src="/static/vendor/bootstrap.bundle.min.js"></script>
 <script type="module" src="/static/js/app.js"></script>
 
 </body>

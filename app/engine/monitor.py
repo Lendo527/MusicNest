@@ -9,10 +9,13 @@
 """
 
 import asyncio
+import json
 import logging
+import os
+import pathlib
 import time
 from collections import deque
-from typing import Any, Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Optional
 
 from app.miot.client import MinaHTTPClient
 
@@ -115,7 +118,10 @@ class ConversationMonitor:
         return max(0.0, time.time() - self._last_voice_at)
 
     def update_devices(self, devices: list[dict]) -> list[str]:
-        """V-11: 运行期设备增补（新增设备自动纳入轮询，名称/型号同步更新）"""
+        """V-11: 运行期设备增补（新增设备自动纳入轮询，名称/型号同步更新）
+
+        R-19: 同时做差集清理——设备被删除/改名后不再无限累积轮询请求。
+        """
         added: list[str] = []
         for d in devices or []:
             did = d.get("deviceID", "")
@@ -130,9 +136,67 @@ class ConversationMonitor:
                 info["hardware"] = d.get("hardware", "")
             if d.get("name"):
                 info["name"] = d.get("name", "")
+        if devices:
+            valid = {d.get("deviceID", "") for d in devices if d.get("deviceID")}
+            removed = [did for did in self._last_timestamps if did not in valid]
+            for did in removed:
+                self._last_timestamps.pop(did, None)
+                self._initialized.pop(did, None)
+                self._device_info.pop(did, None)
+            if removed:
+                logger.info("[Monitor] 移除已不存在的设备: %s", ", ".join(x[:12] for x in removed))
         if added:
             logger.info("[Monitor] 新增设备纳入监控: %s", ", ".join(x[:12] for x in added))
         return added
+
+    def _state_path(self) -> Optional[pathlib.Path]:
+        """R-8: 对话游标落盘路径（与 DB_PATH 同目录，容器内即 /data）"""
+        try:
+            db = os.environ.get("DB_PATH", "/data/musicnest.db")
+            return pathlib.Path(db).parent / "monitor_state.json"
+        except Exception:
+            return None
+
+    def _load_state(self) -> None:
+        """R-8: 启动时恢复各设备的对话游标，避免重启重放最近 15s 指令"""
+        path = self._state_path()
+        if path is None:
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        devices = data.get("devices") if isinstance(data, dict) else None
+        if not isinstance(devices, dict):
+            return
+        restored = 0
+        for did, ts in devices.items():
+            if did in self._last_timestamps and isinstance(ts, int) and ts > 0:
+                self._last_timestamps[did] = ts
+                # 有落盘游标 → 视为已完成首拉，重启后不再重放窗口内消息
+                self._initialized[did] = True
+                restored += 1
+        if restored:
+            logger.info("[Monitor] 已从 %s 恢复 %d 个设备的对话游标", path, restored)
+
+    def _persist_state(self) -> None:
+        """R-8: 轻量落盘游标（原子写，失败只记 debug）"""
+        path = self._state_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps({
+                    "devices": self._last_timestamps,
+                    "saved_at": int(time.time()),
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        except Exception as e:
+            logger.debug("[Monitor] 游标落盘失败: %s", e)
 
     def mark_query_handled(self, device_id: str, query: str) -> None:
         """标记某设备的某条 query 已被处理，防止跨轨道重复处理"""
@@ -159,8 +223,11 @@ class ConversationMonitor:
         双轨道（对话监控/媒体拦截）并发到达同一指令时只有一个能认领成功，
         消除"先检查、处理后标记"之间隔多个 await 点导致的 TOCTOU 重复执行。
         认领后若处理全部失败，可调用 unmark_query 释放，让另一轨道兜底。
+
+        R-6: within_sec<=0 表示关闭 age 过滤（靠缓冲区反序匹配最近一条），
+        避免回调队列排队耗时把指令挤出 30s 窗口后静默丢弃。
         """
-        cutoff_ms = int((time.time() - within_sec) * 1000)
+        cutoff_ms = int((time.time() - within_sec) * 1000) if within_sec and within_sec > 0 else 0
         for m in reversed(self._message_buffer):
             if (m.get("device_id") == device_id
                 and m.get("timestamp_ms", 0) >= cutoff_ms
@@ -206,6 +273,9 @@ class ConversationMonitor:
                 logger.warning(f"[Monitor] 共 {len(devices)} 个设备，但无一勾选，请前往设备管理页勾选需要监控的设备")
             else:
                 logger.info(f"[Monitor] {selected_count}/{len(devices)} 个设备已勾选，仅监控已勾选设备")
+
+        # R-8: 恢复落盘游标（有游标的设备直接视为已完成首拉，不重放窗口内消息）
+        self._load_state()
 
         self._enabled = True
         self._task = asyncio.create_task(self._poll_loop())
@@ -401,6 +471,8 @@ class ConversationMonitor:
         # 更新最后时间戳为最大值
         if max_ts > last_ts:
             self._last_timestamps[device_id] = max_ts
+            # R-8: 落盘游标，容器重启后不重放最近 15s 内已处理过的指令
+            self._persist_state()
 
         if not new_messages:
             return

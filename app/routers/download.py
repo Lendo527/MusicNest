@@ -28,13 +28,38 @@ from app.core import (
 
 router = APIRouter()
 
+# R3-06: 音质取值归一化（前端可选 FLAC/320K/192K/128K）；未指定时才由 flac_priority 决定默认
+_FORMAT_ALIASES = {
+    "flac": "flac", "ape": "ape", "mp3": "mp3",
+    "320k": "320k", "320": "320k",
+    "192k": "192k", "192": "192k",
+    "128k": "128k", "128": "128k",
+}
+
+
+def _resolve_format_type(body: dict) -> tuple[str, str]:
+    """R3-06: 返回 (任务格式, 错误信息)
+
+    显式选择优先；留空/auto 时才按 download.flac_priority 决定默认值，
+    不再无条件把用户选的 320K/128K 覆盖成 flac。
+    """
+    raw = str(body.get("format_type", "") or "").strip().lower()
+    if raw in ("", "auto"):
+        default = "flac" if config.get("download", {}).get("flac_priority", True) else "mp3"
+        return default, ""
+    norm = _FORMAT_ALIASES.get(raw)
+    if not norm:
+        return "", f"不支持的音质: {raw}（可选 flac/320k/192k/128k/mp3）"
+    return norm, ""
+
 
 @router.get("/api/search/online")
 async def api_search_online(keyword: str = "", search_type: str = "song", source: str = "all", limit: int = 20) -> dict:
-    limit = min(max(limit, 1), 50)
     """在线音乐搜索（酷我 + 网易云）
     search_type: song(歌曲), artist(歌手), album(专辑)
     """
+    # N-17: docstring 必须在函数首行，limit 归一化放在其之后，/docs 才有接口说明
+    limit = min(max(limit, 1), 50)
     if not keyword:
         return {"code": 1, "msg": "缺少 keyword", "data": []}
 
@@ -104,14 +129,12 @@ async def api_download_song(body: dict) -> dict:
     artist = body.get("artist", "")
     album = body.get("album", "")
     cover_url = body.get("cover_url", "")
-    format_type = body.get("format_type", "flac")
+    format_type, fmt_err = _resolve_format_type(body)
+    if fmt_err:
+        return {"code": 1, "msg": fmt_err}
 
     if not source or not music_id:
         return {"code": 1, "msg": "缺少 source 或 music_id"}
-
-    # FLAC 优先
-    if config.get("download", {}).get("flac_priority", True) and format_type != "flac":
-        format_type = "flac"
 
     task_id = f"dl_{uuid.uuid4().hex[:12]}"
     task = await add_task(
@@ -147,7 +170,9 @@ async def api_download_album(body: dict) -> dict:
     artist = body.get("artist", "")
     album_name = body.get("album", "")
     cover_url = body.get("cover_url", "")
-    format_type = body.get("format_type", "flac")
+    format_type, fmt_err = _resolve_format_type(body)
+    if fmt_err:
+        return {"code": 1, "msg": fmt_err}
 
     if not source or not album_id:
         return {"code": 1, "msg": "缺少 source 或 album_id"}
@@ -252,8 +277,9 @@ async def api_download_delete_task(task_id: str) -> dict:
 @router.post("/api/download/tasks/clear")
 async def api_download_clear_tasks(status: str = "success") -> dict:
     """清空下载任务（L-6: 默认只清成功，失败记录需显式 status=error/all）"""
-    if status not in ("success", "error", "all"):
-        return {"code": 1, "msg": "status 仅支持 success/error/all"}
+    # N-8: canceled 也是终态，支持单独清空或 all 一并清空
+    if status not in ("success", "error", "canceled", "all"):
+        return {"code": 1, "msg": "status 仅支持 success/error/canceled/all"}
     await clear_finished_tasks(status)
     return {"code": 0, "msg": "已清空"}
 

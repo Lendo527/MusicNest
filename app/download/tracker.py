@@ -364,11 +364,16 @@ def get_download_stats() -> dict:
         error = conn.execute(
             "SELECT COUNT(*) as cnt FROM download_queue WHERE status = 'error'"
         ).fetchone()["cnt"]
+        canceled = conn.execute(
+            "SELECT COUNT(*) as cnt FROM download_queue WHERE status = 'canceled'"
+        ).fetchone()["cnt"]
         return {
             "waiting": waiting,
             "loading": loading,
             "success": success,
             "error": error,
+            # N-8: canceled 是终态，必须纳入统计，否则四个数字与列表条数对不上
+            "canceled": canceled,
         }
     finally:
         pass  # 线程局部连接复用，不主动关闭
@@ -388,13 +393,37 @@ def delete_task(task_id: str):
 
 @_async_wrap
 def cancel_task(task_id: str) -> bool:
-    """P2-4: 取消等待中的任务（下载中的任务无法中断，仅标记取消）"""
+    """P2-4: 取消等待中的任务
+
+    N-8: 只允许取消 waiting；loading 任务无法中断，旧实现把它也标成 canceled
+    但 worker 完成后会覆盖成 success（假成功）。worker 取任务时用 mark_loading
+    条件更新（waiting→loading），取消后不会复活。
+    """
     now = time.time()
     with _lock:
         conn = _get_conn()
         cur = conn.execute(
             "UPDATE download_queue SET status='canceled', error_msg='用户取消', updated_at=? "
-            "WHERE task_id=? AND status IN ('waiting','loading')",
+            "WHERE task_id=? AND status='waiting'",
+            (now, task_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+@_async_wrap
+def mark_loading(task_id: str) -> bool:
+    """N-8: 条件置为 loading（仅 waiting→loading），返回是否成功抢占
+
+    worker 用它在取到任务后确认任务仍可执行；若期间被取消则不返回 True，
+    避免"取消的任务又被下载完成覆盖成 success"。
+    """
+    now = time.time()
+    with _lock:
+        conn = _get_conn()
+        cur = conn.execute(
+            "UPDATE download_queue SET status='loading', updated_at=? "
+            "WHERE task_id=? AND status='waiting'",
             (now, task_id),
         )
         conn.commit()
@@ -419,8 +448,10 @@ def retry_all_failed() -> int:
 @_async_wrap
 def clear_finished_tasks(status: str = "success"):
     """清空指定终态的任务（L-6: 默认只清 success，失败记录需显式指定 status=error）"""
-    targets = ("success", "error") if status == "all" else (status,)
-    if any(t not in ("success", "error") for t in targets):
+    # N-8: canceled 也是终态，支持单独清空或 all 一并清空
+    valid = ("success", "error", "canceled")
+    targets = valid if status == "all" else (status,)
+    if any(t not in valid for t in targets):
         return
     placeholders = ",".join("?" for _ in targets)
     with _lock:

@@ -62,7 +62,8 @@ async def api_alarm_create(body: dict) -> dict:
 
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return {"code": 1, "msg": "时间格式错误"}
-    if not isinstance(days, list) or any((not isinstance(d, int)) or d < 0 or d > 6 for d in days):
+    # N-12: bool 是 int 的子类，必须用 type() 严格判定，否则 [true] 会被落盘成周一
+    if not isinstance(days, list) or any((type(d) is not int) or d < 0 or d > 6 for d in days):
         return {"code": 1, "msg": "days 必须是 0-6 的整数数组"}
     if song_index is not None and not isinstance(song_index, int):
         return {"code": 1, "msg": "song_index 必须是整数"}
@@ -137,6 +138,18 @@ async def api_playlist_create(body: dict) -> dict:
 @router.post("/api/playlist/{playlist_id}")
 async def api_playlist_update(playlist_id: str, body: dict) -> dict:
     """更新歌单 {name?, songs?}"""
+    # N-6/N-7: 入参类型校验——name 必须是非空字符串，songs 必须是字符串列表
+    if not isinstance(body, dict):
+        return {"code": 1, "msg": "请求体必须是 JSON 对象"}
+    if "name" in body:
+        if not isinstance(body["name"], str):
+            return {"code": 1, "msg": "歌单名称必须是字符串"}
+        if not body["name"].strip():
+            return {"code": 1, "msg": "歌单名称不能为空"}
+    if "songs" in body:
+        songs_in = body["songs"]
+        if not isinstance(songs_in, list) or not all(isinstance(x, str) for x in songs_in):
+            return {"code": 1, "msg": "songs 必须是字符串数组"}
     playlists = config.get("playlists", [])
     for pl in playlists:
         if pl.get("id") == playlist_id:
@@ -148,7 +161,7 @@ async def api_playlist_update(playlist_id: str, body: dict) -> dict:
                         return {"code": 1, "msg": "同名歌单已存在"}
                 pl["name"] = new_name
             if "songs" in body:
-                pl["songs"] = body["songs"]
+                pl["songs"] = list(body["songs"])
             config.set("playlists", playlists)
             logger.info(f"[Playlist] 更新歌单: id={playlist_id}")
             return {"code": 0, "data": pl}
@@ -173,7 +186,9 @@ async def api_playlist_add_song(playlist_id: str, body: dict) -> dict:
     filepath = body.get("filepath")
     if not filepath:
         return {"code": 1, "msg": "缺少 filepath"}
-    filepath = str(filepath)
+    # N-6: 非字符串 filepath 不能被强行 str() 后落盘（会污染歌单并连带打挂其它端点）
+    if not isinstance(filepath, str):
+        return {"code": 1, "msg": "filepath 必须是字符串"}
     playlists = config.get("playlists", [])
     for pl in playlists:
         if pl.get("id") == playlist_id:

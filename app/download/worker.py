@@ -23,11 +23,28 @@ from app.download.tracker import (
     add_task,
     reset_stale_loading_tasks,
     record_sync,
+    mark_loading,
 )
 from app.search.kuwo import search as kuwo_search
 from app.search.netease import get_download_url as netease_download_url
 
 logger = logging.getLogger("musicnest.download")
+
+
+def _parse_wanted_format(format_type: str) -> tuple[str, int | None]:
+    """R3-06: 把任务格式解析成 (容器类型, 目标码率)
+
+    支持 flac/ape/mp3 以及 320k/192k/128k（mp3 码率档位）。
+    """
+    ft = (format_type or "").strip().lower()
+    if ft in ("320k", "192k", "128k"):
+        try:
+            return "mp3", int(ft[:-1])
+        except ValueError:
+            return "mp3", None
+    if ft in ("flac", "ape", "mp3"):
+        return ft, None
+    return "flac", None
 
 
 def _cleanup_orphaned_part_files(music_path: str) -> int:
@@ -488,9 +505,13 @@ async def _process_task(task) -> bool:
 
     logger.info(f"[Download] 开始处理: {task_id} {title} - {artist} [{source}]")
 
-    # 标记为 loading（移入 try 块内，失败时跳过该任务而非无限重试）
+    # N-8: 条件置 loading（waiting→loading）——若任务在取出后被用户取消，
+    # 这里不会把它复活，直接跳过
     try:
-        await update_task_status(task_id, "loading")
+        claimed = await mark_loading(task_id)
+        if not claimed:
+            logger.info(f"[Download] 任务状态已变化（可能已取消），跳过: {task_id}")
+            return False
     except Exception as e:
         logger.error(f"[Download] 标记 loading 失败，跳过该任务: {task_id} error={e}")
         return False
@@ -537,11 +558,29 @@ async def _process_task(task) -> bool:
 
             # 获取格式 URL（nMinfo 不包含 URL，需单独拉）
             fmt_list = await _get_music_formats(matched.id.replace("kuwo_", ""))
+            want_type, want_br = _parse_wanted_format(format_type)
             for fmt in fmt_list:
-                if fmt.type == format_type and fmt.url:
-                    download_url = fmt.url
-                    break
-            # fallback: 任意可用格式（同时更新 format_type 以匹配实际下载的格式，确保扩展名正确）
+                if fmt.type != want_type or not fmt.url:
+                    continue
+                if want_br is not None and int(fmt.bitrate or 0) != want_br:
+                    continue
+                download_url = fmt.url
+                break
+            # R3-06: 指定码率不可用时退到同容器类型的其它码率，并明确记录降级
+            if not download_url:
+                for fmt in fmt_list:
+                    if fmt.url and fmt.type == want_type:
+                        download_url = fmt.url
+                        format_type = fmt.type
+                        try:
+                            await update_task_format(task_id, format_type)
+                        except Exception as e:
+                            logger.debug(f"[Download] 更新任务格式失败: {e}")
+                        logger.info(
+                            f"[Download] {task_id} 指定音质不可用，降级到 {fmt.name} ({fmt.type})"
+                        )
+                        break
+            # 最后兜底：任意可用格式
             if not download_url:
                 for fmt in fmt_list:
                     if fmt.url:
@@ -573,8 +612,12 @@ async def _process_task(task) -> bool:
                     resolved_album = detail.album
 
             # 获取下载链接（需传 cookie 才能拿到高品质）
-            br_map = {"flac": 999000, "mp3": 320000}
-            br = br_map.get(format_type, 320000)
+            # R3-06: 按用户选择的音质决定码率，FLAC 不可用时才降级 mp3 320k
+            _want_type, _want_br = _parse_wanted_format(format_type)
+            if format_type in ("320k", "192k", "128k"):
+                br = _want_br or 320000
+            else:
+                br = {"flac": 999000, "mp3": 320000}.get(format_type, 320000)
             download_url = await netease_download_url(music_id, br=br, cookie=netease_cookie)
             if not download_url and format_type != "mp3":
                 # FLAC 不可用时降级到 MP3 320k，同步更新 format_type 确保扩展名正确
@@ -728,6 +771,17 @@ async def download_worker(poll_interval: float = 5.0):
 
     while RUNNING:
         try:
+            # N-13: 每轮重读并发配置，设置页修改后无需重启容器即可生效
+            try:
+                _fresh = int(config.get("download", {}).get("max_concurrent", _max_concurrent) or _max_concurrent)
+                _fresh = max(1, min(6, _fresh))
+            except (TypeError, ValueError):
+                _fresh = _max_concurrent
+            if _fresh != _max_concurrent:
+                _max_concurrent = _fresh
+                sem = asyncio.Semaphore(_max_concurrent)
+                logger.info(f"[Download] 并发数已更新为 {_max_concurrent}")
+
             tasks = await get_waiting_tasks(limit=10)
             if tasks:
                 logger.info(f"[Download] 处理 {len(tasks)} 个待下载任务")

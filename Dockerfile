@@ -54,7 +54,12 @@ ENV PATH=/root/.local/bin:$PATH
 # 复制应用代码（变化最频繁，放最后一层）
 COPY app/ ./app/
 
-RUN mkdir -p /data /music
+# R3-01: 校验前端离线依赖已随镜像打包，避免漏拷导致页面无样式/弹窗不可用
+RUN mkdir -p /data /music \
+    && test -f /app/app/static/vendor/bootstrap.min.css \
+    && test -f /app/app/static/vendor/bootstrap.bundle.min.js \
+    && test -f /app/app/static/vendor/bootstrap-icons.css \
+    && test -f /app/app/static/vendor/fonts/bootstrap-icons.woff2
 
 EXPOSE 58092
 
