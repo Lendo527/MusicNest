@@ -2,6 +2,7 @@
 
 基线：`main` @ `40715ee`（v0.0.92）
 分支：`fix/buglist-optimization-2026-12-15`
+提交：`7bc8077`（34 条缺陷 + 26 项优化）、`e0c1e74`（P2-10 后端按域拆 router）、`6f0e8ce`（P2-9 窄屏卡片化 + P2-10 前端 ESM）
 范围：严格按共享目录两份清单执行
 - `BUG-REPORT-2026-12-15.md`：34 条（严重 4 / 高 6 / 中 11 / 低 13）
 - `optimization-list.html`：26 条（P0 6 / P1 10 / P2 10）
@@ -18,6 +19,9 @@
 - 接口验证：curl / Python 脚本；前端验证：浏览器实测（音乐库、设置页、仪表盘）。
 - 逻辑级验证（无真机/无外网）：MiOT 设备播放/暂停、小米登录、酷我/网易云在线搜索与下载。这些路径只做代码走查 + 单元级调用，已在对应条目注明。
 - 冒烟测试：`pytest -q tests/test_smoke.py` → **8 passed**。
+- P2-10 结构拆分回归：拆分前先导出路由基线（99 条 `path + methods + name`），拆分后逐条 diff 必须完全一致；`pyflakes` 检查 `app/core.py`、`app/routers/*.py`、`app/main.py` 无未定义名（仅保留搬迁前就存在的未使用变量提示）。
+- 前端 ESM 回归：`node --check`（以 `.mjs` 解析，等价 ESM）通过；浏览器（Chrome headless + CDP）实测控制台 0 报错，并覆盖仪表盘、音乐库（歌曲/歌手/专辑视图、专辑弹窗、搜索过滤）、语音指令、下载管理、歌单监听、设置页。
+- 窄屏卡片回归：CDP `Emulation.setDeviceMetricsOverride(390x844)` 读取计算样式——`tr=block / td=flex / thead=none / ::before=表头标签`，恢复 1280x900 后回到 `table-row / table-cell`。
 
 ---
 
@@ -125,8 +129,8 @@
 | P2-6 | 外部依赖无健康度 | `netease.py`：`get_gateway_status`/`get_last_verify_ok_at`；`main.py`：`/api/sources/health`；仪表盘展示网关、Cookie、小米 token、酷我状态 | 浏览器实测健康度卡片正常（PASS） |
 | P2-7 | 歌单同步无时间线 | `main.py`：手动同步写 `last_sync_at/last_sync_new`；列表返回该字段；`index.html` 新增“最近同步”列 | 代码走查（逻辑级，需外网验证真实同步） |
 | P2-8 | 配置备份/日志/更新提示 | `main.py`：`/api/config/export`（脱敏 YAML）、`/api/config/import`（同样校验）、`/api/logs`（脱敏尾部日志）、`/api/update/check`（GitHub Releases）；`index.html` 运维区四个按钮 | 导出 200 且首行 `aggregate_search_enabled: true`；导入 `log_lines:150,max_concurrent:3` 成功且 Cookie 未被覆盖；logs/update 返回 200（PASS） |
-| P2-9 | 移动端/PWA | `main.py`：`/manifest.webmanifest`；`index.html`：manifest、theme-color、apple-touch-icon、apple-mobile-web-app 元信息 | manifest 200 且字段正确（PASS）。**窄屏表格卡片化未做**：需重写三个列表渲染结构，超出“精准改动”边界，留待独立 UI 迭代 |
-| P2-10 | 工程底座 | 新增 `tests/test_smoke.py`：状态、配置脱敏、类型校验、Cookie 保留、路径边界、分页契约、语音校验、manifest/健康度共 8 个冒烟用例 | `pytest -q` → 8 passed（PASS）。**后端 router 拆分与前端 ESM 拆分未做**：属大规模结构调整，与本次“只改清单相关代码、不重构无关部分”的执行约束冲突，建议单独立项并按域迁移（先加测试保底，已具备） |
+| P2-9 | 移动端/PWA | `main.py`：`/manifest.webmanifest`；`index.html`：manifest、theme-color、apple-touch-icon、apple-mobile-web-app 元信息；**窄屏卡片化**：9 张列表表格加 `mn-cards` 类，`@media (max-width: 767.98px)` 下 `table/tbody/tr` 转块级卡片、`td` 转 `flex` 并用 `::before` 渲染表头标签（`app.js` 用 MutationObserver 跟随动态渲染写入 `data-label`，渲染函数零改动）；同时覆盖窄屏原有 `.table{min-width:600px}` 避免卡片被裁切 | manifest 200 且字段正确；390px 视口计算样式实测 `tr=block/border-radius=8px`、`td=flex`、`::before` 依次为 `#/标题/歌手/专辑/时长/格式/操作`、`thead=none`；1280px 恢复 `table-row/table-cell`、表头可见；桌面截图表格无变化（PASS） |
+| P2-10 | 工程底座 | 后端：`app/main.py` 拆为 `app/core.py`（配置/全局状态/辅助函数/生命周期，逻辑零改动）+ `app/routers/{player,library,download,voice,config}.py`（94 个端点按域迁移，`@app`→`@router`），`main.py` 仅剩 105 行应用装配与页面路由；可重绑定全局（`monitor/miot_client/media_watcher/睡眠定时` 等）统一走 `core.X`，避免导入期快照绑定。前端：3864 行内联脚本抽为 `app/static/js/app.js`（`type="module"`），136 处内联事件改为 `MN.xxx(...)`，末尾集中生成 `window.MN` 桥接；`downloadSourceFilter` 这类事件内赋值改由 `MN.setDownloadSourceFilter`。另有 8 个冒烟用例 | 路由表 99 条与拆分前逐条一致（missing/extra 均为空）；`pytest -q` → 8 passed；跨域接口冒烟（status/config/devices/music/player/timer/alarm/playlist/voice/download/playlist-sync/monitor/logs/manifest/首页）全部 200；`node --check` ESM 通过、浏览器控制台 0 报错（PASS） |
 
 ---
 
@@ -146,5 +150,22 @@
 | MiOT 真机播放/暂停/登录/TTS | 仅逻辑级验证 | 沙箱无小爱音箱与小米账号 |
 | 酷我/网易云在线搜索、试听、下载、专辑下载、封面补齐 | 仅逻辑级验证 | 沙箱无法访问对应 CDN/网关 |
 | P2-4 下载限速、下载中任务中断 | 未实现 | 需要流量整形与连接中断控制，个人单机场景收益低；已实现并发/命名/取消等待/批量重试/筛选 |
-| P2-9 窄屏表格卡片化 | 未实现 | 需重写列表渲染结构，超出精准改动边界，建议独立 UI 迭代 |
-| P2-10 后端 router 拆分、前端 ESM 拆分 | 未实现 | 大规模结构调整，与“不重构无关部分”的本次约束冲突；已补 8 个冒烟测试作为后续重构的安全网 |
+| 前端按页面拆多文件 | 未拆分 | P2-10 采用“原生 ESM 单模块”方案（用户允许二选一）：模块作用域已消除全局函数覆盖，再按页面拆文件需大量跨模块导出且无构建链校验，收益低于风险 |
+| MiOT/在线音源真机与公网路径 | 仅逻辑级验证 | 同第九条，沙箱无设备与外网，拆分后这部分逻辑未改动 |
+
+---
+
+## 十一、P2-10 拆分后的目录结构
+
+前文表格中的 `app/main.py` 指拆分前的入口文件；拆分后同一段逻辑的落点如下（仅物理搬迁，未改实现）：
+
+| 文件 | 内容 |
+|---|---|
+| `app/main.py`（105 行） | FastAPI 实例、静态挂载、全局异常处理、HTTP 日志中间件、`lifespan` 绑定、页面路由（`/`、`/logo-preview`、`/favicon.ico`、`/manifest.webmanifest`）、`include_router` |
+| `app/core.py`（3068 行） | 配置、日志、Jinja 环境、`PlayState`、代理白名单、睡眠定时/闹钟状态、语音指令执行、生命周期、全部辅助函数与常量 |
+| `app/routers/player.py` | `/api/player/*`、`/api/lyrics/*`、`/api/timer/*`、`/api/device/play|control` |
+| `app/routers/library.py` | `/api/music/*`、`/api/search`（本地）、`/api/stats/dashboard` |
+| `app/routers/download.py` | `/api/download/*`、`/api/playlist-sync*`、`/api/search/online`、`/api/artist/*`、`/api/album/*` |
+| `app/routers/voice.py` | `/api/voice/*`、`/api/monitor/*`、`/api/alarm*`、`/api/playlist*` |
+| `app/routers/config.py` | `/api/status`、`/api/sources/health`、`/api/config*`、`/api/devices*`、`/api/logs`、`/api/update/check`、`/api/netease/verify-cookie` |
+| `app/static/js/app.js` | 原 `index.html` 内联脚本（ESM），末尾 `window.MN` 桥接供内联事件调用 |
