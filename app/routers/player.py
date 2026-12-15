@@ -189,14 +189,21 @@ async def api_device_control(body: dict) -> dict:
 
 
 @router.get("/api/player/state")
-async def api_player_state(playlist_limit: int = 200) -> dict:
+async def api_player_state(playlist_limit: int | None = None) -> dict:
     """获取播放器状态，自动感知音箱是否正在独立播放
 
     Q-5: playlist_limit 控制返回的队列窗口（默认 200，围绕 current_index 截取），
     避免 2 万首队列时每次轮询返回 ~2MB。队列明细用 GET /api/player/playlist。
+    R5-11: 显式传 0 表示只要状态不要队列；负数钳到 0，不再绕过窗口化。
     """
-    playlist_limit = max(0, min(int(playlist_limit or 200), 2000))
-    state = play_state.get_state_dict(playlist_limit)
+    if playlist_limit is None:
+        limit = 200
+    else:
+        try:
+            limit = min(max(int(playlist_limit), 0), 2000)
+        except (TypeError, ValueError):
+            limit = 200
+    state = play_state.get_state_dict(limit)
     if state["current_index"] is not None:
         return {"code": 0, "data": state}
     
@@ -283,7 +290,8 @@ async def api_player_play(body: dict) -> dict:
         if not play_state.playlist:
             return {"code": 1, "msg": "播放列表为空"}
 
-        if not isinstance(song_index, int) or song_index < 0 or song_index >= len(play_state.playlist):
+        if not isinstance(song_index, int) or isinstance(song_index, bool) \
+                or song_index < 0 or song_index >= len(play_state.playlist):
             return {"code": 1, "msg": f"歌曲索引越界: {song_index}"}
 
         play_state.current_index = song_index
@@ -527,8 +535,16 @@ async def api_player_playlist(body: dict) -> dict:
                 return item.get("filepath") or f"{item.get('title', '')}|{item.get('artist', '')}"
 
             new_keys = {_key(s) for s in songs if isinstance(s, dict)}
-            removed = 0
             current_song = play_state.current_song()
+            # R5-05: 对"当前播放曲"做 move_next 会把它从队列删除并让 current_index
+            # 变成 None（与 is_playing=True 矛盾）。直接忽略，返回 moved=false。
+            if mode != "copy" and current_song is not None and _key(current_song) in new_keys:
+                return {
+                    "code": 0,
+                    "data": {**play_state.get_state_dict(), "moved": False, "removed": 0, "mode": mode},
+                    "msg": "当前播放歌曲无需移动",
+                }
+            removed = 0
             playlist = list(play_state.playlist or [])
             if mode != "copy":
                 kept = []
@@ -556,8 +572,12 @@ async def api_player_playlist(body: dict) -> dict:
             logger.info(f"[Player] move_next: 插入 {len(songs)} 首, 去重移除 {removed} 首, mode={mode}")
             return {"code": 0, "data": {**play_state.get_state_dict(), "moved": removed > 0, "removed": removed, "mode": mode}}
         elif action == "remove":
+            raw_index = body.get("index", -1)
+            # R5-12: bool 是 int 子类，{"index": true} 不能静默删除下标 1
+            if isinstance(raw_index, bool):
+                return {"code": 1, "msg": "index 必须是整数"}
             try:
-                index = int(body.get("index", -1))
+                index = int(raw_index)
             except (TypeError, ValueError):
                 return {"code": 1, "msg": "index 必须是整数"}
             if index < 0 or index >= len(play_state.playlist):
@@ -744,7 +764,27 @@ async def _fetch_online_lyrics(title: str, artist: str) -> str:
             except OSError:
                 pass
     logger.info(f"[Lyrics] 在线歌词已缓存: {title} - {artist}")
+    _trim_lyrics_cache(cache_dir)
     return str(cache_path)
+
+
+_LYRICS_CACHE_MAX = 200
+
+
+def _trim_lyrics_cache(cache_dir) -> None:
+    """B4a: 在线歌词缓存按数量上限 LRU 清理，避免长期积累占满 /data"""
+    try:
+        files = [p for p in cache_dir.glob("*.lrc") if p.is_file()]
+        if len(files) <= _LYRICS_CACHE_MAX:
+            return
+        files.sort(key=lambda p: p.stat().st_mtime)
+        for p in files[:len(files) - _LYRICS_CACHE_MAX]:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 
 @router.get("/api/lyrics/file")
@@ -772,9 +812,13 @@ async def api_lyrics_file(filepath: str, title: str = "", artist: str = "") -> d
     source = "local"
     if not lrc_path and config.get("online_lyrics_enabled", False) and (title or artist):
         # R4-15: 无 .lrc 时按歌名+歌手在线取一次并缓存（默认关闭，失败不影响播放）
+        # R5-14: 整体 4s 预算——前端 api() 默认 8s，搜索 6s + 歌词 6s 会先被前端 abort
         try:
-            lrc_path = await _fetch_online_lyrics(title, artist)
+            lrc_path = await asyncio.wait_for(_fetch_online_lyrics(title, artist), timeout=4.0)
             source = "online" if lrc_path else "none"
+        except asyncio.TimeoutError:
+            logger.info("[Lyrics] 在线歌词获取超时（4s），按无歌词返回")
+            lrc_path = ""
         except Exception as e:
             logger.warning(f"[Lyrics] 在线歌词获取失败: {e}")
             lrc_path = ""

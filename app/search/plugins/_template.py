@@ -7,8 +7,7 @@
 4. 重命名文件为 <音源名>.py
 """
 
-from typing import Optional
-from app.search.base import SearchProvider, SearchResult, MusicFormat
+from app.search.base import SearchProvider, SearchResult
 
 
 class TemplateProvider(SearchProvider):

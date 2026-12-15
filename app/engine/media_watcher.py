@@ -498,6 +498,14 @@ class MediaWatcher:
     def _bump_failure(self, device_id: str, reason: str, parse: bool = False, raw=None) -> None:
         """累计失败次数，达到阈值后暂停该设备"""
         self._consecutive_failures[device_id] = self._consecutive_failures.get(device_id, 0) + 1
+        # R5-A8: 设备连续失败达到阈值 → 发一条 device_offline 事件（供 Webhook/HA 告警）
+        if self._consecutive_failures[device_id] == MAX_CONSECUTIVE_FAILURES:
+            try:
+                from app.events import emit
+                emit("device_offline", device_id=device_id, reason=reason,
+                     failures=self._consecutive_failures[device_id])
+            except Exception:
+                pass
         # P2V-10: 首次解析失败时把型号/原始 info 打到 INFO，便于定位机型差异
         if parse and device_id not in self._parse_warned:
             self._parse_warned.add(device_id)

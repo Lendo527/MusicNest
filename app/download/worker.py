@@ -2,18 +2,15 @@
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import os
 import re
-import shutil
 import signal
 import time
-import uuid
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -441,12 +438,26 @@ async def _download_cover(cover_url: str, artist_dir: Path, album_dir: Path) -> 
 
 
 async def _fetch_lyrics(source: str, music_id: str, title: str, artist: str) -> Optional[str]:
-    """获取歌词（酷我原文 / 网易云原文+翻译合并双语）"""
-    # 酷我歌词 API（简化）
+    """获取歌词（R5-A3: 优先走 Provider 扩展接口，未注册时回退旧路径）
+
+    迁移后下载器不再直接依赖具体音源模块；新音源实现 get_lyrics 即可接入。
+    """
+    try:
+        from app.search import get_provider
+        provider = get_provider(source)
+        if provider is not None:
+            lrc = await provider.get_lyrics(music_id)
+            if lrc:
+                logger.info(f"[Lyrics] {source} 歌词已获取: {title} ({len(lrc)} 字符)")
+            return lrc or None
+    except Exception as e:
+        logger.warning(f"[Lyrics] Provider 获取歌词失败，回退旧路径: {e}")
+    # ===== 兼容回退：插件未注册该源时保持旧行为 =====
     if source == "kuwo":
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                lrc_url = f"http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId={music_id}"
+                # R5-13: music_id 来自请求体，拼 URL 前编码
+                lrc_url = f"http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId={quote(str(music_id), safe='')}"
                 resp = await client.get(lrc_url)
                 data = resp.json()
                 if data.get("status") == 200:
@@ -493,7 +504,14 @@ async def _write_id3_tags(track_path: Path, title: str, artist: str, album: str,
         cmd += ["-c:a", "copy"]
         if cover_path and cover_path.exists():
             cmd += ["-c:v", "mjpeg"]
-        tmp_path = str(track_path) + ".tmp"
+        # R5-01(优化): 临时文件必须保留音频扩展名——ffmpeg 靠后缀/容器推断 muxer，
+        # 旧实现用 ".mp3.tmp"，ffmpeg 7 直接报 "Unable to choose an output format"。
+        tmp_path = str(track_path.with_name(f"{track_path.stem}.__id3tmp{track_path.suffix}"))
+        muxer = {".mp3": "mp3", ".flac": "flac", ".wav": "wav", ".ape": "ape"}.get(
+            track_path.suffix.lower()
+        )
+        if muxer:
+            cmd += ["-f", muxer]
         cmd += [tmp_path]
 
         # start_new_session=True 让子进程成为新进程组组长，便于 killpg 杀掉整个进程组
@@ -748,6 +766,10 @@ async def _process_task(task) -> bool:
             # R4-02: 已存在文件必须"音质达标"才算完成，否则重新下载并原子替换
             quality_ok = await _quality_satisfied(track_path, format_type) if file_ready else False
             upgraded = False
+            # R5-01(优化): 音频在本次任务前就已就绪（且音质达标）→ 终态用 skipped，
+            # 即使 ID3 写入失败也不再把"已存在"伪装成"新下载成功"。
+            preexisting_ready = bool(file_ready and quality_ok)
+            id3_ok = False
 
             if file_ready and id3_done and quality_ok:
                 logger.info(f"[Download] 已存在且音质达标，跳过: {track_path}")
@@ -805,11 +827,15 @@ async def _process_task(task) -> bool:
                 except Exception as e:
                     logger.warning(f"[Download] 创建 ID3 标记文件失败: {e}")
 
-        # R4-02: upgraded=覆盖了低音质旧文件；success=新下载
+        # R4-02: upgraded=覆盖了低音质旧文件；skipped=音频本来就达标；
+        # success=本次真正下载。R5-01(优化): ID3 失败只做警告，不阻断"已存在"语义。
+        final_status = "upgraded" if upgraded else ("skipped" if preexisting_ready else "success")
         await update_task_status(
-            task_id, "upgraded" if upgraded else "success", file_path=str(track_path)
+            task_id, final_status,
+            error_msg="" if id3_ok else "ID3 标签写入失败（音频文件已就绪）",
+            file_path=str(track_path),
         )
-        logger.info(f"[Download] 完成({('upgraded' if upgraded else 'success')}): {task_id} -> {track_path}")
+        logger.info(f"[Download] 完成({final_status}): {task_id} -> {track_path}")
         # 歌单同步任务：下载成功后记录同步，避免失败歌曲被永久跳过
         await _record_sync_if_needed(task_id)
         # 通知扫描器增量更新（优先使用外部 scanner 引用，避免缓存不同步）
@@ -910,7 +936,6 @@ async def playlist_sync_worker(sync_interval: int = 1800):
     - 若两个锚点与本地一致，则整个跳过（无需拉取曲目列表）
     - 若变化，才拉取曲目列表并 diff 出新增曲目
     """
-    global RUNNING
     logger.info(f"[PlaylistSync] 歌单同步已启动, 间隔={sync_interval}s")
 
     from app.config import config
@@ -919,7 +944,6 @@ async def playlist_sync_worker(sync_interval: int = 1800):
         get_playlist_sync_anchor, set_playlist_sync_anchor,
     )
     from app.search.netease import get_playlist_tracks, get_playlist_detail
-    from app.search.kuwo import search as kuwo_search
     from app.music.scanner import MusicScanner
 
     # 优先使用外部注入的 scanner（与主进程共享缓存，避免两个实例缓存不同步）；
@@ -1004,7 +1028,7 @@ async def playlist_sync_worker(sync_interval: int = 1800):
                         flac_priority = config.get("download", {}).get("flac_priority", True)
                         fmt = "flac" if flac_priority else "mp3"
 
-                        added = await add_task(
+                        await add_task(
                             task_id=task_id,
                             source=source,
                             music_id=track.id.replace(f"{source}_", ""),

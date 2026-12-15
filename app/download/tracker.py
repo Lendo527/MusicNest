@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional, List
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import asyncio
 import functools
 
@@ -248,7 +248,15 @@ def add_task(
                 "SELECT * FROM download_queue WHERE task_id = ?", (task_id,)
             ).fetchone()
             if row:
-                return DownloadTask(**dict(row))
+                task = DownloadTask(**dict(row))
+                # R5-A8: 下载开始事件（非阻塞，线程安全）
+                try:
+                    from app.events import emit
+                    emit("download_start", task_id=task_id, title=title,
+                         artist=artist, source=source)
+                except Exception:
+                    pass
+                return task
             return DownloadTask()
         finally:
             pass  # 线程局部连接复用，不主动关闭

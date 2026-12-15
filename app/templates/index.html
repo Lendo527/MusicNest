@@ -809,7 +809,31 @@
             #page-music .music-head-row1 .music-head-actions { margin-left: auto; display: flex; gap: 6px; }
             .music-pills { margin-top: 8px; }
             .music-pills .btn { font-size: 12px; padding: 4px 10px; }
+            /* O7: 音乐库统计在移动端两行显示并压缩高度 */
+            #scanCard .card-header { padding: 6px 10px; font-size: 13px; }
+            #scanCard .card-header .btn { padding: 2px 8px; font-size: 12px; }
+            #scanCard .card-body { padding: 8px 10px; }
+            #scanStatus .d-flex { flex-wrap: wrap; gap: 6px 12px !important; font-size: 12px; }
+            #scanStatus strong { font-size: .95rem !important; }
+            #scanStatus .text-muted { flex-basis: 100%; }
+            /* O5: 在线搜索结果紧凑——隐藏专辑列、压缩封面/音质/操作列 */
+            .mn-search-table { font-size: 12px; }
+            .mn-search-table th,
+            .mn-search-table td { padding: .3rem .25rem !important; }
+            .mn-search-table th:nth-child(4),
+            .mn-search-table td:nth-child(4) { display: none; }
+            .mn-search-table th:nth-child(1) { width: 34px !important; }
+            .mn-search-table th:nth-child(3) { width: 64px !important; }
+            .mn-search-table th:nth-child(5) { width: 56px !important; }
+            .mn-search-table th:nth-child(6) { width: 74px !important; }
+            .mn-search-table th:nth-child(7) { width: 118px !important; }
+            .mn-search-table td:nth-child(2) > div { max-width: 100% !important; }
+            .mn-search-table td img { width: 30px !important; height: 30px !important; }
+            .mn-search-table .btn { font-size: 11px !important; padding: 2px 6px !important; }
+            .mn-search-table .badge { font-size: 9px !important; }
         }
+        /* O8: 音质下拉固定宽度，避免被 table-layout:fixed 压成省略号 */
+        .mn-fmt-select { width: 92px; min-width: 92px; }
     </style>
 </head>
 <body>
@@ -1136,7 +1160,7 @@
                 </div>
             </div>
         </div>
-        <div class="card-dark mb-3">
+        <div class="card-dark mb-3" id="scanCard">
             <div class="card-header d-flex justify-content-between align-items-center">
                 <span>扫描音乐库</span>
                 <button class="btn btn-accent btn-sm" onclick="MN.scanMusic()" id="btnScan">
@@ -1730,10 +1754,14 @@
         <h5 class="mb-3 text-white"><i class="bi bi-download me-2"></i>下载管理</h5>
         <!-- 统计卡片 -->
         <div class="row mb-3" id="downloadStatsRow">
-            <div class="col-md-3 col-6 mb-2"><div class="stat-card"><div class="stat-icon text-warning"><i class="bi bi-hourglass-split"></i></div><div><div class="stat-label">等待中</div><div class="stat-value" id="statDownloadWaiting">0</div></div></div></div>
-            <div class="col-md-3 col-6 mb-2"><div class="stat-card"><div class="stat-icon text-info"><i class="bi bi-arrow-repeat"></i></div><div><div class="stat-label">进行中</div><div class="stat-value" id="statDownloadLoading">0</div></div></div></div>
-            <div class="col-md-3 col-6 mb-2"><div class="stat-card"><div class="stat-icon text-success"><i class="bi bi-check-circle"></i></div><div><div class="stat-label">已完成</div><div class="stat-value" id="statDownloadSuccess">0</div></div></div></div>
-            <div class="col-md-3 col-6 mb-2"><div class="stat-card"><div class="stat-icon text-danger"><i class="bi bi-x-circle"></i></div><div><div class="stat-label">失败</div><div class="stat-value" id="statDownloadError">0</div></div></div></div>
+            <div class="col-6 col-md-3 col-xl-2 mb-2"><div class="stat-card"><div class="stat-icon text-warning"><i class="bi bi-hourglass-split"></i></div><div><div class="stat-label">等待中</div><div class="stat-value" id="statDownloadWaiting">0</div></div></div></div>
+            <div class="col-6 col-md-3 col-xl-2 mb-2"><div class="stat-card"><div class="stat-icon text-info"><i class="bi bi-arrow-repeat"></i></div><div><div class="stat-label">进行中</div><div class="stat-value" id="statDownloadLoading">0</div></div></div></div>
+            <div class="col-6 col-md-3 col-xl-2 mb-2"><div class="stat-card"><div class="stat-icon text-success"><i class="bi bi-check-circle"></i></div><div><div class="stat-label">已完成</div><div class="stat-value" id="statDownloadSuccess">0</div></div></div></div>
+            <div class="col-6 col-md-3 col-xl-2 mb-2"><div class="stat-card"><div class="stat-icon text-danger"><i class="bi bi-x-circle"></i></div><div><div class="stat-label">失败</div><div class="stat-value" id="statDownloadError">0</div></div></div></div>
+            <!-- O9: 终态补全——已升级/已跳过/已取消 与列表条数对得上 -->
+            <div class="col-6 col-md-3 col-xl-2 mb-2"><div class="stat-card"><div class="stat-icon text-primary"><i class="bi bi-arrow-up-circle"></i></div><div><div class="stat-label">已升级</div><div class="stat-value" id="statDownloadUpgraded">0</div></div></div></div>
+            <div class="col-6 col-md-3 col-xl-2 mb-2"><div class="stat-card"><div class="stat-icon text-secondary"><i class="bi bi-skip-forward-circle"></i></div><div><div class="stat-label">已跳过</div><div class="stat-value" id="statDownloadSkipped">0</div></div></div></div>
+            <div class="col-6 col-md-3 col-xl-2 mb-2"><div class="stat-card"><div class="stat-icon text-secondary"><i class="bi bi-slash-circle"></i></div><div><div class="stat-label">已取消</div><div class="stat-value" id="statDownloadCanceled">0</div></div></div></div>
         </div>
         <!-- 过滤标签（N-16：显式传 event，避免 Firefox 全局 event 为 undefined）
              R4-14: 状态筛选与清空等危险操作分组，危险操作收进下拉并二次确认 -->

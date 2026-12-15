@@ -229,13 +229,13 @@ docker compose up -d --build
 
 | 模块 | 端点示例 | 说明 |
 |------|---------|------|
-| 系统 | `GET /api/status` `GET /healthz` `GET /api/events` `GET /api/config` `POST /api/config` | 服务状态/容器探活/事件表/配置读写 |
+| 系统 | `GET /api/status` `GET /healthz` `GET /api/events` `GET /api/events/stream` `POST /api/events/test` `GET /api/config` `POST /api/config` | 服务状态/容器探活/事件表（支持 `type`/`since` 过滤）/SSE 实时流/Webhook 自测/配置读写 |
 | 设备 | `GET /api/devices` `POST /api/devices/select` `POST /api/devices/alias` `POST /api/devices/test_play` `POST /api/devices/auth` | 设备列表/勾选/别名/试播/扫码登录（首次登录或换账号自动启用首台设备） |
 | 音乐库 | `GET /api/music/songs` `GET /api/music/artists` `GET /api/music/albums` `POST /api/music/scan` `POST /api/music/scan/cancel` | 扫描/浏览本地音乐（`GET /api/music/scan` 只读返回进度） |
-| 播放控制 | `POST /api/player/play` `POST /api/player/next` `POST /api/player/volume` `GET /api/player/state` | 播放/切歌/音量/状态（state 默认只返回当前索引附近 200 首） |
-| 播放列表 | `POST /api/player/playlist` `GET /api/player/playlist` `GET /api/player/progress` `POST /api/player/seek` | 列表（`action=move_next` 去重移动）/完整队列/进度/拖动 |
+| 播放控制 | `POST /api/player/play` `POST /api/player/next` `POST /api/player/volume` `GET /api/player/state` | 播放/切歌/音量/状态（state 默认只返回当前索引附近 60 首，`playlist_limit=0` 只要状态） |
+| 播放列表 | `POST /api/player/playlist` `GET /api/player/playlist` `GET /api/player/progress` `POST /api/player/seek` | 列表（`action=move_next` 去重移动，当前播放曲不会被移走）/完整队列/进度/拖动 |
 | 流媒体 | `GET /api/music/play/{idx}` `GET /api/music/play/key/{key}` `GET /api/music/proxy/{hash}` `GET /api/music/cover/{idx}` | 流式播放（稳定 key 路由 O(1) 反查）/代理/封面（`no-cache` + mtime 失效） |
-| 在线搜索 | `GET /api/search/online` `GET /api/search/providers` `GET /api/artist/{src}/{id}` `GET /api/album/{src}/{id}` | 酷我/网易云/插件音源搜索，返回 `errors` 说明失败原因与音源能力表 |
+| 在线搜索 | `GET /api/search/online` `GET /api/search/providers` `GET /api/artist/{src}/{id}` `GET /api/album/{src}/{id}` | 酷我/网易云/插件音源搜索，返回 `errors`（`level=error/info`）与音源能力表 |
 | 下载 | `POST /api/download/song` `POST /api/download/album` `GET /api/download/tasks` | 下载歌曲/专辑/任务管理（终态含 `skipped`/`upgraded`） |
 | 歌单 | `GET /api/playlist` `POST /api/playlist` `POST /api/playlist/import` `GET /api/playlist/{id}/export.m3u` | 本地歌单 CRUD + M3U 导入/导出 |
 | 歌单同步 | `GET /api/playlist-sync` `POST /api/playlist-sync` `POST /api/playlist-sync/{idx}/refresh` | 网易云歌单同步 |
@@ -292,7 +292,16 @@ online_lyrics_enabled: false         # 无 .lrc 时在线取歌词（默认关�
 
 # 事件 Webhook（A9/C2，可选）
 webhook_enabled: false
-webhook_url: ""                      # 仅 http/https，禁止 link-local/云元数据地址
+webhook_url: ""                      # 仅 http/https，禁止 link-local/云元数据/loopback
+webhook_secret: ""                   # 配置后附带 X-MusicNest-Signature: sha256=<hmac>
+webhook_events: []                   # 事件白名单（空=全部）；如 play/download_start/device_offline/test
+webhook_allow_loopback: false        # 默认拒绝 127.0.0.1/::1，确有本机接收端才打开
+
+# 闹钟/睡眠定时（B1/B2）
+sleep_fade_seconds: 10               # 睡眠定时到点淡出时长（0=直接停止）
+
+# 插件音源（R5-A1，空=自动启用 app/search/plugins 下全部插件）
+search_sources: []
 
 # 调试日志
 debug_logging: true                  # 输出到 /data/debug.log（20MB × 5 轮转）
@@ -319,7 +328,10 @@ debug_logging: true                  # 输出到 /data/debug.log（20MB × 5 轮
 ```
 musicnest/
 ├── app/
-│   ├── main.py              # FastAPI 入口 + 所有 API 端点
+│   ├── main.py              # FastAPI 装配/中间件/页面路由
+│   ├── core.py              # 共享配置、播放状态、设备控制与业务辅助函数
+│   ├── routers/             # 按域拆分的 API：player/library/download/voice/config
+│   ├── events.py            # 事件表 + Webhook（签名/白名单/自测）+ SSE 广播
 │   ├── config.py            # 线程安全配置管理器（原子写入）
 │   ├── version.py           # 版本号（唯一真相源）
 │   ├── music/
@@ -336,9 +348,11 @@ musicnest/
 │   │   ├── player.py        # 播放引擎
 │   │   └── voice.py         # 语音指令匹配
 │   ├── search/
-│   │   ├── base.py          # SearchProvider ABC
+│   │   ├── base.py          # SearchProvider ABC（含下载直链/歌词/歌单扩展接口）
 │   │   ├── kuwo.py          # 酷我音乐
-│   │   └── netease.py       # 网易云音乐
+│   │   ├── netease.py       # 网易云音乐（网关三态健康度）
+│   │   ├── plugin_manager.py# 插件音源加载 + 注册中心接入
+│   │   └── plugins/         # 第三方音源插件（_template.py 为模板）
 │   ├── download/
 │   │   ├── worker.py        # 下载 worker（封面+歌词+ID3）
 │   │   └── tracker.py       # SQLite 任务追踪
@@ -350,6 +364,7 @@ musicnest/
 │       ├── musicnest-logo.svg
 │       ├── musicnest-logo.png
 │       └── vinyl.svg        # 默认封面
+├── tests/                   # 离线测试（引擎探针/回归护栏，无需真机与外网）
 ├── Dockerfile               # 三阶段构建（ffmpeg + deps + 运行）
 ├── docker-compose.yml
 └── pyproject.toml
@@ -569,6 +584,128 @@ docker compose up -d --build
 
 `快捷指令 → 获取 URL 内容`：`POST http://<NAS-IP>:58092/api/voice/intent`，
 请求体 `{"text":"下一首"}`，返回 JSON 的 `data.result_text` 可直接朗读。Home Assistant 同理。
+
+> ⚠️ 全站仍无鉴权，仅限内网单用户使用，请勿将 58092 端口映射到公网。
+
+---
+
+## 🔧 第五轮汇总修复（2026-12-15）
+
+本轮合并缺陷报告 21 条、优化报告 17 条与可拓展报告"建议本版 13 条"。三份报告原文中的
+"未做项"仍按个人内网自用边界保留，不做多用户/插件市场/公网鉴权。
+
+### P0 / P1（优先修复）
+- **封面全量失败（P0）**：封面提取的临时文件改为 `*.jpg.part` 并显式 `-f image2`。
+  旧实现用 `*.part`，ffmpeg 无法从后缀推断 muxer，所有封面提取必然失败、且每个请求
+  都会写一条 `.nocover` 把歌曲"毒化"为无封面。
+- **旧 `.nocover` 清理（P0）**：缓存签名加版本前缀 `v2:`；启动时清理无版本前缀的
+  `.meta`/`.nocover`，修复后升级即恢复出图，无需手动删缓存。
+- **闹钟/切歌被自己停掉（P1）**：`_suppress_native` 块内的 `play` 改到
+  `await suppressor.stop()` 之后执行（stop 幂等，`__aexit__` 不会重复发 stop）。
+  涉及闹钟单曲/歌单/默认队列、语音本地/在线播放、`set_play_mode` 本地分支。
+- **CI 卡死（P1）**：`set -o pipefail` + `pyflakes | tee` 把 63 条 unused import 当成
+  失败，test job 永远红、build 永不执行。改为"先落盘、只阻断 undefined name/syntax
+  error"，并清理全部 unused import/f-string/no-op global（本地 `pyflakes` 输出为 0 行）。
+
+### 其余缺陷（R5-04 ~ R5-21）
+- 设备自动勾选账号记录落盘（`_device_autoselect_user_id`），进程重启不再重复勾选；
+  登出只清凭据，同账号重登保留多设备勾选，换账号才复位并裁剪旧设备。
+- `move_next` 对"当前播放曲"直接返回 `moved=false`，不再把 `current_index` 移成 `null`。
+- 插件 Provider 加载后写入 `app.search` 注册中心；启动期加载一次，`search_sources`
+  可启停；插件目录为空只记一条 debug 日志。
+- 搜索缓存只缓存成功结果，键带"Cookie 长度/启停"指纹；保存配置即清缓存。
+- 队列面板不再被 60 首窗口覆盖（面板已加载完整队列且长度未变时只更新高亮）。
+- `playlist_limit` 负数钳到 0、显式 0 只返回状态；`int` 参数统一拒绝 bool。
+- `hidden`/`music_id` 拼 URL 前 `quote`；在线歌词整体 4s 预算，不再拖垮前端 8s 超时。
+- M3U 导入把越界/不存在的行也计入 `skipped`。
+- 进度轮询在 `stale` 时降到 2.5s，恢复后回到 500ms/8s。
+- `/api/devices` 复用已取到的设备列表做自动勾选，不再二次拉取。
+- 同一句话的两条回调按消息时间戳各认领一次，不再"第二条被当成已处理"。
+- Webhook 默认拒绝 loopback（可 `webhook_allow_loopback` 显式放行），保留 link-local/
+  云元数据拒绝。
+- `/api/voice/test` 文本超 200 字返回错误，不再静默截断。
+
+### 体验优化（17 条）
+- **下载**：ID3 临时文件保留音频后缀并显式 muxer；ID3 失败不再阻断"已在库"终态；
+  `skipped` 语义修正，终态统计新增"已升级/已跳过/已取消"三张卡片。
+- **在线搜索**：音源失败给出可操作原因（未配 Cookie / 网关全不可用 / 超时），
+  红色（不可用）与灰色（真 0 条）分色，并提供"改用酷我"；音质档位改由
+  `/api/search/providers` 能力表驱动；网易云网关按健康度分波（首波≤3 个），
+  单次搜索不再固定打 10 个网关。
+- **健康度**：三态 `ok/stale/failed` 与 `last_probe_at`，仪表盘显示"N/M 可用 ·
+  K 个未验证"，不再把"从未探测"当绿。
+- **本机播放**：开启后播放/切歌不再要求设备在线，队列异步同步给后端；
+  `next/prev/seek/pause` 都作用在浏览器音频。
+- **移动端**：在线搜索结果隐藏专辑列、压缩封面/音质/操作列；音乐库统计两行紧凑显示；
+  音质下拉固定宽度不再被压成省略号。
+- **歌词**：偏移按歌曲持久化到 localStorage（最多 300 首），切歌/刷新后保持；
+  在线歌词缓存上限 200 个文件（LRU 清理）。
+- **错误提示**：后台轮询失败不计入"连续失败"，任一请求成功自动收起重试条；
+  调用方主动取消不再打印 `console.error`。
+- **试听**：`music_id` 同时接受 `228908` 与 `kuwo_228908`，非法字符明确拒绝；
+  Range 头与实际发送字节自洽（206 重算 `content-range`，200 截断后不带 range）。
+- **语音试说**：显示"命中但不可执行"原因（音量无法解析/未解析出时间/分钟数）；
+  音量支持"静音/关掉/关闭/最大"映射。
+
+### 可拓展（本版 13 条）
+- **R5-A1 插件音源接注册中心**：插件 Provider 注册/注销幂等，`search_sources`
+  启停即时生效，内置 kuwo/netease 不可被插件卸载。
+- **R5-A2/O13 能力表驱动前端**：音质下拉、`needs_cookie` 徽标来自
+  `/api/search/providers`，接口失败回退内置 4 档。
+- **R5-A8 + C2 事件面**：补齐 `play`/`download_start`/`device_offline`/`test` 事件；
+  `GET /api/events?type=&since=`、`POST /api/events/test`、HMAC-SHA256 签名头
+  `X-MusicNest-Signature`、事件白名单。
+- **R5-A6 测试护栏**：新增 `tests/test_round5_regressions.py`（20 例），覆盖封面提取、
+  压制块 play 顺序（AST 护栏）、认领去重、move_next、缓存失效、Webhook 安全、
+  能力表契约等；`pytest` 共 78 例全通过。
+- **R5-A3 Provider 扩展接口**：`SearchProvider` 新增 `get_download_url`/`get_lyrics`/
+  `playlist_tracks` 默认实现，酷我/网易云已实现；下载器歌词获取改为优先走 Provider。
+- **R5-A8/C3 SSE**：`GET /api/events/stream` 有界订阅队列 + keep-alive，断连清理。
+- **R5-B1 闹钟升级**：支持 `playlist_id`、`volume`(0-100)、`fade_in`(0-300s)、
+  一次性 `date`(YYYY-MM-DD)，触发后自动关闭。
+- **R5-B2 睡眠定时**：`sleep_fade_seconds` 淡出后停止（0=直接停）。
+- **R5-B4a 歌词**：偏移按歌曲记忆 + 在线缓存上限。
+- **R5-A11/A12 CI**：test job 增加 `node --check`、覆盖率报告、清空 pyflakes；
+  移除未使用的 `websocket-client` 依赖。
+- **R5-C1 Home Assistant**：见下方 Webhook/SSE 示例。
+
+### Home Assistant / 自动化示例（C1/C2/C3）
+
+```yaml
+# configuration.yaml
+rest_command:
+  musicnest_next:
+    url: "http://192.168.1.10:58092/api/voice/intent"
+    method: POST
+    content_type: "application/json"
+    payload: '{"text":"下一首"}'
+automation:
+  - alias: "MusicNest 设备离线告警"
+    trigger:
+      - platform: webhook
+        webhook_id: musicnest
+        allowed_methods: [POST]
+        local_only: true
+    condition: "{{ trigger.json.event == 'device_offline' }}"
+    action:
+      - service: notify.notify
+        data: {message: "小爱音箱离线: {{ trigger.json.device_id }}"}
+```
+
+Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secret`
+（接收端用 HMAC-SHA256 校验 `X-MusicNest-Signature`）、`webhook_events` 白名单。
+保存后在设置页点"发送测试"（或 `POST /api/events/test`）即可验证连通性。
+需要免轮询实时事件时用 `GET /api/events/stream`（SSE）。
+
+### 本轮手工验证步骤
+1. `pytest -q tests`（78 passed）、`pyflakes app tests`（0 行）、
+   `node --check app/static/js/app.js`。
+2. 启动服务后 `GET /api/status`、`GET /api/player/state`、`GET /api/search/providers`、
+   `GET /api/events?limit=5` 冒烟。
+3. 播放一首带内嵌封面的歌 → 曲库/播放器出图；`/tmp/musicnest_cover` 无 `.nocover` 增长。
+4. 设置闹钟 1 分钟后 → 到点起播后不会被立即停止；语音"下一首"连续两次各生效一次。
+5. 断网/停酷我网关 → 搜索报"音源不可用（原因）"，恢复后同一关键词立即出结果（失败不缓存）。
+6. 开启本机播放 → 关闭/离线音箱也能播放与切歌。
 
 > ⚠️ 全站仍无鉴权，仅限内网单用户使用，请勿将 58092 端口映射到公网。
 

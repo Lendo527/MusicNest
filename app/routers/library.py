@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import httpx
 import os
+import re
 import time
 
 import app.core as core
@@ -37,7 +38,6 @@ from app.core import (
     get_favorite_filepaths,
     get_history_counts,
     get_history_entries,
-    get_history_filepaths,
     logger,
     play_state,
     scanner,
@@ -132,7 +132,6 @@ async def api_stats_dashboard() -> dict:
 
     返回音乐库、下载队列、播放状态、系统运行状态等综合信息。
     """
-    import os
     import shutil
     import time as _time
 
@@ -528,19 +527,38 @@ async def api_music_preview(request: Request, url: str = "") -> Response:
             return JSONResponse({"code": 1, "msg": f"音源返回{resp.status_code}"}, status_code=502)
 
         media_type = resp.headers.get("content-type", "audio/mpeg")
-        passthrough = {}
-        for h in ("content-range", "accept-ranges"):
-            if h in resp.headers:
-                passthrough[h] = resp.headers[h]
-
-        # R4-08: 单次试听最多透传 3MB（128K 约 3 分钟），避免弱网/手机流量拉整首 FLAC；
-        # 内容被截断时不透传原始 content-length，防止浏览器等待永远不来的字节。
+        # R5-15: 只透传与"实际发送字节"自洽的头。
+        # 旧实现把源站 content-range（整首 55MB）原样透传、content-length 却改成 3MB，
+        # 浏览器会按 55MB 等待/seek，FLAC 试听必然中断。
         max_bytes = 3 * 1024 * 1024
-        original_len = resp.headers.get("content-length")
+        passthrough = {}
+        if "accept-ranges" in resp.headers:
+            passthrough["accept-ranges"] = resp.headers["accept-ranges"]
+        content_range = resp.headers.get("content-range", "")
         try:
-            passthrough["content-length"] = str(min(int(original_len), max_bytes))
-        except (TypeError, ValueError):
-            pass
+            total_len = int(resp.headers.get("content-length") or 0)
+        except ValueError:
+            total_len = 0
+        if resp.status_code == 206 and content_range.startswith("bytes "):
+            # bytes start-end/total
+            try:
+                rng, _, total_s = content_range[6:].partition("/")
+                start_s, _, end_s = rng.partition("-")
+                start = int(start_s)
+                end = int(end_s)
+                total = int(total_s) if total_s not in ("", "*") else (end + 1)
+            except (TypeError, ValueError):
+                start, end, total = 0, max(0, total_len - 1), total_len
+            send_len = max(0, min(end - start + 1, max_bytes))
+            if send_len <= 0:
+                await resp.aclose()
+                return JSONResponse({"code": 1, "msg": "音源返回空内容"}, status_code=502)
+            passthrough["content-length"] = str(send_len)
+            passthrough["content-range"] = f"bytes {start}-{start + send_len - 1}/{total}"
+        else:
+            # 200 全量响应：截断后不再带 content-range，content-length 与实际发送一致
+            if total_len > 0:
+                passthrough["content-length"] = str(min(total_len, max_bytes))
 
         async def _stream_and_close():
             sent = 0
@@ -577,11 +595,18 @@ async def api_music_preview_resolve(source: str = "", music_id: str = "", qualit
     """
     if not source or not music_id:
         return {"code": 1, "msg": "缺少 source 或 music_id"}
+    # R5-12(优化): 统一 ID 契约——接受 "228908" 与 "kuwo_228908" 两种写法
+    pure_id = str(music_id).strip()
+    for prefix in (f"{source}_", "kuwo_", "netease_", "MUSIC_"):
+        if pure_id.startswith(prefix):
+            pure_id = pure_id[len(prefix):]
+    if not pure_id or not re.fullmatch(r"[A-Za-z0-9_-]+", pure_id):
+        return {"code": 1, "msg": "music_id 非法（仅支持字母数字/下划线/短横线，可带音源前缀）"}
     quality = (quality or "128k").lower()
     try:
         if source == "kuwo":
             from app.search.kuwo import _get_music_formats
-            formats = await _get_music_formats(music_id)
+            formats = await _get_music_formats(pure_id)
             if not formats:
                 return {"code": 1, "msg": "未获取到试听地址"}
             # R4-08: 优先匹配请求音质，其次 mp3（省流量），最后才用 flac
@@ -607,7 +632,7 @@ async def api_music_preview_resolve(source: str = "", music_id: str = "", qualit
             from app.search.netease import get_download_url
             cookie = (config.get("netease", {}) or {}).get("cookie", "")
             br = 320000 if quality in ("320k", "flac") else (192000 if quality == "192k" else 128000)
-            url = await get_download_url(music_id, br=br, cookie=cookie)
+            url = await get_download_url(pure_id, br=br, cookie=cookie)
             if url:
                 return {"code": 0, "data": {"url": url, "format": "mp3", "bitrate": br // 1000}}
             return {"code": 1, "msg": "未获取到试听地址（可能需要配置 Cookie）"}
@@ -640,7 +665,8 @@ async def api_music_cover(song_index: int) -> Response:
     # 同一路径重下 / 元数据编辑嵌入封面后签名变化 → 旧缓存与 .nocover 立即失效。
     try:
         src_stat = os.stat(filepath)
-        src_sig = f"{int(src_stat.st_mtime)}:{src_stat.st_size}"
+        # R5-07: 签名带缓存版本前缀，旧版本写入的 .meta 一律视为失效
+        src_sig = f"{core._COVER_CACHE_VERSION}:{int(src_stat.st_mtime)}:{src_stat.st_size}"
     except OSError:
         return Response(status_code=404)
     cache_key = core._cover_cache_key(filepath)
@@ -674,12 +700,14 @@ async def api_music_cover(song_index: int) -> Response:
             nocover_path.unlink(missing_ok=True)
             meta_path.unlink(missing_ok=True)
     # 提取到唯一临时文件后原子替换：多个请求并发提取同一封面时，
-    # 直接 -y 写最终路径会出现一个请求读到另一 ffmpeg 写了一半的图片
-    tmp_cover = cache_dir / f"{cache_key}.{os.getpid()}.{int(time.time() * 1000)}.part"
+    # 直接 -y 写最终路径会出现一个请求读到另一 ffmpeg 写了一半的图片。
+    # R5-01: 临时文件必须保留 .jpg 扩展名并显式指定 muxer——ffmpeg 靠输出
+    # 扩展名推断容器，`.part` 后缀无法推断导致所有封面提取必然失败。
+    tmp_cover = cache_dir / f"{cache_key}.{os.getpid()}.{int(time.time() * 1000)}.jpg.part"
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-i", filepath, "-an", "-vcodec", "mjpeg",
-             "-vframes", "1", "-y", str(tmp_cover),
+             "-vframes", "1", "-f", "image2", "-y", str(tmp_cover),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )

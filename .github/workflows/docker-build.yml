@@ -31,20 +31,25 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "fastapi>=0.110" "uvicorn[standard]>=0.29" httpx aiofiles pyyaml jinja2 pytest pyflakes websocket-client
+          pip install "fastapi>=0.110" "uvicorn[standard]>=0.29" httpx aiofiles pyyaml jinja2 pytest pytest-cov pyflakes
 
+      # R5-03: pyflakes 与 tee 组合在 pipefail 下会被"警告"当成失败，
+      # 导致 test job 永远红、build 永不执行。这里先落盘再判断，
+      # 只让 undefined name / syntax error 阻断，其余提示仅打印。
       - name: Pyflakes (未定义名称/语法错误必须阻断)
         run: |
-          set -o pipefail
-          pyflakes app tests | tee /tmp/pyflakes.txt
-          # 阻断级：undefined name / syntax error（历史遗留的 unused import 与 f-string 提示只打印不失败）
+          pyflakes app tests > /tmp/pyflakes.txt 2>&1 || true
+          cat /tmp/pyflakes.txt
           if grep -E "undefined name|syntax error|invalid syntax" /tmp/pyflakes.txt; then
-            echo "pyflakes 发现阻断级问题（undefined name / syntax error）"
+            echo "::error::pyflakes 发现阻断级问题（undefined name / syntax error）"
             exit 1
           fi
 
-      - name: Pytest (A6 探针入库)
-        run: python -m pytest -q tests
+      - name: JS syntax check (A11: 单文件前端无构建链，用 node --check 兜底)
+        run: node --check app/static/js/app.js
+
+      - name: Pytest (A6 探针入库 / A11 覆盖率)
+        run: python -m pytest -q tests --cov=app --cov-report=term-missing:skip-covered
 
   build:
     runs-on: ubuntu-latest

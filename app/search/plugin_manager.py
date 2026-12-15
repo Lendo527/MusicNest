@@ -18,11 +18,10 @@
 
 import importlib
 import logging
-import os
 from pathlib import Path
 from typing import Optional
 
-from app.search.base import SearchProvider, SearchResult
+from app.search.base import SearchProvider
 
 logger = logging.getLogger("musicnest.plugins")
 
@@ -31,29 +30,34 @@ class PluginManager:
     """F12: 音源插件管理器
 
     动态发现、加载、注册音源插件。
+
+    R5-A1: 插件 Provider 加载后必须写入 app.search 注册中心，
+    否则 /api/search/online、/api/search/providers 看不到插件音源。
     """
 
     def __init__(self, plugins_dir: str = ""):
         self._plugins_dir = plugins_dir or str(Path(__file__).parent / "plugins")
         self._providers: dict[str, SearchProvider] = {}  # name -> provider instance
-        self._enabled: set[str] = set()  # 启用的音源名称
+        self._loaded: set[str] = set()  # 已尝试加载的插件文件名（避免重复 import）
+        self._available: Optional[list[str]] = None  # discover() 进程级缓存
+        self._empty_logged = False
 
     def discover(self) -> list[str]:
-        """扫描插件目录，返回可用的插件名称列表"""
+        """扫描插件目录，返回可用的插件名称列表（结果缓存）"""
+        if self._available is not None:
+            return list(self._available)
         available = []
         plugins_path = Path(self._plugins_dir)
-        if not plugins_path.exists():
-            return available
-
-        for py_file in plugins_path.glob("*.py"):
-            if py_file.name.startswith("_"):
-                continue
-            plugin_name = py_file.stem  # 文件名（不含.py）
-            available.append(plugin_name)
-        return available
+        if plugins_path.exists():
+            for py_file in plugins_path.glob("*.py"):
+                if py_file.name.startswith("_"):
+                    continue
+                available.append(py_file.stem)
+        self._available = available
+        return list(available)
 
     def load_plugin(self, plugin_name: str) -> bool:
-        """加载指定插件
+        """加载指定插件并注册到 app.search 注册中心
 
         Args:
             plugin_name: 插件文件名（不含 .py）
@@ -62,6 +66,7 @@ class PluginManager:
             True 至少加载一个 provider，False 失败
         """
         try:
+            from app.search import register_provider
             # 动态导入插件模块
             module_path = f"app.search.plugins.{plugin_name}"
             module = importlib.import_module(module_path)
@@ -77,6 +82,8 @@ class PluginManager:
                     try:
                         provider = attr()
                         self._providers[provider.name] = provider
+                        # R5-A1: 关键一步——写入全局注册中心
+                        register_provider(provider)
                         logger.info(f"[Plugins] 加载插件成功: {plugin_name} -> {provider.name}")
                         loaded_any = True
                     except Exception as e:
@@ -91,28 +98,59 @@ class PluginManager:
             return False
 
     def load_all(self, enabled_list: Optional[list[str]] = None) -> dict[str, SearchProvider]:
-        """加载所有可用插件或指定列表
+        """加载所有可用插件或指定列表（幂等，可被接口高频调用）
 
         Args:
-            enabled_list: 启用的插件名列表，None 表示加载全部
+            enabled_list: 启用的插件名列表；None 时读配置 search_sources
+                          （为空表示启用全部插件）
 
         Returns:
             {name: provider} 字典
         """
         available = self.discover()
         if not available:
-            logger.info("[Plugins] 插件目录为空或不存在")
+            # 只在首次打一条，避免每次搜索都刷日志（R5-06 日志噪音）
+            if not self._empty_logged:
+                logger.debug("[Plugins] 插件目录为空或不存在: %s", self._plugins_dir)
+                self._empty_logged = True
             return {}
 
-        to_load = enabled_list if enabled_list is not None else available
-        for plugin_name in to_load:
-            if plugin_name in available:
-                self.load_plugin(plugin_name)
-            else:
-                logger.warning(f"[Plugins] 插件 {plugin_name} 不在可用列表中: {available}")
+        if enabled_list is None:
+            try:
+                from app.config import config
+                configured = config.get("search_sources", []) or []
+            except Exception:
+                configured = []
+            to_load = [n for n in configured if n in available] if configured else available
+        else:
+            to_load = [n for n in enabled_list if n in available]
+            unknown = [n for n in enabled_list if n not in available]
+            if unknown:
+                logger.warning(f"[Plugins] 插件不在可用列表中: {unknown}（可用: {available}）")
 
-        logger.info(f"[Plugins] 已加载 {len(self._providers)} 个音源: {list(self._providers.keys())}")
+        for plugin_name in to_load:
+            if plugin_name in self._loaded:
+                continue
+            self._loaded.add(plugin_name)
+            self.load_plugin(plugin_name)
+
         return self._providers
+
+    def apply_enabled(self, enabled_list: Optional[list[str]]) -> None:
+        """R5-A1: 配置变更后即时启停插件音源（未启用/被删除的插件从注册中心移除）"""
+        from app.search import unregister_provider
+
+        available = set(self.discover())
+        enabled = set(enabled_list or []) or available
+        for name in list(self._providers):
+            plugin_file = name
+            if plugin_file not in enabled:
+                self._providers.pop(name, None)
+                unregister_provider(name)
+                logger.info(f"[Plugins] 音源已停用: {name}")
+        for plugin_name in available & enabled:
+            self._loaded.discard(plugin_name)
+        self.load_all(list(enabled))
 
     def get_provider(self, name: str) -> Optional[SearchProvider]:
         """获取指定音源的 provider"""
@@ -123,9 +161,14 @@ class PluginManager:
         return self._providers
 
     def unload_plugin(self, name: str) -> None:
-        """卸载插件"""
+        """卸载插件（同时从全局注册中心移除）"""
         if name in self._providers:
             del self._providers[name]
+            try:
+                from app.search import unregister_provider
+                unregister_provider(name)
+            except Exception:
+                pass
             logger.info(f"[Plugins] 已卸载: {name}")
 
 
@@ -133,39 +176,9 @@ class PluginManager:
 plugin_manager = PluginManager()
 
 
-async def search_with_plugins(keyword: str, limit: int = 10, timeout: float = 10.0) -> list[SearchResult]:
-    """F12: 使用所有已加载的插件并发搜索
-
-    合并所有音源结果，按相关度排序
-    """
-    import asyncio
-
-    providers = plugin_manager.get_all_providers()
-    if not providers:
-        return []
-
-    async def _safe_search(provider: SearchProvider) -> list[SearchResult]:
-        try:
-            # 不同 provider 的 search 签名可能不同，用 try 包裹
-            import inspect
-            sig = inspect.signature(provider.search)
-            params = sig.parameters
-            kwargs = {"keyword": keyword, "limit": limit}
-            if "timeout" in params:
-                kwargs["timeout"] = timeout
-            if "skip_formats" in params:
-                kwargs["skip_formats"] = True
-            return await provider.search(**kwargs)
-        except Exception as e:
-            logger.warning(f"[Plugins] {provider.name} 搜索失败: {e}")
-            return []
-
-    tasks = [_safe_search(p) for p in providers.values()]
-    results = await asyncio.gather(*tasks)
-
-    # 合并所有结果
-    merged = []
-    for r in results:
-        merged.extend(r)
-
-    return merged[:limit]
+def ensure_plugins_loaded() -> None:
+    """R5-A1: 启动期加载一次插件音源（失败降级为内置两源，不影响服务启动）"""
+    try:
+        plugin_manager.load_all()
+    except Exception as e:
+        logger.warning(f"[Plugins] 启动期加载失败（忽略）: {e}")

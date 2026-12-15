@@ -52,31 +52,58 @@ async def api_monitor_messages(limit: int = 50) -> dict:
 async def api_alarm_create(body: dict) -> dict:
     """创建闹钟"""
     alarm_id = str(uuid.uuid4())[:8]
-    # M-5: 非法 hour/minute 不再 500
+    # M-5/R5-12: 非法或布尔型 hour/minute 不再 500，也不再被 int() 静默变成 1
+    raw_hour = body.get("hour", 8)
+    raw_minute = body.get("minute", 0)
+    if isinstance(raw_hour, bool) or isinstance(raw_minute, bool):
+        return {"code": 1, "msg": "hour/minute 必须是整数"}
     try:
-        hour = int(body.get("hour", 8))
-        minute = int(body.get("minute", 0))
+        hour = int(raw_hour)
+        minute = int(raw_minute)
     except (TypeError, ValueError):
         return {"code": 1, "msg": "hour/minute 必须是整数"}
     days = body.get("days", [])  # 0=Mon ... 6=Sun
     song_index = body.get("song_index")
     song_hint = body.get("song_hint", "")
+    # B1: 闹钟升级——歌单/音量/渐入/一次性日期
+    playlist_id = str(body.get("playlist_id", "") or "")
+    raw_volume = body.get("volume")
+    raw_fade = body.get("fade_in", 0)
+    date = str(body.get("date", "") or "").strip()
 
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return {"code": 1, "msg": "时间格式错误"}
     # N-12: bool 是 int 的子类，必须用 type() 严格判定，否则 [true] 会被落盘成周一
     if not isinstance(days, list) or any((type(d) is not int) or d < 0 or d > 6 for d in days):
         return {"code": 1, "msg": "days 必须是 0-6 的整数数组"}
-    if song_index is not None and not isinstance(song_index, int):
+    if song_index is not None and type(song_index) is not int:
         return {"code": 1, "msg": "song_index 必须是整数"}
+    if raw_volume is not None and (type(raw_volume) is not int or not (0 <= raw_volume <= 100)):
+        return {"code": 1, "msg": "volume 必须是 0-100 的整数"}
+    if type(raw_fade) is not int or not (0 <= raw_fade <= 300):
+        return {"code": 1, "msg": "fade_in 必须是 0-300 的整数秒"}
+    if date:
+        from datetime import datetime as _dt
+        try:
+            _dt.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            return {"code": 1, "msg": "date 格式必须是 YYYY-MM-DD"}
+    if playlist_id:
+        if not any(p.get("id") == playlist_id for p in config.get("playlists", [])):
+            return {"code": 1, "msg": "歌单不存在"}
 
-    task = asyncio.create_task(_alarm_loop(alarm_id, hour, minute, days, song_index))
+    task = asyncio.create_task(_alarm_loop(
+        alarm_id, hour, minute, days, song_index,
+        playlist_id=playlist_id, volume=raw_volume, fade_in=raw_fade, date=date,
+    ))
     _alarm_tasks[alarm_id] = task
 
     alarm_config = {
         "id": alarm_id, "hour": hour, "minute": minute,
         "days": days, "song_index": song_index, "enabled": True,
         "song_hint": song_hint,
+        "playlist_id": playlist_id, "volume": raw_volume,
+        "fade_in": raw_fade, "date": date,
     }
     alarms = config.get("alarms", [])
     alarms.append(alarm_config)
@@ -231,6 +258,8 @@ async def _import_m3u(body: dict) -> dict:
     music_root = Path(config.get("music_path", "/music")).resolve()
     raw_lines = [ln.strip() for ln in content.splitlines()]
     candidates: list[str] = []
+    # R5-15: 越界/无法解析的条目也要计入 skipped，前端"跳过 N 条"才可信
+    skipped = 0
     for ln in raw_lines:
         if not ln or ln.startswith("#"):
             continue
@@ -242,16 +271,17 @@ async def _import_m3u(body: dict) -> dict:
         try:
             resolved = p.resolve()
         except OSError:
+            skipped += 1
             continue
         # 路径必须在音乐库内（防 ../ 逃逸），且真实存在于索引中
         try:
             resolved.relative_to(music_root)
         except ValueError:
+            skipped += 1
             continue
         candidates.append(str(resolved))
 
     added: list[str] = []
-    skipped = 0
     for fp in candidates:
         idx = await asyncio.to_thread(core.scanner.get_index_by_filepath, fp)
         if idx is None:
@@ -364,7 +394,10 @@ async def api_voice_intent(body: dict) -> dict:
     text = body.get("text", "")
     if not isinstance(text, str) or not text.strip():
         return {"code": 1, "msg": "缺少 text"}
-    text = text.strip()[:200]
+    # R5-21: README 写"限 200 字"，超长不能再静默截断后仍进入匹配
+    if len(text.strip()) > 200:
+        return {"code": 1, "msg": "文本过长（最多 200 字）"}
+    text = text.strip()
 
     now = time.time()
     while _intent_calls and now - _intent_calls[0] > 60:
@@ -437,6 +470,26 @@ async def api_voice_types() -> dict:
     }
 
 
+def _dry_run_executable(match) -> tuple[bool, str]:
+    """R5-16: 判断命中结果在真机上是否"可执行"
+
+    只做参数可解析性检查（不触发任何副作用）：音量必须有数字或静音映射，
+    定时/闹钟必须能解析出时间。
+    """
+    cmd_type = match.command.type
+    arg = (match.argument or "").strip()
+    if cmd_type == "set_volume" and (match.command.param or "absolute") == "absolute":
+        if core._parse_volume_argument(arg) is None:
+            return False, "命中但参数无法解析为 0-100 音量（可加“静音/百分之三十”等说法）"
+    if cmd_type == "create_alarm":
+        if not core._parse_alarm_from_query(arg):
+            return False, "命中但未解析出具体时间（可加“早上七点半”等说法）"
+    if cmd_type == "sleep_timer":
+        if core._parse_timer_minutes(arg) is None:
+            return False, "命中但未解析出分钟数"
+    return True, ""
+
+
 @router.post("/api/voice/test")
 async def api_voice_test(body: dict) -> dict:
     """R4-12: 试说（dry-run）——只返回匹配结果，不触发播放/拦截等任何副作用"""
@@ -453,6 +506,7 @@ async def api_voice_test(body: dict) -> dict:
     match = voice_engine.match_command(text)
     if not match:
         return {"code": 0, "data": {"matched": False, "text": text}}
+    executable, warning = _dry_run_executable(match)
     return {
         "code": 0,
         "data": {
@@ -464,6 +518,8 @@ async def api_voice_test(body: dict) -> dict:
             "param": match.command.param,
             "score": len(match.keyword or ""),
             "source": "rule",
+            "executable": executable,
+            "warning": warning,
         },
     }
 

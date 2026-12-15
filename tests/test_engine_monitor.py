@@ -3,8 +3,6 @@
 import asyncio
 import time
 
-import pytest
-
 from app.engine.monitor import ConversationMonitor
 
 

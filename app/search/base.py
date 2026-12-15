@@ -14,6 +14,18 @@ class MusicFormat:
     url: Optional[str] = None  # 下载 URL（可能为空，需实时获取）
 
 
+class ProviderUnavailable(Exception):
+    """R5-02(优化): 音源本身不可用（网关全失败 / 缺 Cookie），用于区分"真 0 条"
+
+    调用方捕获后可给出"音源坏了"的原因，而不是误报"未找到匹配结果"。
+    """
+
+    def __init__(self, source: str, reason: str = ""):
+        self.source = source
+        self.reason = reason or f"{source} 不可用"
+        super().__init__(self.reason)
+
+
 @dataclass
 class SearchResult:
     """统一搜索结果"""
@@ -96,3 +108,17 @@ class SearchProvider(ABC):
     @abstractmethod
     async def get_album_detail(self, album_id: str) -> dict:
         """获取专辑详情（基本信息 + 曲目列表）"""
+
+    # ===== R5-A3: 下载/歌词/歌单扩展方法（带默认实现，新增音源可不实现）=====
+    async def get_download_url(self, music_id: str, quality: str = "flac",
+                               cookie: str = "") -> Optional[str]:
+        """按音质解析可下载/可播放的直链（默认不支持，返回 None）"""
+        return None
+
+    async def get_lyrics(self, music_id: str, cookie: str = "") -> Optional[str]:
+        """按歌曲 ID 获取 LRC 歌词原文（默认不支持，返回 None）"""
+        return None
+
+    async def playlist_tracks(self, playlist_id: str, cookie: str = "") -> list[SearchResult]:
+        """获取歌单曲目（默认不支持，返回空列表）"""
+        return []

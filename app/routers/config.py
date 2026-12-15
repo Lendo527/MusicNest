@@ -2,10 +2,12 @@
 
 from fastapi import APIRouter
 from fastapi import HTTPException, Response
+from fastapi.responses import StreamingResponse
 from pathlib import Path
 import asyncio
 import copy
 import httpx
+import json
 import os
 import time
 import yaml
@@ -46,9 +48,6 @@ from app.core import (
 
 router = APIRouter()
 
-# Q-2: 记录"_device_autoselect_done"对应的账号，账号变化时复位自动启用标记
-_device_autoselect_user: str = ""
-
 # R4-11: 设备最近一次在线时间（进程内记录；设备列表本身不返回可靠在线时间）
 _device_last_seen: dict[str, float] = {}
 
@@ -67,11 +66,56 @@ async def api_status() -> dict:
 
 
 @router.get("/api/events")
-async def api_events(limit: int = 50) -> dict:
-    """A9: 最近事件表（拦截/下载/播放/异常），用于控制台排查与自动化联调"""
+async def api_events(limit: int = 50, type: str = "", since: float = 0) -> dict:
+    """A9: 最近事件表（拦截/下载/播放/异常），用于控制台排查与自动化联调
+
+    R5-A8: 支持 type（事件类型）与 since（unix 秒）过滤，便于 HA/脚本增量拉取。
+    """
     from app.events import get_recent
     limit = max(1, min(int(limit or 50), 200))
-    return {"code": 0, "data": get_recent(limit)}
+    return {"code": 0, "data": get_recent(limit, event_type=(type or ""), since=since or 0)}
+
+
+@router.post("/api/events/test")
+async def api_events_test() -> dict:
+    """R5-A8/C2: 主动发送一条测试事件，验证 webhook 配置与签名"""
+    from app.events import send_test_event
+    result = await send_test_event()
+    return {"code": 0 if result.get("ok") else 1, "data": result,
+            "msg": "" if result.get("ok") else result.get("reason", "发送失败")}
+
+
+@router.get("/api/events/stream")
+async def api_events_stream():
+    """R5-C3: SSE 实时事件流（前端 toast / HA 免轮询）
+
+    订阅者只持有有界队列；客户端断开时清理，避免订阅者泄漏。
+    失败/不支持 SSE 的客户端可继续用 /api/events 轮询。
+    """
+    from app.events import subscribe, unsubscribe, get_recent
+
+    queue = subscribe()
+
+    async def _gen():
+        try:
+            # 先补发最近 20 条，避免订阅后看不到刚发生的事件
+            for item in get_recent(20):
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=25)
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+                    continue
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+        finally:
+            unsubscribe(queue)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/api/sources/health")
@@ -86,6 +130,8 @@ async def api_sources_health() -> dict:
     netease_cfg = config.get("netease", {}) or {}
     gateways = get_gateway_status()
     healthy_count = sum(1 for g in gateways if g.get("healthy"))
+    stale_count = sum(1 for g in gateways if g.get("state") == "stale")
+    failed_count = sum(1 for g in gateways if g.get("state") == "failed")
     probe_times = [
         g.get("last_ok_at") or g.get("last_fail_at") for g in gateways
     ]
@@ -98,6 +144,8 @@ async def api_sources_health() -> dict:
                 "cookie_set": bool(netease_cfg.get("cookie")),
                 "last_verify_ok_at": get_last_verify_ok_at() or None,
                 "available": healthy_count,
+                "stale": stale_count,
+                "failed": failed_count,
                 "total": len(gateways),
                 "last_probe_at": max(probe_times) if probe_times else None,
                 "gateways": gateways,
@@ -195,18 +243,19 @@ async def api_update_check() -> dict:
     return {"code": 0, "data": result}
 
 
-async def _ensure_default_device_selection() -> None:
+async def _ensure_default_device_selection(devices: list | None = None) -> None:
     """R3-03 / Q-2: 首次登录或换账号后默认勾选，避免语音/拦截/播放静默失效
 
     规则：
       * 自动启用只做一次（用户主动取消全部勾选后不再被打开）；
-      * 换账号（miot_user_id 变化）或登出后复位标记，重新按新账号设备自动启用；
+      * "已自动勾选过的账号"落盘（R5-04），进程重启后不会被当成换账号重新勾选；
+      * 换账号（miot_user_id 变化）复位标记，按新账号设备自动启用；
       * 每次调用都按当前设备列表裁剪 device_selections，清掉旧账号遗留 ID（Q-11）。
     """
-    global _device_autoselect_user
     try:
-        client = await _check_miot()
-        devices = await client.get_device_list()
+        if devices is None:
+            client = await _check_miot()
+            devices = await client.get_device_list()
         if not devices:
             return
         valid_ids = {d.get("deviceID", "") for d in devices if d.get("deviceID")}
@@ -214,10 +263,11 @@ async def _ensure_default_device_selection() -> None:
         pruned = {k: v for k, v in selections.items() if k in valid_ids}
         selections_changed = pruned != selections
 
-        # Q-2: 账号切换后复位一次性标记，让新账号的设备能自动启用
+        # Q-2/R5-04: 账号切换后复位一次性标记，让新账号的设备能自动启用。
+        # 账号记录必须持久化，否则每次重启都判定"换账号"并重新勾选设备。
         user_id = config.get("miot_user_id", "") or ""
-        if user_id and user_id != _device_autoselect_user:
-            _device_autoselect_user = user_id
+        if user_id and user_id != (config.get("_device_autoselect_user_id", "") or ""):
+            config.set("_device_autoselect_user_id", user_id)
             if config.get("_device_autoselect_done", False):
                 config.set("_device_autoselect_done", False)
 
@@ -227,6 +277,8 @@ async def _ensure_default_device_selection() -> None:
             return
         if any(bool(v) for v in pruned.values()):
             config.set("_device_autoselect_done", True)
+            if user_id:
+                config.set("_device_autoselect_user_id", user_id)
             if selections_changed:
                 config.set("device_selections", pruned)
             return
@@ -239,6 +291,8 @@ async def _ensure_default_device_selection() -> None:
         config.set("device_selections", pruned)
         # 只自动启用一次：用户之后主动取消全部勾选时不再被重新打开
         config.set("_device_autoselect_done", True)
+        if user_id:
+            config.set("_device_autoselect_user_id", user_id)
         logger.info(
             "[DeviceSelect] 发现设备，默认启用: %s (%s...)；其余设备可在设备页勾选",
             target.get("name", ""), did[:12],
@@ -265,8 +319,8 @@ async def api_devices() -> dict:
     try:
         client = await _check_miot()
         devices = await client.get_device_list()
-        # R3-03: 老用户/首装都自愈一次默认勾选
-        await _ensure_default_device_selection()
+        # R3-03/R5-17: 老用户/首装都自愈一次默认勾选（复用已取到的设备列表，避免二次请求）
+        await _ensure_default_device_selection(devices)
         # 合并本地勾选状态
         selections: dict = config.get("device_selections", {})
         aliases: dict = config.get("device_aliases", {}) or {}
@@ -460,15 +514,9 @@ async def api_devices_auth(body: dict) -> dict:
             "miot_ssecurity": "",
             "miot_pass_token": "",
         })
-        # Q-2: 换账号后旧账号的勾选与"已自动启用"标记都必须复位，
-        # 否则新账号设备不会被自动启用，播放/语音继续静默失效。
-        config.update({
-            "device_selections": {},
-            "_device_autoselect_done": False,
-            "preferred_device_id": "",
-        })
-        global _device_autoselect_user
-        _device_autoselect_user = ""
+        # R5-18: 登出只清凭据，保留设备勾选。
+        # 换账号时由 _ensure_default_device_selection 依据 miot_user_id 变化
+        # 自动复位标记并裁剪旧账号设备；同账号重登不会丢多设备勾选。
         # B10: stop_refresh_loop 已是 no-op（纯被动 401 模式），移除死代码
         # 持有 _miot_init_lock 销毁单例：防止与 _check_miot/_init_miot_client 并发交错，
         # 出现"旧 client 被 close 后仍被其他请求使用"或"刚重建的 client 被 logout 置 None"
@@ -539,6 +587,21 @@ async def _apply_config_side_effects(updates: dict, old_music_path: str) -> None
         "monitor_device_refresh_interval",
     )):
         _restart_monitor_if_running()
+
+    # R5-08/R5-10: 音源配置（Cookie/启停）变化后清空搜索缓存，配置立即生效
+    if any(k in updates for k in ("netease", "netease_cookie", "search_sources")):
+        try:
+            from app.routers.download import clear_search_cache
+            clear_search_cache()
+        except Exception:
+            pass
+    # R5-A1: 插件音源启停即时生效
+    if "search_sources" in updates:
+        try:
+            from app.search.plugin_manager import plugin_manager
+            plugin_manager.apply_enabled(updates.get("search_sources") or [])
+        except Exception as e:
+            logger.warning(f"[Plugins] 应用音源启停失败: {e}")
 
 
 @router.post("/api/config")

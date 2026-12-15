@@ -16,14 +16,13 @@ from app.core import (
     get_synced_ids,
     get_task_by_id,
     get_tasks,
-    kuwo_search,
     logger,
     netease_get_playlist_tracks,
-    netease_search,
     record_sync,
     retry_all_failed,
     update_task_status,
 )
+from app.search.base import ProviderUnavailable
 
 
 router = APIRouter()
@@ -59,6 +58,21 @@ _SEARCH_CACHE_TTL = 300.0
 _SEARCH_BUDGET_SEC = 8.0
 
 
+def _config_fingerprint(name: str) -> str:
+    """R5-08/R5-10: 缓存键带上音源配置指纹
+
+    配好 Cookie / 启停音源后必须立刻生效，不能继续命中旧的空结果。
+    """
+    try:
+        if name == "netease":
+            cfg = config.get("netease", {}) or {}
+            cookie = str(cfg.get("cookie", "") or "")
+            return f"{'1' if cfg.get('enabled', True) else '0'}:{len(cookie)}:{hash(cookie) & 0xffff}"
+        return ""
+    except Exception:
+        return ""
+
+
 def _search_cache_get(key: tuple):
     item = _SEARCH_CACHE.get(key)
     if not item:
@@ -70,17 +84,23 @@ def _search_cache_get(key: tuple):
     return results, err
 
 
-def _search_cache_put(key: tuple, results: list, err: str) -> None:
+def _search_cache_put(key: tuple, results: list) -> None:
+    """R5-08: 只缓存成功结果。失败/超时缓存会让网关恢复后仍返回旧错误。"""
     if len(_SEARCH_CACHE) > 200:
         # 简单 LRU：删掉最旧的一批
         for k in sorted(_SEARCH_CACHE, key=lambda x: _SEARCH_CACHE[x][0])[:50]:
             _SEARCH_CACHE.pop(k, None)
-    _SEARCH_CACHE[key] = (time.time(), results, err)
+    _SEARCH_CACHE[key] = (time.time(), results, "")
 
 
-def _search_error_reason(source: str) -> str:
-    """R4-01: 把音源失败翻译成可操作原因（不再只显示"未找到歌曲"）"""
-    if source == "netease":
+def clear_search_cache() -> None:
+    """配置变更（Cookie/音源启停）后清空搜索缓存"""
+    _SEARCH_CACHE.clear()
+
+
+def _search_error_reason(name: str, detail: str = "") -> str:
+    """R4-01/R5-02(优化): 把音源失败翻译成可操作原因（区分"音源坏了"与"没这首歌"）"""
+    if name == "netease":
         cookie = (config.get("netease", {}) or {}).get("cookie", "")
         try:
             from app.search.netease import get_gateway_status
@@ -88,14 +108,19 @@ def _search_error_reason(source: str) -> str:
         except Exception:
             gateways = []
         all_failed = bool(gateways) and not any(g.get("healthy") for g in gateways)
+        parts = []
         if not cookie:
-            return "未配置网易云 Cookie"
+            parts.append("未配置网易云 Cookie（多数歌曲需要 Cookie）")
         if all_failed:
-            return "网易云网关全部不可用（可在设置页检查 Cookie 或改用酷我）"
-        return "网易云网关响应超时"
-    if source == "kuwo":
-        return "酷我接口请求超时或不可用"
-    return f"{source} 搜索失败"
+            parts.append("网易云网关全部不可用（可在设置页检查 Cookie 或改用酷我）")
+        if not parts:
+            parts.append("网易云网关响应超时或请求失败")
+        if detail:
+            parts.append(detail)
+        return "；".join(parts)
+    if name == "kuwo":
+        return "酷我接口请求超时或不可用" + (f"（{detail}）" if detail else "")
+    return f"{name} 搜索失败" + (f"（{detail}）" if detail else "")
 
 
 @router.get("/api/search/online")
@@ -132,7 +157,8 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
     cookie = (config.get("netease", {}) or {}).get("cookie", "")
 
     async def _run(name: str) -> tuple[str, list, str]:
-        key = (name, keyword, search_type, limit)
+        # R5-08/R5-10: 缓存键带音源配置指纹；失败结果不进缓存
+        key = (name, keyword, search_type, limit, _config_fingerprint(name))
         cached = _search_cache_get(key)
         if cached is not None:
             return name, cached[0], cached[1]
@@ -148,12 +174,15 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
                 timeout=_SEARCH_BUDGET_SEC,
             )
             data = [r.to_dict() for r in results]
-            _search_cache_put(key, data, "")
+            _search_cache_put(key, data)
             return name, data, ""
         except asyncio.TimeoutError:
             err = f"{name} 搜索超时（>{int(_SEARCH_BUDGET_SEC)}s）"
-            _search_cache_put(key, [], err)
             return name, [], err
+        except ProviderUnavailable as e:
+            # R5-02(优化): 音源不可用 → 给出"为什么失败"，而不是"未找到"
+            logger.warning(f"[Search] {name} 不可用: {e.reason}")
+            return name, [], _search_error_reason(name, e.reason)
         except Exception as e:
             err = f"{name} 搜索失败: {e}"
             logger.warning(f"[Search] {name} 搜索异常: {e}")
@@ -177,14 +206,14 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
     errors: list = []
     for item in results_lists:
         if isinstance(item, Exception):
-            errors.append({"source": "", "reason": str(item)})
+            errors.append({"source": "", "reason": str(item), "level": "error"})
             continue
         name, data, err = item
         all_results.extend(data)
         if err:
-            errors.append({"source": name, "reason": err or _search_error_reason(name)})
+            errors.append({"source": name, "reason": err or _search_error_reason(name), "level": "error"})
         elif not data:
-            errors.append({"source": name, "reason": f"{name} 未找到匹配结果"})
+            errors.append({"source": name, "reason": f"{name} 未找到匹配结果", "level": "info"})
 
     return {"code": 0, "data": all_results, "errors": errors}
 
@@ -262,9 +291,16 @@ async def api_download_song(body: dict) -> dict:
 
     if not source or not music_id:
         return {"code": 1, "msg": "缺少 source 或 music_id"}
+    # R5-12(优化): 下载接口同样接受 "kuwo_228908" 与 "228908" 两种 ID 写法
+    music_id = str(music_id).strip()
+    for prefix in (f"{source}_", "kuwo_", "netease_", "MUSIC_"):
+        if music_id.startswith(prefix):
+            music_id = music_id[len(prefix):]
+    if not music_id:
+        return {"code": 1, "msg": "music_id 非法"}
 
     task_id = f"dl_{uuid.uuid4().hex[:12]}"
-    task = await add_task(
+    await add_task(
         task_id=task_id,
         source=source,
         music_id=music_id,
@@ -293,8 +329,6 @@ async def api_download_album(body: dict) -> dict:
     """下载整张专辑"""
     source = body.get("source", "")
     album_id = body.get("album_id", "")
-    title = body.get("title", "")
-    artist = body.get("artist", "")
     album_name = body.get("album", "")
     cover_url = body.get("cover_url", "")
     format_type, fmt_err = _resolve_format_type(body)

@@ -1,14 +1,19 @@
-"""A9 + C2: 进程内事件表 + Webhook 出口
+"""A9 + C2: 进程内事件表 + Webhook 出口 + SSE 订阅
 
-设计约束（来自第四轮可拓展报告）：
+设计约束（来自第四/五轮可拓展报告）：
   * 事件回调绝不能阻塞播放/拦博主链 → emit() 只做有界入队，投递在独立 worker；
   * 队列有界 + 明确丢弃策略（满了就丢并记日志，不反压主链）；
   * Webhook 单条超时 3s、最多重试 1 次；
-  * URL 做 SSRF 校验：只允许 http/https，禁止 link-local / 云元数据地址。
+  * URL 做 SSRF 校验：只允许 http/https，禁止 link-local / 云元数据地址；
+  * R5-A8/C2：支持事件类型白名单、HMAC-SHA256 签名头、"发送测试"；
+  * R5-C3：SSE 订阅者只做有界队列推送，断连即清理，不阻塞 emit。
 """
 
 import asyncio
+import hashlib
+import hmac
 import ipaddress
+import json
 import logging
 import time
 from collections import deque
@@ -25,6 +30,10 @@ _queue: Optional[asyncio.Queue] = None
 _worker: Optional[asyncio.Task] = None
 _loop: Optional[asyncio.AbstractEventLoop] = None
 
+# R5-C3: SSE 订阅者（每个订阅者一个有界队列）
+_subscribers: set[asyncio.Queue] = set()
+SUBSCRIBER_MAX = 100
+
 QUEUE_MAX = 100
 
 
@@ -34,13 +43,24 @@ def bind_loop(loop: asyncio.AbstractEventLoop) -> None:
     _loop = loop
 
 
-def _webhook_config() -> tuple[bool, str]:
+def _webhook_config() -> dict:
     from app.config import config
-    return bool(config.get("webhook_enabled", False)), str(config.get("webhook_url", "") or "")
+    return {
+        "enabled": bool(config.get("webhook_enabled", False)),
+        "url": str(config.get("webhook_url", "") or ""),
+        "secret": str(config.get("webhook_secret", "") or ""),
+        "events": list(config.get("webhook_events", []) or []),
+        "allow_loopback": bool(config.get("webhook_allow_loopback", False)),
+    }
 
 
-def validate_webhook_url(url: str) -> bool:
-    """C2: Webhook URL 白名单校验（防 SSRF 到云元数据/link-local）"""
+def validate_webhook_url(url: str, allow_loopback: Optional[bool] = None) -> bool:
+    """C2: Webhook URL 白名单校验（防 SSRF 到云元数据/link-local）
+
+    R5-20: 默认拒绝 loopback（127.0.0.0/8、::1）——内网其他主机可匿名修改
+    webhook 配置，loopback 放行等于给了"固定 JSON 的内网探测"能力。
+    需要指向本机服务时显式开启 webhook_allow_loopback。
+    """
     try:
         parts = urlsplit(url)
     except Exception:
@@ -48,30 +68,74 @@ def validate_webhook_url(url: str) -> bool:
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return False
     host = parts.hostname
+    if allow_loopback is None:
+        try:
+            allow_loopback = bool(_webhook_config().get("allow_loopback"))
+        except Exception:
+            allow_loopback = False
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return True  # 域名交给 DNS/出站策略，内网 HA 常用主机名
+    if ip.is_loopback and not allow_loopback:
+        return False
     if ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
         return False
     return True
 
 
+def _event_allowed(event: str, cfg: dict) -> bool:
+    allow = cfg.get("events") or []
+    return not allow or event in allow
+
+
 def emit(event: str, **data) -> None:
-    """记录事件并按需投递 Webhook（非阻塞、线程安全）"""
+    """记录事件并按需投递 Webhook/SSE（非阻塞、线程安全）"""
     item = {"event": event, "ts": time.time(), **data}
     _recent.append(item)
 
-    enabled, url = _webhook_config()
-    if not enabled or not url or not validate_webhook_url(url):
-        return
+    cfg = _webhook_config()
+    want_webhook = bool(
+        cfg["enabled"] and cfg["url"]
+        and validate_webhook_url(cfg["url"], cfg.get("allow_loopback"))
+        and _event_allowed(event, cfg)
+    )
     if _loop is None or _loop.is_closed():
         # 事件循环未就绪（测试/启动早期）时只记录，不投递
         return
     try:
-        asyncio.run_coroutine_threadsafe(_enqueue(item), _loop)
+        if want_webhook:
+            asyncio.run_coroutine_threadsafe(_enqueue(item), _loop)
+        if _subscribers:
+            asyncio.run_coroutine_threadsafe(_broadcast(item), _loop)
     except Exception as e:
         logger.debug("[Events] 事件入队失败: %s", e)
+
+
+def subscribe() -> asyncio.Queue:
+    """R5-C3: 注册一个 SSE 订阅者（有界队列，满了丢最旧）"""
+    q: asyncio.Queue = asyncio.Queue(maxsize=SUBSCRIBER_MAX)
+    _subscribers.add(q)
+    return q
+
+
+def unsubscribe(q: asyncio.Queue) -> None:
+    _subscribers.discard(q)
+
+
+async def _broadcast(item: dict) -> None:
+    for q in list(_subscribers):
+        try:
+            q.put_nowait(item)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+            except Exception:
+                pass
+            try:
+                q.put_nowait(item)
+            except Exception:
+                pass
 
 
 async def _enqueue(item: dict) -> None:
@@ -98,28 +162,60 @@ async def _worker_loop() -> None:
             _queue.task_done()
 
 
-async def _post_webhook(item: dict) -> None:
-    _, url = _webhook_config()
-    if not url or not validate_webhook_url(url):
-        return
+def _sign_body(secret: str, body: bytes) -> str:
+    return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
+async def _post_webhook(item: dict) -> bool:
+    cfg = _webhook_config()
+    url = cfg["url"]
+    if not url or not validate_webhook_url(url, cfg.get("allow_loopback")):
+        return False
     payload = {"source": "musicnest", **item}
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if cfg.get("secret"):
+        headers["X-MusicNest-Signature"] = _sign_body(cfg["secret"], body)
+    headers["X-MusicNest-Event"] = str(item.get("event", ""))
     timeout = httpx.Timeout(3.0)
     for attempt in range(2):
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.post(url, json=payload)
+                resp = await client.post(url, content=body, headers=headers)
             if resp.status_code < 400:
-                return
+                return True
             logger.debug("[Events] Webhook 返回 %s（尝试 %d/2）", resp.status_code, attempt + 1)
         except Exception as e:
             logger.debug("[Events] Webhook 请求失败（尝试 %d/2）: %s", attempt + 1, e)
         if attempt == 0:
             await asyncio.sleep(0.3)
+    return False
 
 
-def get_recent(limit: int = 50) -> list:
-    """最近事件（最新在后），供 /api/events 与控制台排查"""
+async def send_test_event() -> dict:
+    """R5-A8/C2: 主动发送一条测试事件，返回可诊断结果"""
+    cfg = _webhook_config()
+    url = cfg["url"]
+    if not cfg["enabled"] or not url:
+        return {"ok": False, "reason": "未启用 Webhook 或未配置 URL"}
+    if not validate_webhook_url(url, cfg.get("allow_loopback")):
+        return {"ok": False, "reason": "Webhook URL 未通过安全校验（link-local/元数据/loopback）"}
+    ok = await _post_webhook({
+        "event": "test", "ts": time.time(), "message": "MusicNest webhook 测试",
+    })
+    return {"ok": ok, "url": url, "signed": bool(cfg.get("secret"))}
+
+
+def get_recent(limit: int = 50, event_type: str = "", since: float = 0) -> list:
+    """最近事件（最新在后），供 /api/events 与控制台排查
+
+    R5-A8: 支持按 event 类型与时间戳过滤（since 为 unix 秒）。
+    """
     items = list(_recent)
+    if event_type:
+        items = [i for i in items if i.get("event") == event_type]
+    if since:
+        items = [i for i in items if float(i.get("ts") or 0) > since]
     if limit > 0:
         items = items[-limit:]
     return items

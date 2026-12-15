@@ -217,7 +217,8 @@ class ConversationMonitor:
                 return m.get("handled", False)
         return False
 
-    def try_claim_query(self, device_id: str, query: str, within_sec: float = 30.0) -> bool:
+    def try_claim_query(self, device_id: str, query: str, within_sec: float = 30.0,
+                        message_ts: Optional[int] = None) -> bool:
         """原子认领一条 query：未处理过则立即标记 handled 并返回 True
 
         双轨道（对话监控/媒体拦截）并发到达同一指令时只有一个能认领成功，
@@ -226,12 +227,16 @@ class ConversationMonitor:
 
         R-6: within_sec<=0 表示关闭 age 过滤（靠缓冲区反序匹配最近一条），
         避免回调队列排队耗时把指令挤出 30s 窗口后静默丢弃。
+
+        R5-19: 传入 message_ts 时按消息自身时间戳精确匹配这一次回调，
+        不再"认领最后一条同文本"——用户连说两遍"下一首"时两条都会被各认领一次。
         """
         cutoff_ms = int((time.time() - within_sec) * 1000) if within_sec and within_sec > 0 else 0
         for m in reversed(self._message_buffer):
             if (m.get("device_id") == device_id
                 and m.get("timestamp_ms", 0) >= cutoff_ms
-                and m.get("query", "") == query):
+                and m.get("query", "") == query
+                and (message_ts is None or m.get("timestamp_ms") == message_ts)):
                 if m.get("handled", False):
                     return False
                 m["handled"] = True

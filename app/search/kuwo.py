@@ -414,10 +414,12 @@ async def query_song_by_id(song_id: str, timeout: float = 10.0) -> Optional[Sear
     if not song_id:
         return None
     pure_id = song_id.replace("kuwo_", "").replace("MUSIC_", "")
+    # R5-13: ID 来自请求体，拼进查询串前统一编码，避免注入额外参数
+    safe_id = quote(str(pure_id), safe="")
     try:
         # 用酷我新 H5 接口获取歌曲详情（含专辑、歌手、封面）
         client = await _get_client(timeout=timeout)
-        url = f"https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId={pure_id}&httpsStatus=1"
+        url = f"https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId={safe_id}&httpsStatus=1"
         resp = await client.get(url, timeout=httpx.Timeout(timeout))
         data = resp.json()
         if data.get("status") != 200:
@@ -576,7 +578,7 @@ async def get_artist_detail(artist_id: str, timeout: float = 10.0) -> dict:
             try:
                 data = json.loads(_python_to_json(resp.text))
             except json.JSONDecodeError:
-                logger.error(f"[Kuwo] 歌手歌曲JSON解析失败")
+                logger.error("[Kuwo] 歌手歌曲JSON解析失败")
                 return result
 
         # PC 端 artist 字段在顶层，musiclist 是歌曲列表
@@ -660,7 +662,7 @@ async def get_artist_detail(artist_id: str, timeout: float = 10.0) -> dict:
             try:
                 album_data = json.loads(_python_to_json(resp2.text))
             except json.JSONDecodeError:
-                logger.error(f"[Kuwo] 歌手专辑JSON解析失败")
+                logger.error("[Kuwo] 歌手专辑JSON解析失败")
                 return result
 
         # PC 端返回 albumlist，字段：albumid/name/artist/artistid/pic/pub
@@ -741,7 +743,7 @@ async def get_album_detail(album_id: str, timeout: float = 10.0) -> dict:
             try:
                 data = json.loads(_python_to_json(resp.text))
             except json.JSONDecodeError:
-                logger.error(f"[Kuwo] 专辑歌曲JSON解析失败")
+                logger.error("[Kuwo] 专辑歌曲JSON解析失败")
                 return result
 
         # PC 端专辑元信息在顶层：name/artist/aartist/img/pic/albumid
@@ -853,3 +855,48 @@ class KuwoProvider(SearchProvider):
 
     async def get_album_detail(self, album_id: str) -> dict:
         return await get_album_detail(album_id)
+
+    # R5-A3: 扩展接口实现（下载直链/歌词）
+    async def get_download_url(self, music_id: str, quality: str = "flac",
+                               cookie: str = "") -> Optional[str]:
+        pure = str(music_id or "").replace("kuwo_", "").replace("MUSIC_", "")
+        if not pure:
+            return None
+        try:
+            formats = await _get_music_formats(pure)
+        except Exception as e:
+            logger.warning(f"[Kuwo] 获取下载直链失败: {e}")
+            return None
+        if not formats:
+            return None
+        if quality == "flac":
+            flac = next((f for f in formats if f.type == "flac" and f.url), None)
+            if flac:
+                return flac.url
+        want = {"320k": 320, "192k": 192, "128k": 128}.get(quality, 320)
+        mp3s = [f for f in formats if f.type == "mp3" and f.url]
+        if mp3s:
+            return sorted(mp3s, key=lambda f: abs((f.bitrate or 0) - want))[0].url
+        return next((f.url for f in formats if f.url), None)
+
+    async def get_lyrics(self, music_id: str, cookie: str = "") -> Optional[str]:
+        """酷我歌词：走 H5 songinfoandlrc 接口（与下载器原实现一致）"""
+        pure = quote(str(music_id or "").replace("kuwo_", "").replace("MUSIC_", ""), safe="")
+        if not pure:
+            return None
+        try:
+            client = await _get_client(timeout=10.0)
+            resp = await client.get(
+                f"http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId={pure}",
+                timeout=httpx.Timeout(10.0),
+            )
+            data = resp.json()
+            if data.get("status") != 200:
+                return None
+            lrclist = data.get("data", {}).get("lrclist", []) or []
+            lines = [f"[{i.get('time', '')}]{i.get('lineLyric', '')}"
+                     for i in lrclist if i.get("lineLyric")]
+            return "\n".join(lines) or None
+        except Exception as e:
+            logger.warning(f"[Kuwo] 获取歌词失败: {e}")
+            return None

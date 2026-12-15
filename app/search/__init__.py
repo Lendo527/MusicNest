@@ -18,8 +18,15 @@ _PROVIDERS: dict[str, SearchProvider] = {}
 
 
 def register_provider(provider: SearchProvider) -> None:
-    """注册一个搜索提供者"""
+    """注册一个搜索提供者（幂等：同名覆盖）"""
     _PROVIDERS[provider.name] = provider
+
+
+def unregister_provider(name: str) -> None:
+    """R5-A1: 卸载插件音源时从注册中心移除（不影响内置 kuwo/netease）"""
+    if name in ("kuwo", "netease"):
+        return
+    _PROVIDERS.pop(name, None)
 
 
 def get_provider(name: str) -> Optional[SearchProvider]:
@@ -55,45 +62,7 @@ def _ensure_init():
         _init_default_providers()
 
 
-def search_all(keyword: str, limit: int = 20, search_type: str = "music",
-               skip_formats: bool = False, cookie: str = "",
-               sources: Optional[list[str]] = None) -> "list[SearchResult]":
-    """跨所有/指定音源并行搜索（async 调用方需 await）
-
-    返回一个 coroutine，结果为合并后的 SearchResult 列表。
-    """
-    import asyncio
-    _ensure_init()
-
-    targets = sources or list(_PROVIDERS.keys())
-    coros = []
-    for name in targets:
-        p = _PROVIDERS.get(name)
-        if p is None:
-            continue
-        coros.append(p.search(keyword, limit=limit, search_type=search_type,
-                              skip_formats=skip_formats, cookie=cookie))
-
-    async def _gather():
-        try:
-            results = await asyncio.wait_for(
-                asyncio.gather(*coros, return_exceptions=True),
-                timeout=15.0,
-            )
-        except asyncio.TimeoutError:
-            logger.warning("[search_all] 搜索超时（15s），返回已收集的部分结果")
-            results = []
-        merged: list[SearchResult] = []
-        for r in results:
-            if isinstance(r, list):
-                merged.extend(r)
-        return merged
-
-    return _gather()
-
-
 __all__ = [
     "SearchProvider", "SearchResult", "MusicFormat",
-    "register_provider", "get_provider", "get_all_providers",
-    "search_all",
+    "register_provider", "unregister_provider", "get_provider", "get_all_providers",
 ]

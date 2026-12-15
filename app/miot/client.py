@@ -7,7 +7,7 @@ import secrets
 import string
 import time
 import uuid
-from typing import Any, Optional
+from typing import Optional
 
 import httpx
 

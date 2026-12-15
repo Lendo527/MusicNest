@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import yaml
 
@@ -43,6 +43,14 @@ DEFAULT_CONFIG = {
     # A9/C2: 事件钩子（可选，默认关闭）。配置后把拦截/下载等事件 POST 到 Home Assistant 等
     "webhook_enabled": False,
     "webhook_url": "",
+    # R5-A8/C2: Webhook 硬化——签名 secret、事件类型白名单（空=全部）、loopback 放行开关
+    "webhook_secret": "",
+    "webhook_events": [],
+    "webhook_allow_loopback": False,
+    # B2: 睡眠定时淡出时长（秒，0=直接停止）
+    "sleep_fade_seconds": 10,
+    # R5-A1: 启用的插件音源列表（空=自动启用插件目录下全部插件）
+    "search_sources": [],
     # R4-15: 无 .lrc 时是否按 title+artist 在线取歌词（默认关，避免外网请求）
     "online_lyrics_enabled": False,
     "voice_commands": [

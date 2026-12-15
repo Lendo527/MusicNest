@@ -9,7 +9,7 @@ from typing import Optional, List
 
 import httpx
 
-from app.search.base import SearchResult, MusicFormat, SearchProvider
+from app.search.base import SearchResult, MusicFormat, SearchProvider, ProviderUnavailable
 
 logger = logging.getLogger("musicnest.netease")
 
@@ -26,8 +26,9 @@ def _record_gateway_result(base_url: str, success: bool) -> None:
     """记录网关健康度，失败时计数，成功时重置并记录最近成功时间"""
     now = time.time()
     health = _gateway_health.setdefault(
-        base_url, {"fail_count": 0, "last_fail_ts": 0, "last_ok_ts": 0}
+        base_url, {"fail_count": 0, "last_fail_ts": 0, "last_ok_ts": 0, "last_probe_ts": 0}
     )
+    health["last_probe_ts"] = now
     if success:
         health["fail_count"] = 0
         health["last_fail_ts"] = 0
@@ -62,33 +63,45 @@ _last_verify_ok_at: float = 0.0
 
 
 def get_gateway_status() -> list[dict]:
-    """P2-6/R4-03: 暴露网易云网关健康度（供仪表盘/设置页展示）
+    """P2-6/R4-03/R5-03(优化): 暴露网易云网关健康度（三态）
 
-    R4-03: healthy 不再只看 fail_count<3（全网关刚失败仍全绿）。
-    只有"最近一次实测成功且在 10 分钟内"才算可用；从未成功过视为"未验证"。
+    state:
+      * ok      — 最近 10 分钟内实测成功（计入"可用"）
+      * stale   — 从未失败，但超过 10 分钟没探测（灰色"未验证"，不计入分母）
+      * failed  — 最近一次探测失败 / 仍在冷却期
     """
     now = time.time()
     cookie_gateways = _cookie_allowed_gateways()
     result = []
     for gw in NETEASE_API_BASE_URLS:
         health = _gateway_health.get(
-            gw, {"fail_count": 0, "last_fail_ts": 0, "last_ok_ts": 0}
+            gw, {"fail_count": 0, "last_fail_ts": 0, "last_ok_ts": 0, "last_probe_ts": 0}
         )
-        fail_count = health["fail_count"]
+        fail_count = int(health.get("fail_count") or 0)
         last_ok = float(health.get("last_ok_ts") or 0)
-        if fail_count and now - health["last_fail_ts"] > _GATEWAY_RECOVERY_SEC:
+        last_fail = float(health.get("last_fail_ts") or 0)
+        probe = float(health.get("last_probe_ts") or 0)
+        # 超过恢复期视为可再次尝试：不再算"失败"，但没有近期成功只能算"未验证"
+        if fail_count and now - last_fail > _GATEWAY_RECOVERY_SEC:
             fail_count = 0
-        healthy = bool(fail_count == 0 and last_ok and (now - last_ok) < 600)
+        if fail_count > 0:
+            state = "failed"
+        elif last_ok and (now - last_ok) < 600:
+            state = "ok"
+        else:
+            state = "stale"
         cooldown_until = None
         if fail_count >= 3:
-            cooldown_until = health["last_fail_ts"] + _GATEWAY_RECOVERY_SEC
+            cooldown_until = last_fail + _GATEWAY_RECOVERY_SEC
         result.append({
             "url": gw,
-            "healthy": healthy,
+            "healthy": state == "ok",
+            "state": state,
             "fail_count": fail_count,
             "cookie_allowed": gw.rstrip("/") in cookie_gateways,
-            "last_fail_at": health["last_fail_ts"] or None,
+            "last_fail_at": last_fail or None,
             "last_ok_at": last_ok or None,
+            "last_probe_at": max(probe, last_ok, last_fail) or None,
             "cooldown_until": cooldown_until,
         })
     result.sort(key=lambda x: (not x["healthy"], x["fail_count"]))
@@ -186,7 +199,7 @@ async def _netease_request(
 
     last_error = None
     client = await _get_client(timeout=timeout)
-    # R4-01: 单网关短超时 + 全网关并发竞速，整体预算 6s（旧实现串行 × 10s = 20~28s）
+    # R4-01: 单网关短超时 + 并发竞速，整体预算 6s（旧实现串行 × 10s = 20~28s）
     per_gateway_timeout = min(timeout, 3.5)
     req_timeout = httpx.Timeout(per_gateway_timeout)
     budget = min(timeout, 6.0)
@@ -228,31 +241,39 @@ async def _netease_request(
             logger.debug("[Netease] %s 异常: %s", url, e)
             raise
 
-    tasks = {asyncio.create_task(_try_gateway(gw)): gw for gw in urls_to_try}
-    pending = set(tasks)
+    # R5-11(优化): 按健康度分批，每波最多 3 个网关并发——
+    # 首网关可用时单次搜索出站 ≤3（旧实现每次固定打 10 个，易被限流/封 IP）。
     deadline = time.monotonic() + budget
-    try:
-        while pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            done, pending = await asyncio.wait(
-                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-            )
-            if not done:
-                break
-            for task in done:
-                try:
-                    data = task.result()
-                except Exception:
-                    continue
-                # 竞速成功：取消其余网关请求，直接返回
-                for other in pending:
-                    other.cancel()
-                return data
-    finally:
-        for task in pending:
-            task.cancel()
+    wave_size = 3
+    waves = [urls_to_try[i:i + wave_size] for i in range(0, len(urls_to_try), wave_size)]
+    for wave in waves:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        tasks = {asyncio.create_task(_try_gateway(gw)): gw for gw in wave}
+        pending = set(tasks)
+        try:
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                done, pending = await asyncio.wait(
+                    pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    break
+                for task in done:
+                    try:
+                        data = task.result()
+                    except Exception:
+                        continue
+                    # 竞速成功：取消其余网关请求，直接返回
+                    for other in pending:
+                        other.cancel()
+                    return data
+        finally:
+            for task in pending:
+                task.cancel()
 
     logger.error(f"[Netease] 所有网关均失败: {last_error}")
     return {"code": -1, "msg": f"所有网关失败: {last_error}"}
@@ -415,8 +436,11 @@ async def search(
     )
 
     if result.get("code") != 200:
-        logger.warning("[Netease] 搜索 '%s' 失败: %s", keyword, result.get("msg", "未知错误"))
-        return []
+        # R5-02(优化): 网关全部失败/业务错误必须让调用方知道是"音源不可用"，
+        # 不能吞成空列表后显示"未找到匹配结果"。
+        msg = result.get("msg", "未知错误")
+        logger.warning("[Netease] 搜索 '%s' 失败: %s", keyword, msg)
+        raise ProviderUnavailable("netease", f"网易云网关不可用: {msg}")
 
     res_data = result.get("result", {})
     songs = res_data.get("songs", []) if search_type == "music" else []
@@ -713,7 +737,6 @@ async def get_lyrics(song_id: str, cookie: str = "", timeout: float = 10.0) -> s
                     parsed[ts] = txt
             return parsed
 
-        orig_map = _parse(orig_lrc)
         trans_map = _parse(trans_lrc)
         if not trans_map:
             return orig_lrc
@@ -1060,3 +1083,39 @@ class NeteaseProvider(SearchProvider):
         except Exception:
             pass
         return await get_album_detail(album_id, cookie=cookie)
+
+    # R5-A3: 扩展接口实现（下载直链/歌词/歌单曲目）
+    async def get_download_url(self, music_id: str, quality: str = "flac",
+                               cookie: str = "") -> Optional[str]:
+        br = 320000 if quality in ("320k", "flac") else (192000 if quality == "192k" else 128000)
+        pure = str(music_id or "").replace("netease_", "")
+        if not pure:
+            return None
+        if not cookie:
+            try:
+                from app.config import config
+                cookie = config.get("netease_cookie", "") or config.get("netease", {}).get("cookie", "")
+            except Exception:
+                cookie = ""
+        return await get_download_url(pure, br=br, cookie=cookie)
+
+    async def get_lyrics(self, music_id: str, cookie: str = "") -> Optional[str]:
+        pure = str(music_id or "").replace("netease_", "")
+        if not pure:
+            return None
+        if not cookie:
+            try:
+                from app.config import config
+                cookie = config.get("netease_cookie", "") or config.get("netease", {}).get("cookie", "")
+            except Exception:
+                cookie = ""
+        return await get_lyrics(pure, cookie=cookie) or None
+
+    async def playlist_tracks(self, playlist_id: str, cookie: str = "") -> list[SearchResult]:
+        if not cookie:
+            try:
+                from app.config import config
+                cookie = config.get("netease_cookie", "") or config.get("netease", {}).get("cookie", "")
+            except Exception:
+                cookie = ""
+        return await get_playlist_tracks(playlist_id, cookie=cookie) or []
