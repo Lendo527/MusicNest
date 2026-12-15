@@ -373,6 +373,49 @@ docker compose up -d --build
 
 最终镜像约 463MB（含 ffmpeg + Python + 依赖）。
 
+### CI 自动构建（GitHub Actions）
+
+[.github/workflows/docker-build.yml](.github/workflows/docker-build.yml) 在每次改动后自动构建镜像，push / tag / PR 均会触发：
+
+| 事件 | 范围 | 行为 |
+|------|------|------|
+| `push` | 任意分支 | 构建并推送镜像 |
+| `push` | `v*` tag | 构建并推送镜像（沿用原有发版行为） |
+| `pull_request` | 任意 PR | 只构建校验，不登录、不推送 |
+| `workflow_dispatch` | Web 手动触发 | 按当前分支/标签的规则构建并推送 |
+
+推送目标为 GitHub Container Registry：`ghcr.io/lendo527/musicnest`（owner 自动转小写）。
+工作流使用仓库自带的 `GITHUB_TOKEN`，权限声明为 `contents: read` + `packages: write`，
+并启用 `gha` 构建缓存（`cache-from/cache-to: type=gha`）加速重复构建。
+
+镜像 tag 规则：
+
+| 构建来源 | 生成 tag | 示例 |
+|---------|---------|------|
+| main 分支 | `latest` | `ghcr.io/lendo527/musicnest:latest` |
+| 其他分支 | 分支名（`/` 转 `-`） | `feat/login` → `:feat-login` |
+| `v*` tag | 版本号 + 主次版本 + `latest` | `v0.0.92` → `:0.0.92`、`:0.0`、`:latest` |
+| 所有构建 | `sha-<短提交>` | `:sha-6d606a6` |
+
+在 NAS 上直接使用 CI 产出的镜像（可替代本地构建）：
+
+```bash
+docker pull ghcr.io/lendo527/musicnest:latest
+```
+
+将 `docker-compose.yml` 中的 `build: .` 换成 `image: ghcr.io/lendo527/musicnest:latest` 即可，
+多台设备无需各自编译；私有库镜像需先 `docker login ghcr.io`。
+
+本地构建（与 CI 构建步骤一致，不推送）：
+
+```bash
+# 仅构建镜像
+docker build -t musicnest:latest .
+
+# 或构建并启动
+docker compose up -d --build
+```
+
 ### 升级
 
 ```bash
