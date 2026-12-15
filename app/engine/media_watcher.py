@@ -130,6 +130,9 @@ class MediaWatcher:
         # 拦截冷却（按 (device_id, query 或指纹) 维度，避免不同指令共享冷却）
         self._last_intercept_key: dict[tuple[str, str], float] = {}
 
+        # Q-7: 拦截队列满导致本次投递失败时标记待重试（下一轮轮询立即重试）
+        self._pending_retry: dict[str, bool] = {}
+
         # 连续失败计数（用于自动暂停）
         self._consecutive_failures: dict[str, int] = {}
 
@@ -262,6 +265,7 @@ class MediaWatcher:
                 self._paused_at.pop(did, None)
                 self._device_initialized.pop(did, None)
                 self._device_last_error.pop(did, None)
+                self._pending_retry.pop(did, None)
                 self._parse_warned.discard(did)
                 self._detail_missing_warned.discard(did)
                 self._last_intercept_key = {
@@ -367,10 +371,18 @@ class MediaWatcher:
         ]
         if not selected_ids:
             return
-        await asyncio.gather(
+        # Q-17: 显式检查每个设备的异常结果并记录到 /api/monitor/status，
+        # 不再让 gather(return_exceptions=True) 静默吞掉 _watch_device 的未知异常
+        results = await asyncio.gather(
             *[self._watch_device(did) for did in selected_ids],
             return_exceptions=True
         )
+        for did, res in zip(selected_ids, results):
+            if isinstance(res, Exception):
+                self._device_error(did, f"_watch_device: {res}")
+                logger.warning(
+                    "[MediaWatcher] 设备 %s 轮询异常: %s", did[:12], res
+                )
 
     def refresh_selections(self) -> None:
         """从配置重读设备勾选状态，并初始化新出现的设备运行时状态"""
@@ -461,13 +473,16 @@ class MediaWatcher:
             current_status == 1 and prev_status == 1
             and prev_fp and fingerprint and prev_fp != fingerprint
         )
-        if not (started or replaced):
+        # Q-7: 上一轮因拦截队列满被丢弃 → 本轮立即重试（不依赖 0→1/指纹变化）
+        retry = bool(self._pending_retry.pop(device_id, False))
+        if not (started or replaced or retry):
             return
 
         # R-2: 只做检出/判定/入队，stop 与回调交给拦截 worker，避免阻塞其它设备轮询
         try:
             self._handle_detected_playback(
-                device_id, detail, "status_0_to_1" if started else "fingerprint_changed"
+                device_id, detail,
+                "status_0_to_1" if started else ("fingerprint_changed" if replaced else "retry_after_queue_full"),
             )
         except Exception as e:
             self._device_error(device_id, f"_handle_detected_playback: {e}")
@@ -635,9 +650,12 @@ class MediaWatcher:
                 (device_id, detail, reason, recent_query, cooldown_key, own_track, mode)
             )
         except asyncio.QueueFull:
+            # Q-7: 队列满时回滚冷却时间戳并标记待重试，否则 5s 内同指令不会再尝试 stop
+            self._last_intercept_key.pop(cooldown_key, None)
+            self._pending_retry[device_id] = True
             self._device_error(device_id, "intercept queue full")
             logger.error(
-                "[MediaWatcher] 拦截队列已满，丢弃本次拦截: device=%s query=%r",
+                "[MediaWatcher] 拦截队列已满，已回滚冷却并安排下一轮重试: device=%s query=%r",
                 device_id[:12], (recent_query or "")[:40],
             )
 
@@ -815,6 +833,9 @@ class MediaWatcher:
                 parsed = json.loads(info)
             except (json.JSONDecodeError, TypeError, ValueError):
                 return None
+        # V-10: 兼容直接传 {"status": 1} 的简化形态（部分调用方/探针只取 status）
+        if not isinstance(parsed, dict) and isinstance(raw.get("status"), (int, float, str, bool, dict)):
+            parsed = raw
         if not isinstance(parsed, dict):
             return None
 

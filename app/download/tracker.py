@@ -159,6 +159,16 @@ def init_db():
                         "ALTER TABLE download_queue ADD COLUMN total_bytes INTEGER NOT NULL DEFAULT 0"
                     )
                 conn.execute("PRAGMA user_version = 2")
+            if current_version < 3:
+                # B2: 播放历史增强——设备 / 来源 / 时长（时间线 + Top 榜按设备聚合）
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(play_history)").fetchall()}
+                if "device_id" not in cols:
+                    conn.execute("ALTER TABLE play_history ADD COLUMN device_id TEXT DEFAULT ''")
+                if "source" not in cols:
+                    conn.execute("ALTER TABLE play_history ADD COLUMN source TEXT DEFAULT ''")
+                if "duration" not in cols:
+                    conn.execute("ALTER TABLE play_history ADD COLUMN duration INTEGER DEFAULT 0")
+                conn.execute("PRAGMA user_version = 3")
 
             conn.commit()
         finally:
@@ -228,7 +238,7 @@ def add_task(
                    ON CONFLICT(task_id) DO UPDATE SET
                    status='waiting', error_msg='', file_path='', updated_at=excluded.updated_at,
                    downloaded_bytes=0, total_bytes=0
-                   WHERE download_queue.status IN ('error', 'success')""",
+                   WHERE download_queue.status IN ('error', 'success', 'canceled', 'skipped', 'upgraded')""",
                 (task_id, source, music_id, title, artist, album, cover_url, format_type, now, now),
             )
             conn.commit()
@@ -274,6 +284,14 @@ def update_task_status(task_id: str, status: str, error_msg: str = "", file_path
             conn.commit()
         finally:
             pass  # 线程局部连接复用，不主动关闭
+    # A9: 终态变更发出事件（Webhook 可选）；emit 内部有界入队，不阻塞下载线程
+    if status in ("success", "upgraded", "skipped", "error", "canceled"):
+        try:
+            from app.events import emit
+            emit("download", task_id=task_id, status=status,
+                 file_path=file_path, error=error_msg)
+        except Exception:
+            pass
 
 
 @_async_wrap
@@ -367,6 +385,13 @@ def get_download_stats() -> dict:
         canceled = conn.execute(
             "SELECT COUNT(*) as cnt FROM download_queue WHERE status = 'canceled'"
         ).fetchone()["cnt"]
+        # R4-02: 音质达标跳过 / 覆盖升级 单独计数（前端据此显示"已在库/已升级"）
+        skipped = conn.execute(
+            "SELECT COUNT(*) as cnt FROM download_queue WHERE status = 'skipped'"
+        ).fetchone()["cnt"]
+        upgraded = conn.execute(
+            "SELECT COUNT(*) as cnt FROM download_queue WHERE status = 'upgraded'"
+        ).fetchone()["cnt"]
         return {
             "waiting": waiting,
             "loading": loading,
@@ -374,6 +399,8 @@ def get_download_stats() -> dict:
             "error": error,
             # N-8: canceled 是终态，必须纳入统计，否则四个数字与列表条数对不上
             "canceled": canceled,
+            "skipped": skipped,
+            "upgraded": upgraded,
         }
     finally:
         pass  # 线程局部连接复用，不主动关闭
@@ -449,8 +476,15 @@ def retry_all_failed() -> int:
 def clear_finished_tasks(status: str = "success"):
     """清空指定终态的任务（L-6: 默认只清 success，失败记录需显式指定 status=error）"""
     # N-8: canceled 也是终态，支持单独清空或 all 一并清空
-    valid = ("success", "error", "canceled")
-    targets = valid if status == "all" else (status,)
+    # R4-02: skipped/upgraded 也是终态
+    valid = ("success", "error", "canceled", "skipped", "upgraded")
+    if status == "all":
+        targets = valid
+    elif status == "success":
+        # "清空成功记录"应包含 skipped/upgraded（同属成功终态）
+        targets = ("success", "skipped", "upgraded")
+    else:
+        targets = (status,)
     if any(t not in valid for t in targets):
         return
     placeholders = ",".join("?" for _ in targets)
@@ -532,13 +566,19 @@ def is_favorite(filepath: str) -> bool:
 
 
 @_async_wrap
-def record_play_history(filepath: str, max_rows: int = 2000) -> None:
-    """记录一次播放，并裁剪历史表避免无限增长"""
+def record_play_history(filepath: str, max_rows: int = 2000,
+                        device_id: str = "", source: str = "", duration: int = 0) -> None:
+    """记录一次播放，并裁剪历史表避免无限增长
+
+    B2: 同时记录设备/来源/时长，支持"某设备最近听了什么"与 Top 榜。
+    """
     now = time.time()
     with _lock:
         conn = _get_conn()
         conn.execute(
-            "INSERT INTO play_history (filepath, played_at) VALUES (?, ?)", (filepath, now)
+            "INSERT INTO play_history (filepath, played_at, device_id, source, duration) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (filepath, now, device_id or "", source or "", int(duration or 0)),
         )
         # 只保留最近 max_rows 条
         conn.execute(
@@ -547,6 +587,45 @@ def record_play_history(filepath: str, max_rows: int = 2000) -> None:
             (max_rows,),
         )
         conn.commit()
+
+
+@_async_wrap
+def get_history_entries(limit: int = 100, device_id: str = "") -> list[dict]:
+    """B2: 播放历史时间线（含 played_at/device_id/source/duration）"""
+    conn = _get_conn()
+    if device_id:
+        rows = conn.execute(
+            "SELECT filepath, played_at, device_id, source, duration FROM play_history "
+            "WHERE device_id = ? ORDER BY played_at DESC LIMIT ?",
+            (device_id, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT filepath, played_at, device_id, source, duration FROM play_history "
+            "ORDER BY played_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@_async_wrap
+def get_history_counts(days: int = 30, device_id: str = "") -> dict[str, int]:
+    """B2: Top 榜聚合（按 filepath 统计播放次数）"""
+    conn = _get_conn()
+    since = time.time() - max(1, days) * 86400
+    if device_id:
+        rows = conn.execute(
+            "SELECT filepath, COUNT(*) AS cnt FROM play_history "
+            "WHERE played_at >= ? AND device_id = ? GROUP BY filepath ORDER BY cnt DESC",
+            (since, device_id),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT filepath, COUNT(*) AS cnt FROM play_history "
+            "WHERE played_at >= ? GROUP BY filepath ORDER BY cnt DESC",
+            (since,),
+        ).fetchall()
+    return {r["filepath"]: int(r["cnt"]) for r in rows}
 
 
 @_async_wrap

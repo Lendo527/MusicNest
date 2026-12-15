@@ -4,6 +4,7 @@ import asyncio
 import re
 import json
 import logging
+import time
 from typing import Optional, List
 from urllib.parse import quote
 
@@ -12,6 +13,34 @@ import httpx
 from app.search.base import SearchResult, MusicFormat, SearchProvider
 
 logger = logging.getLogger("musicnest.kuwo")
+
+# R4-03: 酷我最近搜索成败（供健康度展示，此前接口里写死 enabled=True 无实测状态）
+_kuwo_health: dict = {"last_ok_at": 0.0, "last_fail_at": 0.0, "fail_count": 0}
+
+
+def record_kuwo_result(success: bool) -> None:
+    """记录酷我一次请求结果（成功清失败计数）"""
+    now = time.time()
+    if success:
+        _kuwo_health["last_ok_at"] = now
+        _kuwo_health["fail_count"] = 0
+    else:
+        _kuwo_health["last_fail_at"] = now
+        _kuwo_health["fail_count"] = int(_kuwo_health.get("fail_count", 0)) + 1
+
+
+def get_kuwo_status() -> dict:
+    """R4-03: 酷我健康度（最近一次成功在 10 分钟内才算可用）"""
+    now = time.time()
+    last_ok = float(_kuwo_health.get("last_ok_at") or 0)
+    return {
+        "enabled": True,
+        "healthy": bool(last_ok and (now - last_ok) < 600),
+        "last_ok_at": last_ok or None,
+        "last_fail_at": _kuwo_health.get("last_fail_at") or None,
+        "fail_count": _kuwo_health.get("fail_count", 0),
+        "note": "酷我 CDN 直连，无 Cookie 依赖",
+    }
 
 # 模块级共享 httpx 客户端，复用连接池
 _shared_client: Optional[httpx.AsyncClient] = None
@@ -138,10 +167,13 @@ async def _get_music_formats(pure_id: str, timeout: float = 10.0) -> List[MusicF
     """获取歌曲的可用音质列表（通过 mobi.kuwo.cn API）"""
     async def _check_format(name: str, br_value: str, bitrate: int, ftype: str) -> Optional[MusicFormat]:
         async with _format_semaphore:
+            # Q-16: music_id 来自请求体/查询串，必须 URL 编码后再拼进 rid，
+            # 否则可注入额外查询参数（如 "1&br=2000k"）或让请求报错
+            safe_rid = quote(str(pure_id), safe="")
             url = (
                 f"{KUWO_MOBI_URL}?f=web&user=0"
                 f"&source=kwplayer_ar_5.0.0.0_B_jiakong_vh.apk"
-                f"&type=convert_url_with_sign&rid={pure_id}&br={br_value}"
+                f"&type=convert_url_with_sign&rid={safe_rid}&br={br_value}"
             )
             logger.debug("[Kuwo] _check_format: name=%s br=%s url=%s", name, br_value, url[:120])
             try:
@@ -208,6 +240,8 @@ async def search(
         resp = await client.get(search_url, timeout=httpx.Timeout(timeout))
         logger.debug("[Kuwo] 搜索响应: status=%d", resp.status_code)
         resp.raise_for_status()
+        # R4-03: 记录最近一次搜索成功时间
+        record_kuwo_result(True)
         raw_text = resp.text
 
         # 优先按标准 JSON 解析（PC 端返回双引号标准 JSON）；
@@ -366,9 +400,11 @@ async def search(
         return results
 
     except httpx.RequestError as e:
+        record_kuwo_result(False)
         logger.error(f"[Kuwo] 搜索请求失败: {e}")
         return []
     except Exception as e:
+        record_kuwo_result(False)
         logger.error(f"[Kuwo] 搜索异常: {e}")
         return []
 
@@ -793,6 +829,17 @@ class KuwoProvider(SearchProvider):
     @property
     def name(self) -> str:
         return "kuwo"
+
+    @property
+    def capabilities(self) -> dict:
+        return {
+            "formats": ["flac", "320k", "192k", "128k"],
+            "lyrics": True,
+            "playlist": False,
+            "album": True,
+            "artist": True,
+            "needs_cookie": False,
+        }
 
     async def search(self, keyword: str, limit: int = 10,
                      search_type: str = "music",

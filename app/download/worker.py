@@ -1,7 +1,9 @@
 """后台下载消费者 - asyncio 事件循环"""
 
 import asyncio
+import contextlib
 import hashlib
+import json
 import logging
 import os
 import re
@@ -179,10 +181,83 @@ def _min_size_for_format(fmt: str) -> int:
     用于判断已存在文件是否为完整下载（过小的文件视为损坏/不完整）。
     """
     if fmt == "flac":
-        return 100 * 1024  # 100KB
+        return 1024 * 1024  # 1MB（R4-02：音质达标判定，短于 1MB 的 flac 视为不完整）
+    if fmt == "320k":
+        return 800 * 1024  # 800KB
+    if fmt == "192k":
+        return 500 * 1024  # 500KB
+    if fmt == "128k":
+        return 300 * 1024  # 300KB
     if fmt == "mp3":
         return 30 * 1024   # 30KB
     return 10 * 1024       # 10KB
+
+
+async def _probe_audio(path: Path) -> tuple[str, int]:
+    """R4-02: 读取现有音频的编码格式与码率（kbps），失败返回 ("", 0)"""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=codec_name,bit_rate:format=duration",
+            "-of", "json", str(path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            return "", 0
+        if proc.returncode != 0 or not stdout:
+            return "", 0
+        info = json.loads(stdout.decode("utf-8", errors="replace") or "{}")
+        streams = info.get("streams") or []
+        if not streams:
+            return "", 0
+        codec = str(streams[0].get("codec_name") or "").lower()
+        try:
+            bitrate = int(streams[0].get("bit_rate") or 0) // 1000
+        except (TypeError, ValueError):
+            bitrate = 0
+        if bitrate <= 0:
+            # 部分容器不返回流码率，用文件大小/时长粗估
+            try:
+                duration = float(info.get("format", {}).get("duration") or 0)
+            except (TypeError, ValueError):
+                duration = 0
+            if duration > 0:
+                bitrate = int(path.stat().st_size * 8 / duration / 1000)
+        return codec, bitrate
+    except Exception:
+        return "", 0
+
+
+async def _quality_satisfied(path: Path, format_type: str) -> bool:
+    """R4-02: 已存在文件是否已满足目标音质
+
+    旧实现只看文件大小 + .id3done，选 320K 时会直接跳过 128K 旧文件并标 success，
+    用户以为升级成功但拿到的是旧音质。
+    """
+    want_type, want_br = _parse_wanted_format(format_type)
+    codec, bitrate = await _probe_audio(path)
+    if not codec:
+        return False
+    if want_type == "flac":
+        return codec in ("flac", "ape", "wav", "alac")
+    if want_type == "mp3":
+        if codec != "mp3":
+            return False
+        if want_br:
+            # 留 15% 容差（VBR 文件实际码率会低于标称值）
+            return bitrate >= int(want_br * 0.85)
+        return True
+    if want_type == "ape":
+        return codec == "ape"
+    return False
 
 
 # ---------- 下载 URL 安全校验（SSRF 防护）----------
@@ -670,18 +745,34 @@ async def _process_task(task) -> bool:
             # 拿到锁后重新检查文件状态：等待期间另一任务可能已完成下载
             file_ready = track_path.exists() and track_path.stat().st_size >= min_size
             id3_done = id3done_path.exists()
+            # R4-02: 已存在文件必须"音质达标"才算完成，否则重新下载并原子替换
+            quality_ok = await _quality_satisfied(track_path, format_type) if file_ready else False
+            upgraded = False
 
-            if file_ready and id3_done:
-                logger.info(f"[Download] 文件已存在: {track_path}")
+            if file_ready and id3_done and quality_ok:
+                logger.info(f"[Download] 已存在且音质达标，跳过: {track_path}")
                 if resolved_cover:
                     await _download_cover(resolved_cover, artist_dir, album_dir)
-                await update_task_status(task_id, "success", file_path=str(track_path))
+                # R4-02: 明确区分"已达标跳过"，不再伪装成新下载
+                await update_task_status(task_id, "skipped", file_path=str(track_path))
                 await _record_sync_if_needed(task_id)
                 return True
 
             # ==== 第三步：下载音频 ====
-            if file_ready:
-                # 文件已存在但 ID3 未完成，跳过下载只补 ID3
+            if file_ready and not quality_ok:
+                # 音质不达标（如 128K → 320K）：清掉残留 .part 后重新下载，最后原子替换
+                logger.info(
+                    f"[Download] 现有文件音质不达标，下载并替换: {track_path} (目标 {format_type})"
+                )
+                with contextlib.suppress(OSError):
+                    track_path.with_suffix(track_path.suffix + ".part").unlink(missing_ok=True)
+                success = await _download_file(download_url, track_path, task_id=task_id)
+                if not success:
+                    await update_task_status(task_id, "error", "音频下载失败")
+                    return False
+                upgraded = True
+            elif file_ready:
+                # 文件已存在且音质达标但 ID3 未完成，跳过下载只补 ID3
                 logger.info(f"[Download] 音频已存在，跳过下载: {track_path}")
             else:
                 logger.info(f"[Download] 下载音频: {download_url[:80]}...")
@@ -714,8 +805,11 @@ async def _process_task(task) -> bool:
                 except Exception as e:
                     logger.warning(f"[Download] 创建 ID3 标记文件失败: {e}")
 
-        await update_task_status(task_id, "success", file_path=str(track_path))
-        logger.info(f"[Download] 完成: {task_id} -> {track_path}")
+        # R4-02: upgraded=覆盖了低音质旧文件；success=新下载
+        await update_task_status(
+            task_id, "upgraded" if upgraded else "success", file_path=str(track_path)
+        )
+        logger.info(f"[Download] 完成({('upgraded' if upgraded else 'success')}): {task_id} -> {track_path}")
         # 歌单同步任务：下载成功后记录同步，避免失败歌曲被永久跳过
         await _record_sync_if_needed(task_id)
         # 通知扫描器增量更新（优先使用外部 scanner 引用，避免缓存不同步）

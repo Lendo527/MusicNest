@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -266,6 +268,19 @@ class VoiceEngine:
             commands if commands is not None else _default_commands()
         )
         self._enabled: bool = True
+        # R4-12: 最近 20 条未命中 query（内存环形缓冲，供语音页"未命中"列表调词）
+        self._recent_misses: deque = deque(maxlen=20)
+
+    def record_miss(self, query: str) -> None:
+        """R4-12: 记录一条未命中文本（去重后按最新时间排队）"""
+        text = (query or "").strip()
+        if not text:
+            return
+        self._recent_misses.append({"query": text[:100], "at": time.time()})
+
+    def get_recent_misses(self) -> list[dict]:
+        """R4-12: 返回最近未命中（最新在前）"""
+        return list(reversed(self._recent_misses))
 
     # ---- 公开属性 ----
 
@@ -395,7 +410,8 @@ class VoiceEngine:
                 best_match.command.type, best_idx, best_priority, best_kw_len
             )
         else:
-            pass  # 未匹配到任何指令，不输出日志
+            # R4-12: 未命中时记录到环形缓冲，语音页可据此"一键加关键词"
+            self.record_miss(query)
 
         return best_match
 

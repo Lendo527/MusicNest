@@ -39,6 +39,12 @@ DEFAULT_CONFIG = {
     "aggregate_search_enabled": True,  # 语音搜索聚合酷我+网易云双源
     "preferred_device_id": "",      # 播放器优先使用的设备（空=第一个在线且勾选的设备）
     "device_selections": {},  # deviceID -> bool: 勾选的设备才参与拦截和播放
+    "device_aliases": {},     # R4-11: deviceID -> 本地别名（不写回 MiOT，全站统一显示）
+    # A9/C2: 事件钩子（可选，默认关闭）。配置后把拦截/下载等事件 POST 到 Home Assistant 等
+    "webhook_enabled": False,
+    "webhook_url": "",
+    # R4-15: 无 .lrc 时是否按 title+artist 在线取歌词（默认关，避免外网请求）
+    "online_lyrics_enabled": False,
     "voice_commands": [
         {"type": "play_playlist", "keywords": ["播放歌单", "放歌单", "播放列表"], "enabled": True},
         {"type": "play_song", "keywords": ["播放歌曲", "放歌曲", "我想听", "播放"], "enabled": True},

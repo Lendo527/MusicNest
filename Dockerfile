@@ -67,4 +67,8 @@ RUN mkdir -p /data /music \
 
 EXPOSE 58092
 
+# A8: 容器健康检查（slim 镜像无 curl，用标准库 urllib；不依赖小米登录）
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:58092/healthz', timeout=3).status == 200 else 1)"
+
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "58092"]

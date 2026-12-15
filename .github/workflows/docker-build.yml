@@ -16,12 +16,48 @@ permissions:
   packages: write
 
 jobs:
+  # A7: 先跑单测与静态检查，再构建镜像（PR/推送都执行）
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "fastapi>=0.110" "uvicorn[standard]>=0.29" httpx aiofiles pyyaml jinja2 pytest pyflakes websocket-client
+
+      - name: Pyflakes (未定义名称/语法错误必须阻断)
+        run: |
+          set -o pipefail
+          pyflakes app tests | tee /tmp/pyflakes.txt
+          # 阻断级：undefined name / syntax error（历史遗留的 unused import 与 f-string 提示只打印不失败）
+          if grep -E "undefined name|syntax error|invalid syntax" /tmp/pyflakes.txt; then
+            echo "pyflakes 发现阻断级问题（undefined name / syntax error）"
+            exit 1
+          fi
+
+      - name: Pytest (A6 探针入库)
+        run: python -m pytest -q tests
+
   build:
     runs-on: ubuntu-latest
+    needs: test
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        # A10: 仅 tag 发版时构建 arm64，需要 QEMU 模拟
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -62,6 +98,8 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
+          # A10: 发版 tag 构建 amd64+arm64（ARM NAS 可直接 pull）；分支/PR 只构建 amd64 省时间
+          platforms: ${{ startsWith(github.ref, 'refs/tags/') && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           # PR 只构建不推送
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}

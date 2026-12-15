@@ -147,8 +147,13 @@ class MusicScanner:
         self._scan_progress: dict = {
             "running": False, "processed": 0, "total": 0, "current": "",
             "started_at": 0.0, "finished_at": 0.0,
-            "added": 0, "removed": 0, "failed": 0,
+            "added": 0, "removed": 0, "failed": 0, "cancelled": False,
         }
+        # Q-14: 扫描排队计数 + 取消标志
+        # pending > 0 时 running 保持 True，避免"前一次结束、后一次还没拿到锁"
+        # 的窗口里进度显示"扫描完成 0 首"。
+        self._scan_pending: int = 0
+        self._scan_cancel: bool = False
         # N-9: 播放键 → filepath 索引（扫描/增删时同步维护），播放请求 O(1) 反查
         self._key_index: dict[str, str] = {}
         self._load_cache()  # 启动时立即加载缓存
@@ -454,19 +459,22 @@ class MusicScanner:
             "album_path": album_path,
         }
 
-    async def scan(self) -> list[dict]:
-        """扫描音乐目录，返回歌曲列表"""
-        async with self._get_async_lock():
-            # N-2: 一进锁就置 running=True——大目录遍历/ffprobe 期间进度保持"扫描中"，
-            # 前端轮询与重复点击守卫都不会误判为已完成；异常也保证复位
-            self.begin_scan_progress(force=True)
-            try:
+    async def scan(self, reserved: bool = False) -> list[dict]:
+        """扫描音乐目录，返回歌曲列表
+
+        Q-14: reserved=True 表示调用方已通过 begin_scan_progress() 占位，
+        本函数只负责在 finally 里释放；否则自行占位。
+        """
+        if not reserved:
+            self._acquire_scan_slot()
+        try:
+            async with self._get_async_lock():
                 return await self._scan_locked()
-            except Exception as e:
-                logger.error("[Scanner] 扫描失败: %s", e, exc_info=True)
-                raise
-            finally:
-                self.end_scan_progress()
+        except Exception as e:
+            logger.error("[Scanner] 扫描失败: %s", e, exc_info=True)
+            raise
+        finally:
+            self.end_scan_progress()
 
     async def _scan_locked(self) -> list[dict]:
         """扫描主体（调用方已持有 async 锁并置 running=True）"""
@@ -498,7 +506,12 @@ class MusicScanner:
         sem = asyncio.Semaphore(10)  # 最多 10 个并发 ffprobe
 
         async def process_file(filepath):
+            if self._scan_cancel:
+                return None
             async with sem:
+                # 拿到信号量后再检查一次，尽量少做无谓工作
+                if self._scan_cancel:
+                    return None
                 self._scan_progress["current"] = str(filepath)
                 try:
                     result = await self._build_song_metadata(filepath, root)
@@ -513,6 +526,13 @@ class MusicScanner:
         tasks = [process_file(fp) for fp in audio_files]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         songs = [s for s in results if isinstance(s, dict)]
+
+        # Q-14: 取消扫描时不覆盖现有索引（避免把半截结果写盘/写缓存）
+        if self._scan_cancel:
+            with self._thread_lock:
+                self._scan_progress["cancelled"] = True
+            logger.info("[Scanner] 扫描已取消，保留原索引（%d 首）", len(self._songs))
+            return []
 
         # 按 artist → album → title 排序
         songs.sort(key=lambda s: (s["artist"].lower(), s["album"].lower(), s["title"].lower()))
@@ -538,32 +558,88 @@ class MusicScanner:
         return songs
 
     def get_scan_progress(self) -> dict:
-        """P1-10: 返回当前/最近一次扫描进度与差异摘要"""
-        with self._thread_lock:
-            return dict(self._scan_progress)
+        """P1-10: 返回当前/最近一次扫描进度与差异摘要
 
-    def begin_scan_progress(self, force: bool = False) -> bool:
-        """N-2: 扫描入口立即置 running=True
-
-        Returns:
-            True=可以开始扫描；False=已有扫描在跑（API 守卫用）
+        R4-09: 额外计算 elapsed / files_per_sec / eta（秒），供前端显示剩余时间。
         """
         with self._thread_lock:
-            if self._scan_progress.get("running") and not force:
+            progress = dict(self._scan_progress)
+            progress["queued"] = max(0, self._scan_pending)
+        started = progress.get("started_at") or 0.0
+        finished = progress.get("finished_at") or 0.0
+        if progress.get("running") and started:
+            elapsed = max(0.0, time.time() - started)
+        elif started and finished:
+            elapsed = max(0.0, finished - started)
+        else:
+            elapsed = 0.0
+        processed = int(progress.get("processed") or 0)
+        total = int(progress.get("total") or 0)
+        speed = (processed / elapsed) if elapsed > 0 and processed > 0 else 0.0
+        progress["elapsed"] = round(elapsed, 1)
+        progress["files_per_sec"] = round(speed, 1)
+        if progress.get("running") and speed > 0 and total > processed:
+            progress["eta"] = int((total - processed) / speed)
+        else:
+            progress["eta"] = 0
+        return progress
+
+    def _acquire_scan_slot(self) -> None:
+        """Q-14: 占一个扫描槽位（并发扫描排队时 running 不会被提前置 False）"""
+        with self._thread_lock:
+            first = self._scan_pending == 0
+            self._scan_pending += 1
+            self._scan_cancel = False
+            if first:
+                self._scan_progress.update({
+                    "running": True, "processed": 0, "total": 0, "current": "",
+                    "started_at": time.time(), "finished_at": 0.0,
+                    "added": 0, "removed": 0, "failed": 0, "cancelled": False,
+                })
+            else:
+                # 已有扫描在跑：只更新 running，不重置前一次的进度计数
+                self._scan_progress["running"] = True
+
+    def begin_scan_progress(self, force: bool = False) -> bool:
+        """N-2/Q-14: 扫描入口占位
+
+        Returns:
+            True=已占位（调用方随后必须调用 scan(reserved=True)）；
+            False=已有扫描在跑（API 守卫用）
+        """
+        with self._thread_lock:
+            if self._scan_pending > 0 and not force:
                 return False
-            self._scan_progress.update({
-                "running": True, "processed": 0, "total": 0, "current": "",
-                "started_at": time.time(), "finished_at": 0.0,
-                "added": 0, "removed": 0, "failed": 0,
-            })
-            return True
+        self._acquire_scan_slot()
+        return True
+
+    def cancel_scan(self) -> bool:
+        """R4-09: 请求取消当前扫描（协作式：逐文件检查，≤5s 内停止）
+
+        Returns:
+            True=已发出取消信号；False=当前没有扫描在跑
+        """
+        with self._thread_lock:
+            if self._scan_pending <= 0:
+                return False
+            self._scan_cancel = True
+            self._scan_progress["cancelled"] = True
+        logger.info("[Scanner] 已请求取消扫描")
+        return True
+
+    def is_scan_running(self) -> bool:
+        """Q-14: 是否已有扫描在跑/排队"""
+        with self._thread_lock:
+            return self._scan_pending > 0
 
     def end_scan_progress(self) -> None:
-        """N-2: 扫描结束（含异常）保底复位 running"""
+        """N-2/Q-14: 释放扫描槽位，最后一个结束时复位 running（含异常与取消）"""
         with self._thread_lock:
-            self._scan_progress["running"] = False
-            self._scan_progress["current"] = ""
-            self._scan_progress["finished_at"] = time.time()
+            self._scan_pending = max(0, self._scan_pending - 1)
+            if self._scan_pending == 0:
+                self._scan_progress["running"] = False
+                self._scan_progress["current"] = ""
+                self._scan_progress["finished_at"] = time.time()
 
     def _rebuild_key_index_locked(self) -> None:
         """N-9: 重建播放键索引（调用方需持有 _thread_lock）"""

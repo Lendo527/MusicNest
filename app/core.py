@@ -78,6 +78,8 @@ from app.download.tracker import (
     is_favorite,
     record_play_history,
     get_history_filepaths,
+    get_history_entries,
+    get_history_counts,
 )
 from app.download.worker import download_worker, playlist_sync_worker, RUNNING as _DOWNLOAD_WORKER_RUNNING, stop_worker, set_scanner_ref
 
@@ -89,6 +91,10 @@ logger = logging.getLogger("musicnest")
 
 # ===== 调试日志 =====
 _DEBUG_LOG_PATH = "/data/debug.log"
+# A8: 进程启动时间（/healthz uptime）
+_APP_STARTED_AT = time.time()
+# C1: 最近一次语音指令的执行结果（供 /api/voice/intent 返回 result_text）
+_last_voice_result: str = ""
 _debug_fh: Optional[logging.FileHandler] = None
 
 def _setup_debug_logging():
@@ -113,7 +119,12 @@ def _setup_debug_logging():
         return
 
     try:
-        fh = logging.FileHandler(_DEBUG_LOG_PATH, mode="a", encoding="utf-8")
+        # A8: 日志轮转（20MB × 5），避免 NAS 长期运行把磁盘写满
+        from logging.handlers import RotatingFileHandler
+        fh = RotatingFileHandler(
+            _DEBUG_LOG_PATH, mode="a", maxBytes=20 * 1024 * 1024,
+            backupCount=5, encoding="utf-8",
+        )
         fh.setLevel(logging.DEBUG)
         fh.setFormatter(logging.Formatter(
             "%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
@@ -253,13 +264,32 @@ class PlayState:
             return None
         return prev
 
-    def get_state_dict(self) -> dict:
+    def get_state_dict(self, playlist_limit: Optional[int] = None) -> dict:
+        """Q-5: 默认只返回 current_index 附近的队列窗口
+
+        `/api/player/state` 被前端每 5s 轮询，2 万首队列时全量返回约 2MB/次。
+        默认截取 current_index 周围 200 首（含 playlist_offset/truncated），
+        队列明细由 /api/player/playlist 按需获取。
+        """
         song = self.current_song()
+        playlist = self.playlist
+        total = len(playlist)
+        offset = 0
+        truncated = False
+        limit = playlist_limit if isinstance(playlist_limit, int) else 200
+        if limit > 0 and total > limit:
+            idx = self.current_index if isinstance(self.current_index, int) else 0
+            start = max(0, min(idx - limit // 2, total - limit))
+            playlist = playlist[start:start + limit]
+            offset = start
+            truncated = True
         return {
             "current_index": self.current_index,
             "song": song,
-            "playlist_length": len(self.playlist),
-            "playlist": self.playlist,
+            "playlist_length": total,
+            "playlist": playlist,
+            "playlist_offset": offset,
+            "playlist_truncated": truncated,
             "mode": self.mode.value,
             "mode_icon": PLAY_MODE_ICONS.get(self.mode, "bi-music-note"),
             "is_playing": self.is_playing,
@@ -825,20 +855,33 @@ async def _alarm_loop(alarm_id: str, hour: int, minute: int, days: list[int], so
 
                 if song_index is not None:
                     # 确保 playlist 有歌曲（防止启动后未播放过任何歌曲）
-                    # playlist 加载+校验+播放全部在锁内，避免 check-then-act 竞态
+                    # Q-3/R-11: 锁内只做校验与状态赋值，_play_on_device 的设备 IO 移到锁外，
+                    # 避免闹钟触发时 /api/player/state、语音回调等排队等锁最长 15s。
+                    playlist_ready = False
                     async with _play_lock:
                         if not play_state.playlist:
                             play_state.playlist = scanner.get_songs(limit=500)
                         if not play_state.playlist:
                             logger.warning(f"[Alarm] 闹钟 id={alarm_id} 曲库为空，无法播放")
-                            continue
-                        # 校验 song_index 边界（曲库变化后可能失效）
-                        if song_index < 0 or song_index >= len(play_state.playlist):
-                            logger.warning(f"[Alarm] 闹钟 id={alarm_id} song_index={song_index} 越界(playlist={len(play_state.playlist)})，改用第一首")
-                            song_index = 0
-                        # 必须设置 current_index，否则 _play_on_device 内部 current_song() 用旧索引
-                        play_state.current_index = song_index
+                        else:
+                            # 校验 song_index 边界（曲库变化后可能失效）
+                            if song_index < 0 or song_index >= len(play_state.playlist):
+                                logger.warning(f"[Alarm] 闹钟 id={alarm_id} song_index={song_index} 越界(playlist={len(play_state.playlist)})，改用第一首")
+                                song_index = 0
+                            # 必须设置 current_index，否则 _play_on_device 内部 current_song() 用旧索引
+                            play_state.current_index = song_index
+                            _alarm_song = play_state.current_song() or {}
+                            if miot_client:
+                                miot_client.mark_own_play(
+                                    alarm_device_id, _alarm_song.get("title"), _alarm_song.get("duration")
+                                )
+                            playlist_ready = True
+                    if not playlist_ready:
+                        continue
+                    # 闹钟同样纳入原生压制，避免小爱原生版在 play 之前出声
+                    async with _suppress_native(alarm_device_id):
                         ok = await _play_on_device(alarm_device_id, song_index)
+                    async with _play_lock:
                         play_state.is_playing = ok
                         if ok:
                             play_state.device_id = alarm_device_id  # 播放成功后才写回
@@ -852,11 +895,18 @@ async def _alarm_loop(alarm_id: str, hour: int, minute: int, days: list[int], so
                         async with _play_lock:
                             play_state.playlist = scanner.get_songs(limit=500)
                             play_state.current_index = 0
+                            _alarm_song = play_state.current_song() or {}
+                            if miot_client:
+                                miot_client.mark_own_play(
+                                    alarm_device_id, _alarm_song.get("title"), _alarm_song.get("duration")
+                                )
+                        async with _suppress_native(alarm_device_id):
                             ok = await _play_on_device(alarm_device_id, 0)
+                        async with _play_lock:
                             play_state.is_playing = ok
                             if ok:
                                 play_state.device_id = alarm_device_id  # 播放成功后才写回
-                            logger.info(f"[Alarm] 闹钟触发: id={alarm_id} 播放默认歌单")
+                        logger.info(f"[Alarm] 闹钟触发: id={alarm_id} 播放默认歌单")
                     else:
                         logger.warning(f"[Alarm] 闹钟 id={alarm_id} 曲库为空，无法播放")
             except Exception as e:
@@ -1269,6 +1319,10 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
     if not query:
         return
 
+    # C1: 每次执行前清空上一次结果，避免 /api/voice/intent 返回陈旧文案
+    global _last_voice_result
+    _last_voice_result = ""
+
     # V-9: 多设备回声去重——同一句话 3 秒内已在其它设备处理过则跳过
     # R-7: 用消息自身 timestamp（说话时刻）而非处理时刻计时
     _msg_ts = msg.get("timestamp_ms")
@@ -1284,9 +1338,11 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
     # 去重：原子认领。双轨道（对话监控/媒体拦截）并发到达同一 query 时
     # 只有先到者认领成功，消除"检查→数秒处理→标记"窗口内另一轨道重复执行
     # （重复执行曾导致重复创建闹钟/孤儿睡眠定时器/播放互相打断）
-    # M-6: 认领窗口与 MESSAGE_TTL_SEC(30s) 对齐。窗口过小时，上一条指令处理耗时
-    # 较长（在线搜索 10s+）会让紧随其后的新指令因时间戳超窗被静默丢弃。
-    if not _claimed and monitor and not monitor.try_claim_query(device_id, query, within_sec=30.0):
+    # Q-1/R-6: 认领窗口不再按"消息时间戳"过滤（within_sec=0）。
+    # 回调队列串行消费，前几条在线点播各耗时 5~10s 时，第 4 条出队时距其
+    # timestamp 已超过 30s，按消息时间过滤会静默丢弃指令。
+    # 入队处（monitor._poll_device）已按 MESSAGE_TTL_SEC 做过 age 过滤，足够防止重放。
+    if not _claimed and monitor and not monitor.try_claim_query(device_id, query, within_sec=0):
         logger.debug(f"[VoiceCmd] query 已被处理，跳过: device={device_id[:12]}... query={query[:40]!r}")
         return
 
@@ -1413,7 +1469,11 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
                         if duration and duration > 0:
                             pos = min(pos, duration)
                         pos = max(0, pos)
-                        await miot_client.seek(play_state.device_id, int(pos))
+                        # Q-13: seek 动作本身也加 3s 超时（此前只给前置状态查询加超时，
+                        # 单次 UBus 卡顿会占住串行回调队列 15s）
+                        await asyncio.wait_for(
+                            miot_client.seek(play_state.device_id, int(pos)), timeout=3.0
+                        )
                         logger.info(f"[VoiceCmd] 快进 {seconds}s -> pos={int(pos)}s")
                 except Exception as e:
                     logger.warning(f"[VoiceCmd] 快进失败: {e}")
@@ -1433,7 +1493,9 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
                     if progress_resp:
                         info = _parse_player_info(progress_resp)
                         pos = max(0, info["position"] - seconds)
-                        await miot_client.seek(play_state.device_id, int(pos))
+                        await asyncio.wait_for(
+                            miot_client.seek(play_state.device_id, int(pos)), timeout=3.0
+                        )
                         logger.info(f"[VoiceCmd] 后退 {seconds}s -> pos={int(pos)}s")
                 except Exception as e:
                     logger.warning(f"[VoiceCmd] 后退失败: {e}")
@@ -1444,7 +1506,9 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
     if _is_voice_cmd_enabled("seek_start") and re.search(r'回到开头|从头.{0,2}(开始|播放)|重新开始', query):
         if miot_client and play_state.device_id:
             try:
-                await miot_client.seek(play_state.device_id, 0)
+                await asyncio.wait_for(
+                    miot_client.seek(play_state.device_id, 0), timeout=3.0
+                )
                 logger.info(f"[VoiceCmd] 回到开头")
             except Exception as e:
                 logger.warning(f"[VoiceCmd] 回到开头失败: {e}")
@@ -2014,6 +2078,9 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
         monitor.mark_query_handled(device_id, query)
 
     # 仅记录日志，不再 TTS 播报（TTS 已移除）
+    # C1: 记录最近一次执行结果，供通用文本意图 API 返回
+    _last_voice_result = result_text or ""
+
     # O6: 搜索无结果/URL 无效时记录明确提示，便于用户在 Web UI 日志中定位问题
     if result_text:
         logger.info(f"[VoiceCmd] 结果: {result_text}")
@@ -2115,6 +2182,13 @@ async def _on_native_playback_intercept(device_id: str, query: Optional[str]) ->
     """
     if not query:
         return
+
+    # A9: 拦截事件（Webhook 可订阅；默认关闭时只进内存事件表）
+    try:
+        from app.events import emit
+        emit("intercept", device_id=device_id, query=query)
+    except Exception:
+        pass
 
     # 复用 _on_voice_message 的逻辑（_claimed=True：media_watcher 已原子认领该 query）
     logger.info(f"[MediaWatcher] 触发拦截: device={device_id[:12]}... query={query!r}")
@@ -2316,6 +2390,13 @@ async def lifespan(app: FastAPI):
     global _app_start_time
     _app_start_time = time.time()
     logger.info("musicnest 启动中...")
+
+    # A9/C2: 绑定事件循环，允许下载线程把事件投递到 Webhook worker
+    try:
+        from app.events import bind_loop
+        bind_loop(asyncio.get_running_loop())
+    except Exception as e:
+        logger.debug(f"[Events] 事件循环绑定失败: {e}")
 
     # uvicorn 启动时会重新配置日志（dictConfig），可能覆盖我们在 _setup_debug_logging
     # 中设置的 propagate。此处重新确保 uvicorn/fastapi logger 传播到 root logger，
@@ -2591,12 +2672,30 @@ async def _device_refresh_loop() -> None:
     backoff = interval
     await asyncio.sleep(min(15, interval))  # 启动后稍等，避开登录/初始化
     while True:
+        # Q-9: 每轮重读配置，保存后无需重启即可生效（与 _CONFIG_NUM_RANGES 的在线可改一致）
+        try:
+            interval = max(20, min(600, int(config.get("monitor_device_refresh_interval", 60) or 60)))
+        except (TypeError, ValueError):
+            interval = 60
         healthy = False
         try:
             if miot_client and config.get("conversation_monitor_enabled", True):
                 devices = await _get_device_list(use_cache=False)
                 if devices:
                     healthy = True
+                    # Q-11: 按最新设备列表裁剪勾选，清掉旧账号/拼错 ID 留下的幽灵设备
+                    try:
+                        _valid_ids = {d.get("deviceID", "") for d in devices if d.get("deviceID")}
+                        _selections = config.get("device_selections", {}) or {}
+                        _pruned = {k: v for k, v in _selections.items() if k in _valid_ids}
+                        if _pruned != _selections:
+                            config.set("device_selections", _pruned)
+                            logger.info(
+                                "[Monitor] 已清理 %d 个不存在的设备勾选",
+                                len(_selections) - len(_pruned),
+                            )
+                    except Exception as _e:
+                        logger.debug(f"[Monitor] 裁剪设备勾选失败: {_e}")
                     if monitor is not None:
                         monitor.update_devices(devices)
                     if media_watcher is not None:
@@ -3011,22 +3110,51 @@ _last_cover_cleanup_at: float = 0.0
 # 第二轮顺手修复：该常量此前只有引用没有定义（NameError 隐患）
 _COVER_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512MB
 
+# Q-4: 封面缓存目录与无效标记的过期时间（无封面曲目不再永久短路）
+_COVER_CACHE_DIR = Path("/tmp/musicnest_cover")
+_NOCOVER_TTL_SEC = 7 * 24 * 3600
+
+
+def _cover_cache_key(filepath: str) -> str:
+    """封面缓存键：路径哈希（mtime/size 记录在同名 .meta，用于失效判断）"""
+    return hashlib.md5((filepath or "").encode()).hexdigest()
+
+
+def _invalidate_cover_cache(filepath: str) -> None:
+    """Q-4: 删除某首歌的封面缓存（元数据写入/删除/重下后调用）
+
+    缓存键是路径哈希，因此同名路径重下、内嵌封面更新后必须显式失效，
+    否则会一直返回旧图或默认图。
+    """
+    key = _cover_cache_key(filepath)
+    for suffix in (".jpg", ".nocover", ".meta"):
+        with contextlib.suppress(OSError):
+            (_COVER_CACHE_DIR / f"{key}{suffix}").unlink(missing_ok=True)
+
 
 def _cleanup_cover_cache(cache_dir: Path) -> None:
-    """清理封面缓存目录：总大小超过上限时，按 mtime 升序删除最老的文件"""
+    """清理封面缓存目录：总大小超过上限时按 mtime 升序删除最老的 jpg，
+    并清理过期的 .nocover/.meta（Q-4：无封面标记不再无限增长）。"""
     try:
+        now = time.time()
         files = [(p, p.stat()) for p in cache_dir.glob("*.jpg") if p.is_file()]
         total = sum(st.st_size for _, st in files)
-        if total <= _COVER_CACHE_MAX_BYTES:
-            return
-        files.sort(key=lambda x: x[1].st_mtime)
-        for p, st in files:
-            if total <= _COVER_CACHE_MAX_BYTES:
-                break
-            size = st.st_size
-            with contextlib.suppress(FileNotFoundError):
-                p.unlink()
-            total -= size
+        if total > _COVER_CACHE_MAX_BYTES:
+            files.sort(key=lambda x: x[1].st_mtime)
+            for p, st in files:
+                if total <= _COVER_CACHE_MAX_BYTES:
+                    break
+                size = st.st_size
+                with contextlib.suppress(FileNotFoundError):
+                    p.unlink()
+                total -= size
+        # Q-4: .nocover 没有大小，按时间过期回收（每首无封面歌一个，长期会积累）
+        for p in cache_dir.glob("*.nocover"):
+            with contextlib.suppress(OSError):
+                if now - p.stat().st_mtime > _NOCOVER_TTL_SEC:
+                    p.unlink()
+                    with contextlib.suppress(OSError):
+                        p.with_suffix(".meta").unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -3037,12 +3165,15 @@ _DEFAULT_COVER_PATH = STATIC_DIR / "vinyl.svg"
 
 
 def _default_cover_response() -> Response:
-    """N-1/R3-05: 默认封面（无封面时统一返回 vinyl.svg，并允许浏览器长缓存）"""
+    """N-1/R3-05: 默认封面（无封面时统一返回 vinyl.svg）
+
+    Q-4: 不再允许浏览器长缓存一天——补齐/替换封面后默认图必须能及时失效。
+    """
     if _DEFAULT_COVER_PATH.is_file():
         return FileResponse(
             str(_DEFAULT_COVER_PATH),
             media_type="image/svg+xml",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "no-cache"},
         )
     return Response(status_code=404, headers={"Cache-Control": "no-store"})
 
@@ -3151,6 +3282,8 @@ async def _delete_song_by_filepath(filepath: str) -> dict:
         if deleted_audio:
             # 按 filepath 删缓存条目（remove_song(idx) 的 idx 在 await 点之间可能失效）
             await asyncio.to_thread(scanner.remove_by_filepath, filepath)
+            # Q-4: 删除歌曲后同步清理封面缓存，避免残留在 /tmp 且路径被复用
+            _invalidate_cover_cache(filepath)
             await _fix_play_state_after_delete(filepath)
         logger.info(f"[API] 删除歌曲成功: {filepath}")
         return {"code": 0, "msg": "删除成功"}
@@ -3364,7 +3497,15 @@ async def _play_on_device(device_id: str, song_index: int) -> bool:
                 play_state._pause_elapsed = 0.0
                 # M-2: 切歌后无条件重置时长（取不到时置 0，进度/seek 走"未知时长"分支）
                 play_state.duration = int(song.get("duration") or 0)
-                _create_background_task(record_play_history(filepath), "play_history")
+                # B2: 记录设备/来源/时长（播放历史上限 2000 条）
+                _create_background_task(
+                    record_play_history(
+                        filepath, device_id=device_id,
+                        source=str(song.get("source") or "online"),
+                        duration=int(song.get("duration") or 0),
+                    ),
+                    "play_history",
+                )
             return ok
 
         real_index = scanner.get_index_by_filepath(filepath)
@@ -3409,7 +3550,14 @@ async def _play_on_device(device_id: str, song_index: int) -> bool:
             play_state._pause_elapsed = 0.0  # 切歌后重置暂停偏移，避免恢复时回退到旧位置
             # M-2: 切歌时无条件重置时长；取不到时长置 0（前端显示 --:--，seek 拒绝）
             play_state.duration = int(song.get("duration") or 0)
-            _create_background_task(record_play_history(filepath), "play_history")
+            _create_background_task(
+                record_play_history(
+                    filepath, device_id=device_id,
+                    source=str(song.get("source") or "local"),
+                    duration=int(song.get("duration") or 0),
+                ),
+                "play_history",
+            )
         else:
             logger.error(f"[Player] UBus 播放命令返回失败: index={song_index} device={device_id[:12]}...")
         return ok
@@ -3585,6 +3733,14 @@ def _validate_config_updates(body: dict) -> None:
             raise HTTPException(
                 status_code=400, detail=f"{key} 取值需为 {'/'.join(allowed)}"
             )
+        # A9/C2: Webhook URL 必须 http(s) 且不能指向 link-local/云元数据
+        if key == "webhook_url" and value:
+            from app.events import validate_webhook_url
+            if not validate_webhook_url(str(value)):
+                raise HTTPException(
+                    status_code=400,
+                    detail="webhook_url 必须是 http/https 地址，且不能指向 link-local/元数据地址",
+                )
         # P2-4: 命名预设只允许内置选项，避免用户手写模板出错
         if key == "download" and isinstance(value, dict) and "naming_preset" in value:
             if value["naming_preset"] not in ("artist_album_title", "artist_title", "title"):
@@ -3627,13 +3783,33 @@ def _validate_music_path(raw) -> str:
 
 
 # H-2: 允许的指令类型（来自 VoiceEngine 优先级表）与参数取值
-_KNOWN_VOICE_TYPES = {
-    "play_song", "play_playlist", "set_play_mode", "set_volume", "next", "previous",
-    "stop", "download_current", "download", "create_alarm", "sleep_timer",
-    "sleep_timer_end_song", "sleep_timer_end_album", "cancel_timer",
-    "query_current_song", "seek_forward", "seek_backward", "seek_start",
-    "play_artist", "play_favorite", "play_recent",
+# A4: 语音指令类型注册表（label/param 元数据）——校验白名单、/api/voice/types、
+# 前端下拉都从这里派生，新增类型只改这一处 + 执行链一个分支
+VOICE_TYPE_META: dict[str, dict] = {
+    "play_song": {"label": "播放歌曲", "params": []},
+    "play_playlist": {"label": "播放歌单", "params": []},
+    "set_play_mode": {"label": "设置播放模式", "params": ["random", "single", "loop", "order"]},
+    "set_volume": {"label": "设置音量", "params": ["absolute", "up", "down"]},
+    "next": {"label": "下一首", "params": []},
+    "previous": {"label": "上一首", "params": []},
+    "stop": {"label": "停止播放", "params": []},
+    "download_current": {"label": "下载当前歌曲", "params": []},
+    "download": {"label": "下载指定歌曲", "params": []},
+    "create_alarm": {"label": "设置闹钟", "params": []},
+    "sleep_timer": {"label": "睡眠定时(正则)", "params": []},
+    "sleep_timer_end_song": {"label": "播完这首歌停(正则)", "params": ["end_of_song"]},
+    "sleep_timer_end_album": {"label": "播完专辑停(正则)", "params": ["end_of_album"]},
+    "cancel_timer": {"label": "取消定时(正则)", "params": []},
+    "query_current_song": {"label": "查询当前歌曲(正则)", "params": []},
+    "seek_forward": {"label": "快进(正则)", "params": []},
+    "seek_backward": {"label": "后退(正则)", "params": []},
+    "seek_start": {"label": "回到开头(正则)", "params": []},
+    "play_artist": {"label": "按歌手播放(正则)", "params": []},
+    "play_favorite": {"label": "播放我喜欢的", "params": []},
+    "play_recent": {"label": "播放最近播放", "params": []},
 }
+
+_KNOWN_VOICE_TYPES = set(VOICE_TYPE_META)
 
 
 _VOICE_MODE_PARAMS = {"random", "single", "loop", "order"}

@@ -7,6 +7,35 @@ app/main.py 和 build_oci.py 也从本文件读取；
 每次发版只需修改本文件的 __version__ 和下方版本历史注释。
 
 版本历史：
+  0.0.93 - 第四轮汇总修复(缺陷17+优化15+可拓展11):
+           缺陷:
+             core.py: 认领窗口 within_sec=30 → 0(排队5分钟后指令不再被静默丢弃);
+             alarms: 闹钟播放移出 _play_lock(设备IO不再阻塞状态接口);
+             config.py: 换账号/登出复位自动勾选并清理旧 device_selections;
+             devices/select: 校验设备归属; 刷新间隔每轮重读配置;
+             cover: 缓存签名改为 mtime+size(.meta), 元数据/重下立即失效,
+                    .nocover 7天过期回收, Cover 响应 no-cache;
+             player/state: 默认窗口200首 + GET /api/player/playlist 全量;
+             progress/state: 2.5s 超时并返回 stale; seek 动作 3s 超时;
+             config/import: 与 /api/config 共用热更新入口;
+             scanner: 排队计数消除假完成, POST /api/music/scan + cancel;
+             参数校验: volume/seek/minutes/index 拒绝布尔值;
+             kuwo: music_id URL 编码; media_watcher: gather 异常落 last_error,
+                   队列满回滚冷却 + 待重试;
+           优化:
+             搜索: Provider 竞速/8s预算/5分钟缓存/取消/失败原因, 前端分源渐进渲染;
+             健康度: 仅"10分钟内实测成功"算可用; 封面/音质: 128K 试听 + 3MB 上限;
+             下载: 音质达标校验 + skipped/upgraded 终态; 队列 move_next 去重移动;
+             扫描: ETA + 取消按钮; 设置: 危险项二次确认;
+             设备: 试播3s/停止/别名/最近在线; 语音: 试说 + 未命中;
+             错误: 中文分类 + 重试条; 下载空态CTA; 曲库行歌词; 移动端紧凑卡片;
+           可拓展:
+             A6 引擎/扫描离线测试50+; A7 CI test job(pyflakes+pytest); A10 tag双架构;
+             A1/A2 Provider 接线 + /api/search/providers 能力表;
+             A4 /api/voice/types; A8 /healthz + 日志轮转;
+             C1 /api/voice/intent; C2/A9 /api/events + Webhook;
+             B2 播放历史v3(设备/来源/时长)+榜单; B4 M3U导入导出;
+             B6 PWA 图标 + /sw.js 离线壳; C6 README iOS 快捷指令示例;
   0.0.92 - 第四轮收尾修复(seek边界clamp+代理域名白名单):
            seek边界clamp:
              main.py: api_player_seek 的 position 增加 int 类型转换 + clamp 到
@@ -1060,4 +1089,4 @@ app/main.py 和 build_oci.py 也从本文件读取；
 # F14: 语音指令自然语言增强 — "这是什么歌"(播报当前歌曲)、"快进30秒"/"后退10秒"(seek)、
 #   "回到开头"(重播)、"播放XX的歌"(按歌手搜索本地库播放)。
 
-__version__ = "0.0.92"
+__version__ = "0.0.93"

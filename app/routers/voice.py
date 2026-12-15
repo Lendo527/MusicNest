@@ -2,7 +2,9 @@
 
 from fastapi import APIRouter
 import asyncio
+import time
 import uuid
+from collections import deque
 
 import app.core as core
 from app.core import (
@@ -135,6 +137,12 @@ async def api_playlist_create(body: dict) -> dict:
     return {"code": 0, "data": playlist}
 
 
+@router.post("/api/playlist/import")
+async def api_playlist_import_route(body: dict) -> dict:
+    """B4: 导入 M3U（静态路由必须先于 /api/playlist/{playlist_id} 注册）"""
+    return await _import_m3u(body)
+
+
 @router.post("/api/playlist/{playlist_id}")
 async def api_playlist_update(playlist_id: str, body: dict) -> dict:
     """更新歌单 {name?, songs?}"""
@@ -166,6 +174,120 @@ async def api_playlist_update(playlist_id: str, body: dict) -> dict:
             logger.info(f"[Playlist] 更新歌单: id={playlist_id}")
             return {"code": 0, "data": pl}
     return {"code": 1, "msg": "歌单不存在"}
+
+
+@router.get("/api/playlist/{playlist_id}/export.m3u")
+async def api_playlist_export_m3u(playlist_id: str):
+    """B4: 导出歌单为 M3U（兼容 VLC/foobar2000/手机播放器）
+
+    使用 NAS 绝对路径；同时给出扩展信息便于支持 EXTINF 的播放器显示歌名。
+    """
+    from fastapi import Response
+    from urllib.parse import quote as _quote
+
+    playlists = config.get("playlists", [])
+    pl = next((p for p in playlists if p.get("id") == playlist_id), None)
+    if not pl:
+        return {"code": 1, "msg": "歌单不存在"}
+    paths = [str(p) for p in (pl.get("songs") or []) if isinstance(p, str)]
+    songs = await asyncio.to_thread(
+        lambda: [s for fp in paths if (s := core.scanner.get_song_by_filepath(fp))]
+    )
+
+    def _clean(text: str) -> str:
+        return str(text or "").replace("\r", " ").replace("\n", " ")
+
+    lines = ["#EXTM3U", f"#PLAYLIST:{_clean(pl.get('name', ''))}"]
+    for s in songs:
+        duration = int(s.get("duration") or -1)
+        title = _clean(s.get("title") or "")
+        artist = _clean(s.get("artist") or "")
+        lines.append(f"#EXTINF:{duration},{artist} - {title}".rstrip(" -"))
+        lines.append(str(s.get("filepath") or ""))
+    body = "\n".join(lines) + "\n"
+    filename = _quote(f"{pl.get('name', 'playlist')}.m3u")
+    return Response(
+        body,
+        media_type="audio/x-mpegurl",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
+
+
+async def _import_m3u(body: dict) -> dict:
+    """B4: 导入 M3U/M3U8（按音乐库根目录解析相对路径，越界/不存在条目跳过）
+
+    body: {name?, playlist_id?, m3u: "<文本>"}；playlist_id 存在时追加到该歌单。
+    """
+    from pathlib import Path
+
+    if not isinstance(body, dict):
+        return {"code": 1, "msg": "请求体必须是 JSON 对象"}
+    content = body.get("m3u", body.get("content", ""))
+    if not isinstance(content, str) or not content.strip():
+        return {"code": 1, "msg": "缺少 m3u 内容"}
+    if len(content) > 2 * 1024 * 1024:
+        return {"code": 1, "msg": "M3U 文件过大（上限 2MB）"}
+
+    music_root = Path(config.get("music_path", "/music")).resolve()
+    raw_lines = [ln.strip() for ln in content.splitlines()]
+    candidates: list[str] = []
+    for ln in raw_lines:
+        if not ln or ln.startswith("#"):
+            continue
+        # Windows 播放器导出的路径用反斜杠
+        ln = ln.replace("\\", "/")
+        p = Path(ln)
+        if not p.is_absolute():
+            p = music_root / ln
+        try:
+            resolved = p.resolve()
+        except OSError:
+            continue
+        # 路径必须在音乐库内（防 ../ 逃逸），且真实存在于索引中
+        try:
+            resolved.relative_to(music_root)
+        except ValueError:
+            continue
+        candidates.append(str(resolved))
+
+    added: list[str] = []
+    skipped = 0
+    for fp in candidates:
+        idx = await asyncio.to_thread(core.scanner.get_index_by_filepath, fp)
+        if idx is None:
+            skipped += 1
+            continue
+        if fp not in added:
+            added.append(fp)
+
+    playlists = config.get("playlists", [])
+    playlist_id = str(body.get("playlist_id", "") or "")
+    if playlist_id:
+        pl = next((p for p in playlists if p.get("id") == playlist_id), None)
+        if not pl:
+            return {"code": 1, "msg": "目标歌单不存在"}
+        existing = [s for s in (pl.get("songs") or []) if isinstance(s, str)]
+        merged = existing + [fp for fp in added if fp not in existing]
+        pl["songs"] = merged
+        config.set("playlists", playlists)
+        return {"code": 0, "data": {"playlist_id": playlist_id, "added": len(merged) - len(existing), "skipped": skipped}}
+
+    name = body.get("name", "")
+    name = name.strip() if isinstance(name, str) else ""
+    if not name:
+        name = "导入歌单"
+    if any(p.get("name") == name for p in playlists):
+        name = f"{name}-{datetime.now().strftime('%m%d%H%M')}"
+    playlist = {
+        "id": str(uuid.uuid4())[:8],
+        "name": name,
+        "songs": added,
+        "created_at": datetime.now().isoformat(),
+    }
+    playlists.append(playlist)
+    config.set("playlists", playlists)
+    logger.info(f"[Playlist] 导入 M3U: id={playlist['id']} added={len(added)} skipped={skipped}")
+    return {"code": 0, "data": {"playlist_id": playlist["id"], "added": len(added), "skipped": skipped}}
 
 
 @router.post("/api/playlist/{playlist_id}/delete")
@@ -222,6 +344,134 @@ async def api_playlist_remove_song(playlist_id: str, body: dict) -> dict:
                 return {"code": 0, "data": pl}
             return {"code": 0, "data": pl, "msg": "歌曲不在歌单中"}
     return {"code": 1, "msg": "歌单不存在"}
+
+
+# C1: 通用文本意图 API 的简易限流（单用户内网，30 次/分钟足够自动化使用）
+_intent_calls: deque = deque(maxlen=120)
+
+
+@router.post("/api/voice/intent")
+async def api_voice_intent(body: dict) -> dict:
+    """C1: 通用文本意图接口——"用一句话控制 MusicNest"
+
+    供 Home Assistant / iOS 快捷指令 / 自写脚本调用。复用与真实语音完全相同的
+    匹配与执行链，返回 matched/type/argument/result_text，便于自动化判断结果。
+
+    安全边界：文本 ≤200 字、30 次/分钟限流、只允许已勾选设备（与 /api/player/* 同级）。
+    """
+    if not isinstance(body, dict):
+        return {"code": 1, "msg": "请求体必须是 JSON 对象"}
+    text = body.get("text", "")
+    if not isinstance(text, str) or not text.strip():
+        return {"code": 1, "msg": "缺少 text"}
+    text = text.strip()[:200]
+
+    now = time.time()
+    while _intent_calls and now - _intent_calls[0] > 60:
+        _intent_calls.popleft()
+    if len(_intent_calls) >= 30:
+        return {"code": 1, "msg": "请求过于频繁（限 30 次/分钟）"}
+    _intent_calls.append(now)
+
+    match = voice_engine.match_command(text)
+    if not match:
+        return {"code": 0, "data": {"matched": False, "text": text, "result_text": ""}}
+
+    device_id = str(body.get("device_id", "") or "")
+    if device_id and not (config.get("device_selections", {}) or {}).get(device_id, False):
+        return {"code": 1, "msg": "设备未勾选，请先在设备管理页启用"}
+    if not device_id:
+        device_id = core.play_state.device_id or await core._get_target_device()
+    if not device_id:
+        return {"code": 1, "msg": "没有可用设备（请先登录并勾选音箱）"}
+
+    msg = {"query": text, "answer": "", "timestamp_ms": int(time.time() * 1000)}
+    try:
+        # _claimed=True：跳过消息缓冲区认领（外部调用没有 monitor 消息记录）
+        await core._on_voice_message(device_id, msg, _claimed=True)
+    except Exception as e:
+        logger.error(f"[Intent] 执行失败: {e}", exc_info=True)
+        return {"code": 1, "msg": f"执行失败: {e}"}
+
+    return {
+        "code": 0,
+        "data": {
+            "matched": True,
+            "text": text,
+            "type": match.command.type,
+            "keyword": match.keyword,
+            "argument": match.argument,
+            "param": match.command.param,
+            "device_id": device_id,
+            # 早返回分支（定时/seek/查询）没有 result_text 时给出通用可读结果
+            "result_text": core._last_voice_result or _intent_fallback_text(match.command.type),
+        },
+    }
+
+
+def _intent_fallback_text(cmd_type: str) -> str:
+    return {
+        "sleep_timer": "已设置睡眠定时",
+        "sleep_timer_end_song": "已设置播完当前歌曲后停止",
+        "sleep_timer_end_album": "已设置播完当前专辑后停止",
+        "cancel_timer": "已取消定时",
+        "seek_forward": "已快进",
+        "seek_backward": "已后退",
+        "seek_start": "已回到开头",
+        "play_artist": "已按歌手播放",
+        "create_alarm": "已设置闹钟",
+        "query_current_song": "已查询当前歌曲",
+    }.get(cmd_type, "已执行")
+
+
+@router.get("/api/voice/types")
+async def api_voice_types() -> dict:
+    """A4: 语音指令类型枚举 + 元数据（前端下拉/校验由此驱动，新增类型只改后端注册表）"""
+    meta = core.VOICE_TYPE_META
+    return {
+        "code": 0,
+        "data": [
+            {"type": t, "label": m.get("label", t), "params": m.get("params", [])}
+            for t, m in meta.items()
+        ],
+    }
+
+
+@router.post("/api/voice/test")
+async def api_voice_test(body: dict) -> dict:
+    """R4-12: 试说（dry-run）——只返回匹配结果，不触发播放/拦截等任何副作用"""
+    if not isinstance(body, dict):
+        return {"code": 1, "msg": "请求体必须是 JSON 对象"}
+    text = body.get("text", "")
+    if not isinstance(text, str):
+        return {"code": 1, "msg": "text 必须是字符串"}
+    text = text.strip()
+    if not text:
+        return {"code": 1, "msg": "请输入要试说的文本"}
+    if len(text) > 200:
+        return {"code": 1, "msg": "试说文本过长（最多 200 字）"}
+    match = voice_engine.match_command(text)
+    if not match:
+        return {"code": 0, "data": {"matched": False, "text": text}}
+    return {
+        "code": 0,
+        "data": {
+            "matched": True,
+            "text": text,
+            "type": match.command.type,
+            "keyword": match.keyword,
+            "argument": match.argument,
+            "param": match.command.param,
+            "score": len(match.keyword or ""),
+            "source": "rule",
+        },
+    }
+
+
+@router.get("/api/voice/misses")
+async def api_voice_misses() -> dict:
+    """R4-12: 最近未命中的语音文本（内存最多 20 条，重启清空）"""
+    return {"code": 0, "data": voice_engine.get_recent_misses()}
 
 
 @router.get("/api/voice/commands")

@@ -23,12 +23,15 @@ _GATEWAY_RECOVERY_SEC = 300  # 5 分钟后恢复尝试
 
 
 def _record_gateway_result(base_url: str, success: bool) -> None:
-    """记录网关健康度，失败时计数，成功时重置"""
+    """记录网关健康度，失败时计数，成功时重置并记录最近成功时间"""
     now = time.time()
-    health = _gateway_health.setdefault(base_url, {"fail_count": 0, "last_fail_ts": 0})
+    health = _gateway_health.setdefault(
+        base_url, {"fail_count": 0, "last_fail_ts": 0, "last_ok_ts": 0}
+    )
     if success:
         health["fail_count"] = 0
         health["last_fail_ts"] = 0
+        health["last_ok_ts"] = now
     else:
         health["fail_count"] += 1
         health["last_fail_ts"] = now
@@ -59,21 +62,34 @@ _last_verify_ok_at: float = 0.0
 
 
 def get_gateway_status() -> list[dict]:
-    """P2-6: 暴露网易云网关健康度（供仪表盘/设置页展示）"""
+    """P2-6/R4-03: 暴露网易云网关健康度（供仪表盘/设置页展示）
+
+    R4-03: healthy 不再只看 fail_count<3（全网关刚失败仍全绿）。
+    只有"最近一次实测成功且在 10 分钟内"才算可用；从未成功过视为"未验证"。
+    """
     now = time.time()
     cookie_gateways = _cookie_allowed_gateways()
     result = []
     for gw in NETEASE_API_BASE_URLS:
-        health = _gateway_health.get(gw, {"fail_count": 0, "last_fail_ts": 0})
+        health = _gateway_health.get(
+            gw, {"fail_count": 0, "last_fail_ts": 0, "last_ok_ts": 0}
+        )
         fail_count = health["fail_count"]
+        last_ok = float(health.get("last_ok_ts") or 0)
         if fail_count and now - health["last_fail_ts"] > _GATEWAY_RECOVERY_SEC:
             fail_count = 0
+        healthy = bool(fail_count == 0 and last_ok and (now - last_ok) < 600)
+        cooldown_until = None
+        if fail_count >= 3:
+            cooldown_until = health["last_fail_ts"] + _GATEWAY_RECOVERY_SEC
         result.append({
             "url": gw,
-            "healthy": fail_count < 3,
+            "healthy": healthy,
             "fail_count": fail_count,
             "cookie_allowed": gw.rstrip("/") in cookie_gateways,
             "last_fail_at": health["last_fail_ts"] or None,
+            "last_ok_at": last_ok or None,
+            "cooldown_until": cooldown_until,
         })
     result.sort(key=lambda x: (not x["healthy"], x["fail_count"]))
     return result
@@ -170,8 +186,13 @@ async def _netease_request(
 
     last_error = None
     client = await _get_client(timeout=timeout)
-    req_timeout = httpx.Timeout(timeout)
-    for base_url in urls_to_try:
+    # R4-01: 单网关短超时 + 全网关并发竞速，整体预算 6s（旧实现串行 × 10s = 20~28s）
+    per_gateway_timeout = min(timeout, 3.5)
+    req_timeout = httpx.Timeout(per_gateway_timeout)
+    budget = min(timeout, 6.0)
+
+    async def _try_gateway(base_url: str) -> dict:
+        nonlocal last_error
         url = f"{base_url}{endpoint}"
         # 加时间戳到 URL 防网关缓存（Post JSON body 不会影响缓存 key）
         url += ('?' if '?' not in endpoint else '&') + '_t=' + str(int(time.time() * 1000))
@@ -185,28 +206,53 @@ async def _netease_request(
             resp = await client.post(url, json=params, headers=req_headers, timeout=req_timeout)
             resp.raise_for_status()
             data = resp.json()
-            # 应用层错误（code != 200）也切换网关，避免单网关限流导致全面失败
             if isinstance(data, dict) and data.get("code") not in (200, None):
-                # 记录网关健康度（O3：失败计数+降权）
                 _record_gateway_result(base_url, False)
                 last_error = f"app code={data.get('code')}: {data.get('msg', '')}"
-                logger.debug(f"[Netease] {url} 应用层错误 code={data.get('code')}，尝试下一个网关")
-                continue
-            # 成功返回
+                raise httpx.RequestError(f"app code={data.get('code')}")
             _record_gateway_result(base_url, True)
             return data
         except httpx.TimeoutException as e:
             _record_gateway_result(base_url, False)
             last_error = f"timeout: {e}"
-            logger.warning(f"[Netease] {url} 超时，尝试下一个网关")
+            logger.debug("[Netease] %s 超时", url)
+            raise
         except httpx.RequestError as e:
             _record_gateway_result(base_url, False)
             last_error = f"request: {e}"
-            logger.warning(f"[Netease] {url} 请求失败: {e}，尝试下一个网关")
+            logger.debug("[Netease] %s 请求失败: %s", url, e)
+            raise
         except Exception as e:
             _record_gateway_result(base_url, False)
             last_error = f"exception: {e}"
-            logger.warning(f"[Netease] {url} 异常: {e}，尝试下一个网关")
+            logger.debug("[Netease] %s 异常: %s", url, e)
+            raise
+
+    tasks = {asyncio.create_task(_try_gateway(gw)): gw for gw in urls_to_try}
+    pending = set(tasks)
+    deadline = time.monotonic() + budget
+    try:
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                break
+            for task in done:
+                try:
+                    data = task.result()
+                except Exception:
+                    continue
+                # 竞速成功：取消其余网关请求，直接返回
+                for other in pending:
+                    other.cancel()
+                return data
+    finally:
+        for task in pending:
+            task.cancel()
 
     logger.error(f"[Netease] 所有网关均失败: {last_error}")
     return {"code": -1, "msg": f"所有网关失败: {last_error}"}
@@ -977,6 +1023,17 @@ class NeteaseProvider(SearchProvider):
     @property
     def name(self) -> str:
         return "netease"
+
+    @property
+    def capabilities(self) -> dict:
+        return {
+            "formats": ["flac", "320k", "192k", "128k"],
+            "lyrics": True,
+            "playlist": True,
+            "album": True,
+            "artist": True,
+            "needs_cookie": True,
+        }
 
     async def search(self, keyword: str, limit: int = 10,
                      search_type: str = "music",

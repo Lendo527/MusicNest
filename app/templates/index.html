@@ -8,7 +8,7 @@
     <meta name="theme-color" content="#1a1d23">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <link rel="apple-touch-icon" href="/static/musicnest-logo.png">
+    <link rel="apple-touch-icon" href="/static/musicnest-192.png">
     <link rel="icon" type="image/svg+xml" href="/static/musicnest-logo.svg">
     <link rel="icon" type="image/png" href="/static/musicnest-logo.png">
     <!-- R3-01: Bootstrap 等前端依赖内置到 app/static/vendor/，NAS 断外网也能正常布局与弹窗 -->
@@ -625,6 +625,54 @@
             table.mn-cards tbody td > * { min-width: 0; max-width: 100%; }
             table.mn-cards tbody td .btn-group,
             table.mn-cards tbody td .d-flex { justify-content: flex-end; }
+
+            /* R4-05: 曲库列表专用紧凑卡片 —— 8px 封面只留一张，一行副信息，
+               单条约 60-70px（390px 宽一屏 ≥8 首），不再三张重复封面各占一行 */
+            table.mn-cards.mn-song-table tbody tr {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 2px 8px;
+                padding: 8px 10px;
+                margin: 6px 8px;
+            }
+            table.mn-cards.mn-song-table tbody td {
+                display: inline-flex;
+                width: auto !important;
+                padding: 0 !important;
+                border: 0;
+                text-align: left;
+            }
+            table.mn-cards.mn-song-table tbody td::before { content: none; }
+            table.mn-cards.mn-song-table tbody td:nth-child(1) { display: none; }
+            table.mn-cards.mn-song-table tbody td:nth-child(2) {
+                flex: 1 1 100%;
+                order: 1;
+                font-size: 14px;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            table.mn-cards.mn-song-table tbody td:nth-child(3) {
+                order: 2;
+                font-size: 12px;
+                color: var(--text-secondary);
+            }
+            table.mn-cards.mn-song-table tbody td:nth-child(3) img,
+            table.mn-cards.mn-song-table tbody td:nth-child(4) img { display: none; }
+            table.mn-cards.mn-song-table tbody td:nth-child(4) { display: none; }
+            table.mn-cards.mn-song-table tbody td:nth-child(5) {
+                order: 3;
+                font-size: 12px;
+                color: var(--text-secondary);
+            }
+            table.mn-cards.mn-song-table tbody td:nth-child(6) { display: none; }
+            table.mn-cards.mn-song-table tbody td:nth-child(7) {
+                order: 4;
+                margin-left: auto;
+            }
+            table.mn-cards.mn-song-table tbody td:nth-child(7) .d-flex { gap: 4px; }
+            table.mn-cards.mn-song-table tbody td[colspan] { display: block; text-align: center; }
         }
 
         /* ===== R3 前端整改：播放器分层 / 提示条 / 设置分组 / 空态 ===== */
@@ -990,7 +1038,7 @@
                                                    onclick="MN.toggleAllDevices(this.checked)" title="全选/全不选">
                                         </div>
                                     </th>
-                                    <th>设备</th><th>型号</th><th>状态</th>
+                                    <th>设备</th><th>型号</th><th>状态</th><th>最近在线</th><th>操作</th>
                                 </tr>
                             </thead>
                             <tbody id="deviceTableBody">
@@ -1116,7 +1164,7 @@
                 </span>
             </div>
             <div class="card-body p-0" style="max-height:calc(100vh - 200px);overflow-y:auto;will-change:transform;">
-                <table class="table table-dark mb-0 mn-cards" style="table-layout:fixed;">
+                <table class="table table-dark mb-0 mn-cards mn-song-table" style="table-layout:fixed;">
                     <thead>
                         <tr>
                             <th style="width:40px">#</th>
@@ -1193,6 +1241,14 @@
                         <i class="bi bi-plus-lg"></i> 创建
                     </button>
                 </div>
+                <!-- B4: 导入 M3U（按音乐库根目录解析，越界/缺失条目自动跳过） -->
+                <div class="mt-2 d-flex align-items-center gap-2 flex-wrap">
+                    <input type="file" id="m3uFileInput" accept=".m3u,.m3u8" class="d-none" onchange="MN.importM3U(this)">
+                    <button class="btn btn-sm btn-outline-accent" onclick="document.getElementById('m3uFileInput').click()">
+                        <i class="bi bi-upload"></i> 导入 M3U
+                    </button>
+                    <small class="text-muted">支持 VLC/foobar2000 导出的 .m3u/.m3u8</small>
+                </div>
             </div>
         </div>
         <!-- 歌单列表 -->
@@ -1202,6 +1258,29 @@
     <!-- ===== 语音指令 ===== -->
     <section class="page-section" id="page-voice">
         <h5 class="mb-3 text-white">语音指令管理</h5>
+        <!-- R4-12: 试说（dry-run，不触发播放）+ 最近未命中 -->
+        <div class="card-dark mb-3">
+            <div class="card-header">试说 / 最近未命中</div>
+            <div class="card-body">
+                <div class="d-flex gap-2 flex-wrap align-items-center">
+                    <input type="text" class="form-control form-control-dark flex-grow-1" id="voiceTestInput"
+                           placeholder="输入一句话试说，例如：播放晴天" style="max-width:420px;"
+                           onkeydown="if(event.key==='Enter')MN.runVoiceTest()">
+                    <button class="btn btn-accent btn-sm" id="voiceTestBtn" onclick="MN.runVoiceTest()">
+                        <i class="bi bi-mic"></i> 试说
+                    </button>
+                </div>
+                <div id="voiceTestResult" class="small mt-2"></div>
+                <hr class="my-2" style="border-color:var(--border-color);">
+                <div class="d-flex justify-content-between align-items-center">
+                    <span class="small text-muted">最近未命中（最多 20 条，重启清空）</span>
+                    <button class="btn btn-sm btn-outline-secondary py-0" onclick="MN.refreshVoiceMisses()">
+                        <i class="bi bi-arrow-clockwise"></i> 刷新
+                    </button>
+                </div>
+                <div id="voiceMissList" class="mt-1 small"></div>
+            </div>
+        </div>
         <div class="card-dark mb-3">
             <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
                 指令列表
@@ -1363,6 +1442,14 @@
                     <input class="form-check-input" type="checkbox" role="switch" id="cfgAggregateSearch" checked onchange="MN.onConfigFieldChanged()">
                     <label class="form-check-label" for="cfgAggregateSearch">语音搜索聚合酷我+网易云双源<span class="settings-eff now">即时生效</span></label>
                 </div>
+                <!-- R4-15: 无 .lrc 时在线取歌词（默认关，开启后会外网请求） -->
+                <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfgOnlineLyrics" onchange="MN.onConfigFieldChanged()">
+                    <label class="form-check-label" for="cfgOnlineLyrics">
+                        无 .lrc 时在线获取歌词<span class="settings-eff now">即时生效</span>
+                        <br><small class="text-muted">默认关闭；开启后按歌名+歌手请求网易云并缓存到 /data/lyrics</small>
+                    </label>
+                </div>
                 <div class="mb-3">
                     <label class="form-label">歌单同步间隔（秒）<span class="settings-eff restart">重启生效</span></label>
                     <input type="number" class="form-control form-control-dark" id="cfgPlaylistSyncInterval"
@@ -1434,6 +1521,35 @@
                     <span class="small text-muted align-self-center" id="opsStatusText"></span>
                 </div>
                 <pre class="mt-2 d-none" id="logViewer" style="max-height:320px;overflow:auto;background:var(--bg-tertiary);padding:8px;border-radius:4px;font-size:11px;"></pre>
+            </div>
+        </details>
+
+        <!-- A9/C2: 事件 Webhook（可选，默认关闭） -->
+        <details class="settings-group">
+            <summary><i class="bi bi-broadcast"></i> 事件 Webhook（高级）</summary>
+            <div class="settings-body">
+                <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfgWebhookEnabled" onchange="MN.onConfigFieldChanged()">
+                    <label class="form-check-label" for="cfgWebhookEnabled">
+                        启用事件推送<span class="settings-eff now">即时生效</span>
+                        <br><small class="text-muted">拦截 / 下载完成 / 下载失败 / 未捕获异常会 POST 到下面的地址（超时 3s，最多重试 1 次）</small>
+                    </label>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Webhook URL<span class="settings-eff now">即时生效</span></label>
+                    <input type="text" class="form-control form-control-dark" id="cfgWebhookUrl"
+                           placeholder="http://192.168.1.10:8123/api/webhook/musicnest"
+                           oninput="MN.onConfigFieldChanged()">
+                    <div class="small text-muted mt-1">仅支持 http/https；不允许 link-local/云元数据地址。可用于 Home Assistant、ntfy、Bark 等。</div>
+                </div>
+                <!-- A9: 最近事件（只读） -->
+                <div class="d-flex justify-content-between align-items-center">
+                    <span class="small text-muted">最近事件（内存 200 条）</span>
+                    <button class="btn btn-sm btn-outline-secondary py-0" onclick="MN.refreshEvents()">
+                        <i class="bi bi-arrow-clockwise"></i> 刷新
+                    </button>
+                </div>
+                <div id="eventsList" class="small mt-1" style="max-height:180px;overflow:auto;"></div>
             </div>
         </details>
 
@@ -1537,7 +1653,13 @@
                     <button class="btn btn-accent" id="onlineSearchBtn" onclick="MN.searchOnline()">
                         <i class="bi bi-search"></i> 搜索
                     </button>
+                    <!-- R4-01: 搜索可取消（AbortController，8s 超时后按钮也会恢复） -->
+                    <button class="btn btn-outline-secondary d-none" id="onlineSearchCancelBtn" onclick="MN.cancelOnlineSearch()">
+                        <i class="bi bi-x-circle"></i> 取消
+                    </button>
                 </div>
+                <!-- R4-01/R4-03: 音源失败原因（未配置 Cookie / 网关全部不可用 / 超时） -->
+                <div id="onlineSearchErrors" class="small mt-2 d-none"></div>
             </div>
         </div>
         <!-- 返回按钮 -->
@@ -1550,16 +1672,16 @@
                 <span>搜索结果 <span class="text-info small" id="onlineResultCount"></span></span>
             </div>
             <div class="card-body p-0" id="onlineScrollContainer" style="max-height:calc(100vh - 200px);overflow-y:auto;">
-                <table class="table table-dark mb-0 mn-cards" style="table-layout:fixed;">
+                <table class="table table-dark mb-0 mn-cards mn-search-table" style="table-layout:fixed;">
                     <thead>
                         <tr>
                             <th style="width:50px;">封面</th>
                             <th>标题</th>
-                            <th style="width:120px;">歌手</th>
-                            <th style="width:120px;">专辑</th>
-                            <th style="width:60px;">音源</th>
-                            <th style="width:90px;">音质</th>
-                            <th style="width:60px;">操作</th>
+                            <th style="width:110px;">歌手</th>
+                            <th style="width:110px;">专辑</th>
+                            <th style="width:76px;">音源</th>
+                            <th style="width:86px;">音质</th>
+                            <th style="width:178px;">操作</th>
                         </tr>
                     </thead>
                     <tbody id="onlineSearchTableBody"></tbody>
@@ -1613,27 +1735,40 @@
             <div class="col-md-3 col-6 mb-2"><div class="stat-card"><div class="stat-icon text-success"><i class="bi bi-check-circle"></i></div><div><div class="stat-label">已完成</div><div class="stat-value" id="statDownloadSuccess">0</div></div></div></div>
             <div class="col-md-3 col-6 mb-2"><div class="stat-card"><div class="stat-icon text-danger"><i class="bi bi-x-circle"></i></div><div><div class="stat-label">失败</div><div class="stat-value" id="statDownloadError">0</div></div></div></div>
         </div>
-        <!-- 过滤标签（N-16：显式传 event，避免 Firefox 全局 event 为 undefined） -->
-        <div class="mb-2 d-flex flex-wrap gap-1 align-items-center">
-            <button class="btn btn-sm btn-outline-accent active" data-dlfilter="" onclick="MN.filterDownloadTasks('', event)">全部</button>
-            <button class="btn btn-sm btn-outline-accent" data-dlfilter="waiting" onclick="MN.filterDownloadTasks('waiting', event)">等待中</button>
-            <button class="btn btn-sm btn-outline-accent" data-dlfilter="loading" onclick="MN.filterDownloadTasks('loading', event)">进行中</button>
-            <button class="btn btn-sm btn-outline-accent" data-dlfilter="success" onclick="MN.filterDownloadTasks('success', event)">已完成</button>
-            <button class="btn btn-sm btn-outline-accent" data-dlfilter="error" onclick="MN.filterDownloadTasks('error', event)">失败</button>
-            <button class="btn btn-sm btn-outline-accent" data-dlfilter="canceled" onclick="MN.filterDownloadTasks('canceled', event)">已取消</button>
-            <button class="btn btn-sm btn-outline-danger ms-2" onclick="MN.clearDownloadTasks('success')">清空已完成</button>
-            <button class="btn btn-sm btn-outline-danger ms-1" onclick="MN.clearDownloadTasks('error')">清空失败</button>
-            <button class="btn btn-sm btn-outline-danger ms-1" onclick="MN.clearDownloadTasks('canceled')">清空已取消</button>
-            <button class="btn btn-sm btn-outline-danger ms-1" onclick="MN.clearDownloadTasks('all')">清空全部终态</button>
-            <button class="btn btn-sm btn-outline-accent ms-1" onclick="MN.retryAllFailed()">重试全部失败</button>
-            <select class="form-select form-select-sm form-select-dark d-inline-block ms-2" id="downloadSourceFilter"
+        <!-- 过滤标签（N-16：显式传 event，避免 Firefox 全局 event 为 undefined）
+             R4-14: 状态筛选与清空等危险操作分组，危险操作收进下拉并二次确认 -->
+        <div class="mb-2 d-flex flex-wrap gap-2 align-items-center">
+            <div class="btn-group btn-group-sm" role="group" aria-label="下载状态筛选">
+                <button class="btn btn-sm btn-outline-accent active" data-dlfilter="" onclick="MN.filterDownloadTasks('', event)">全部</button>
+                <button class="btn btn-sm btn-outline-accent" data-dlfilter="waiting" onclick="MN.filterDownloadTasks('waiting', event)">等待中</button>
+                <button class="btn btn-sm btn-outline-accent" data-dlfilter="loading" onclick="MN.filterDownloadTasks('loading', event)">进行中</button>
+                <button class="btn btn-sm btn-outline-accent" data-dlfilter="success" onclick="MN.filterDownloadTasks('success', event)">已完成</button>
+                <button class="btn btn-sm btn-outline-accent" data-dlfilter="error" onclick="MN.filterDownloadTasks('error', event)">失败</button>
+                <button class="btn btn-sm btn-outline-accent" data-dlfilter="canceled" onclick="MN.filterDownloadTasks('canceled', event)">已取消</button>
+                <button class="btn btn-sm btn-outline-accent" data-dlfilter="skipped" onclick="MN.filterDownloadTasks('skipped', event)">已跳过</button>
+                <button class="btn btn-sm btn-outline-accent" data-dlfilter="upgraded" onclick="MN.filterDownloadTasks('upgraded', event)">已升级</button>
+            </div>
+            <div class="dropdown">
+                <button class="btn btn-sm btn-outline-danger dropdown-toggle" data-bs-toggle="dropdown">
+                    <i class="bi bi-exclamation-triangle"></i> 危险操作
+                </button>
+                <ul class="dropdown-menu dropdown-menu-dark">
+                    <li><button class="dropdown-item small" onclick="MN.clearDownloadTasks('success')">清空已完成（含已跳过/已升级）</button></li>
+                    <li><button class="dropdown-item small" onclick="MN.clearDownloadTasks('error')">清空失败记录</button></li>
+                    <li><button class="dropdown-item small" onclick="MN.clearDownloadTasks('canceled')">清空已取消</button></li>
+                    <li><hr class="dropdown-divider"></li>
+                    <li><button class="dropdown-item small text-danger" onclick="MN.clearDownloadTasks('all')">清空全部终态</button></li>
+                    <li><button class="dropdown-item small" onclick="MN.retryAllFailed()">重试全部失败</button></li>
+                </ul>
+            </div>
+            <select class="form-select form-select-sm form-select-dark" id="downloadSourceFilter"
                     style="width:auto;" onchange="MN.setDownloadSourceFilter(this.value);MN.refreshDownloadTasks()">
                 <option value="">全部音源</option>
                 <option value="kuwo">酷我</option>
                 <option value="netease">网易云</option>
             </select>
             <!-- R3-20: 标题搜索 -->
-            <input type="text" class="form-control form-control-dark form-control-sm d-inline-block ms-2" id="downloadTitleSearch"
+            <input type="text" class="form-control form-control-dark form-control-sm" id="downloadTitleSearch"
                    placeholder="搜索标题..." style="width:160px;" oninput="MN.setDownloadTitleFilter(this.value)">
         </div>
         <div class="card-dark">

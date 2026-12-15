@@ -53,49 +53,173 @@ def _resolve_format_type(body: dict) -> tuple[str, str]:
     return norm, ""
 
 
+# R4-01: 关键词级搜索缓存（5 分钟），避免同一关键词重复等待网关超时
+_SEARCH_CACHE: dict[tuple, tuple[float, list, str]] = {}
+_SEARCH_CACHE_TTL = 300.0
+_SEARCH_BUDGET_SEC = 8.0
+
+
+def _search_cache_get(key: tuple):
+    item = _SEARCH_CACHE.get(key)
+    if not item:
+        return None
+    ts, results, err = item
+    if time.time() - ts > _SEARCH_CACHE_TTL:
+        _SEARCH_CACHE.pop(key, None)
+        return None
+    return results, err
+
+
+def _search_cache_put(key: tuple, results: list, err: str) -> None:
+    if len(_SEARCH_CACHE) > 200:
+        # 简单 LRU：删掉最旧的一批
+        for k in sorted(_SEARCH_CACHE, key=lambda x: _SEARCH_CACHE[x][0])[:50]:
+            _SEARCH_CACHE.pop(k, None)
+    _SEARCH_CACHE[key] = (time.time(), results, err)
+
+
+def _search_error_reason(source: str) -> str:
+    """R4-01: 把音源失败翻译成可操作原因（不再只显示"未找到歌曲"）"""
+    if source == "netease":
+        cookie = (config.get("netease", {}) or {}).get("cookie", "")
+        try:
+            from app.search.netease import get_gateway_status
+            gateways = get_gateway_status()
+        except Exception:
+            gateways = []
+        all_failed = bool(gateways) and not any(g.get("healthy") for g in gateways)
+        if not cookie:
+            return "未配置网易云 Cookie"
+        if all_failed:
+            return "网易云网关全部不可用（可在设置页检查 Cookie 或改用酷我）"
+        return "网易云网关响应超时"
+    if source == "kuwo":
+        return "酷我接口请求超时或不可用"
+    return f"{source} 搜索失败"
+
+
 @router.get("/api/search/online")
 async def api_search_online(keyword: str = "", search_type: str = "song", source: str = "all", limit: int = 20) -> dict:
     """在线音乐搜索（酷我 + 网易云）
     search_type: song(歌曲), artist(歌手), album(专辑)
+
+    R4-01: 走 Provider 注册中心 + 单源并发竞速 + 8s 总预算 + 5 分钟关键词缓存，
+    返回 `errors` 说明每个失败音源的具体原因，不再让单源超时阻塞整体响应。
     """
     # N-17: docstring 必须在函数首行，limit 归一化放在其之后，/docs 才有接口说明
     limit = min(max(limit, 1), 50)
     if not keyword:
         return {"code": 1, "msg": "缺少 keyword", "data": []}
 
-    tasks = []
-    if source in ("all", "kuwo"):
-        tasks.append(kuwo_search(keyword, limit=limit, search_type=search_type, skip_formats=True))
-    if source in ("all", "netease"):
-        cookie = config.get("netease", {}).get("cookie", "")
-        tasks.append(netease_search(keyword, limit=limit, search_type=search_type, cookie=cookie, skip_formats=True))
+    # A1: 一律走 Provider 注册中心（新增音源只需注册/放插件目录）
+    from app.search import get_all_providers
+    from app.search.plugin_manager import plugin_manager
+    try:
+        plugin_manager.load_all()  # 幂等：已加载的插件重复 load 会覆盖同名 provider
+    except Exception as e:
+        logger.debug(f"[Search] 插件音源加载失败（忽略）: {e}")
+    providers = get_all_providers()
 
-    if not tasks:
-        return {"code": 1, "msg": "无效的音源", "data": []}
+    # 兼容前端历史参数：source=all/kuwo/netease，也可能是插件名
+    targets = list(providers.keys()) if source in ("", "all") else [source]
+    unknown = [s for s in targets if s not in providers]
+    if unknown and source not in ("", "all"):
+        return {
+            "code": 1,
+            "msg": f"不支持的音源: {source}（可用: {', '.join(providers.keys())}）",
+            "data": [],
+        }
+    cookie = (config.get("netease", {}) or {}).get("cookie", "")
 
-    results_lists = await asyncio.gather(*tasks, return_exceptions=True)
+    async def _run(name: str) -> tuple[str, list, str]:
+        key = (name, keyword, search_type, limit)
+        cached = _search_cache_get(key)
+        if cached is not None:
+            return name, cached[0], cached[1]
+        provider = providers.get(name)
+        if provider is None:
+            return name, [], f"未知音源: {name}"
+        try:
+            results = await asyncio.wait_for(
+                provider.search(
+                    keyword, limit=limit, search_type=search_type,
+                    skip_formats=True, cookie=cookie,
+                ),
+                timeout=_SEARCH_BUDGET_SEC,
+            )
+            data = [r.to_dict() for r in results]
+            _search_cache_put(key, data, "")
+            return name, data, ""
+        except asyncio.TimeoutError:
+            err = f"{name} 搜索超时（>{int(_SEARCH_BUDGET_SEC)}s）"
+            _search_cache_put(key, [], err)
+            return name, [], err
+        except Exception as e:
+            err = f"{name} 搜索失败: {e}"
+            logger.warning(f"[Search] {name} 搜索异常: {e}")
+            return name, [], err
 
-    all_results = []
-    for r in results_lists:
-        if isinstance(r, list):
-            all_results.extend(r)
+    # R4-01: 硬预算——即使某个 Provider 内部超时实现有误，整体也在 8s 内返回已完成的源
+    tasks = {asyncio.create_task(_run(n)): n for n in targets}
+    results_lists: list = []
+    done, pending = await asyncio.wait(tasks.keys(), timeout=_SEARCH_BUDGET_SEC)
+    for task in done:
+        try:
+            results_lists.append(task.result())
+        except Exception as e:
+            results_lists.append(e)
+    for task in pending:
+        task.cancel()
+        name = tasks[task]
+        results_lists.append((name, [], f"{name} 搜索超时（>{int(_SEARCH_BUDGET_SEC)}s）"))
 
-    # 所有结果全量发送到前端（前端自己按 title|artist 分组合并显示多音源）
-    return {"code": 0, "data": [r.to_dict() for r in all_results]}
+    all_results: list = []
+    errors: list = []
+    for item in results_lists:
+        if isinstance(item, Exception):
+            errors.append({"source": "", "reason": str(item)})
+            continue
+        name, data, err = item
+        all_results.extend(data)
+        if err:
+            errors.append({"source": name, "reason": err or _search_error_reason(name)})
+        elif not data:
+            errors.append({"source": name, "reason": f"{name} 未找到匹配结果"})
+
+    return {"code": 0, "data": all_results, "errors": errors}
+
+
+@router.get("/api/search/providers")
+async def api_search_providers() -> dict:
+    """A2: 音源能力表（前端音质下拉/徽标由能力表驱动，新增音源无需改前端）"""
+    from app.search import get_all_providers
+    from app.search.plugin_manager import plugin_manager
+    try:
+        plugin_manager.load_all()
+    except Exception:
+        pass
+    out = []
+    for name, provider in get_all_providers().items():
+        caps = getattr(provider, "capabilities", {}) or {}
+        out.append({"name": name, **caps})
+    return {"code": 0, "data": out}
 
 
 @router.get("/api/artist/{source}/{artist_id}")
 async def api_artist_detail(source: str, artist_id: str) -> dict:
     """获取歌手详情（基本信息 + 热门歌曲 + 专辑列表）"""
     try:
-        if source == "kuwo":
-            from app.search.kuwo import get_artist_detail as kuwo_artist
-            data = await kuwo_artist(artist_id)
-        elif source == "netease":
-            from app.search.netease import get_artist_detail as netease_artist
-            data = await netease_artist(artist_id)
-        else:
+        # A1: 走 Provider 注册中心（插件音源同样可用）
+        from app.search import get_all_providers
+        from app.search.plugin_manager import plugin_manager
+        try:
+            plugin_manager.load_all()
+        except Exception:
+            pass
+        provider = get_all_providers().get(source)
+        if provider is None:
             return {"code": 1, "msg": f"不支持的音源: {source}"}
+        data = await provider.get_artist_detail(artist_id)
         return {"code": 0, "data": data}
     except Exception as e:
         logger.error(f"[Artist] 获取歌手详情失败: {e}", exc_info=True)
@@ -106,14 +230,17 @@ async def api_artist_detail(source: str, artist_id: str) -> dict:
 async def api_album_detail(source: str, album_id: str) -> dict:
     """获取专辑详情（基本信息 + 曲目列表）"""
     try:
-        if source == "kuwo":
-            from app.search.kuwo import get_album_detail as kuwo_album
-            data = await kuwo_album(album_id)
-        elif source == "netease":
-            from app.search.netease import get_album_detail as netease_album
-            data = await netease_album(album_id)
-        else:
+        # A1: 走 Provider 注册中心
+        from app.search import get_all_providers
+        from app.search.plugin_manager import plugin_manager
+        try:
+            plugin_manager.load_all()
+        except Exception:
+            pass
+        provider = get_all_providers().get(source)
+        if provider is None:
             return {"code": 1, "msg": f"不支持的音源: {source}"}
+        data = await provider.get_album_detail(album_id)
         return {"code": 0, "data": data}
     except Exception as e:
         logger.error(f"[Album] 获取专辑详情失败: {e}", exc_info=True)

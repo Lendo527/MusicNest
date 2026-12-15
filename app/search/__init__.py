@@ -28,7 +28,8 @@ def get_provider(name: str) -> Optional[SearchProvider]:
 
 
 def get_all_providers() -> dict[str, SearchProvider]:
-    """获取所有已注册的提供者"""
+    """获取所有已注册的提供者（A2：首次调用时自动初始化内置 Provider）"""
+    _ensure_init()
     return dict(_PROVIDERS)
 
 

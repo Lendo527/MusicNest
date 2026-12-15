@@ -229,20 +229,21 @@ docker compose up -d --build
 
 | 模块 | 端点示例 | 说明 |
 |------|---------|------|
-| 系统 | `GET /api/status` `GET /api/config` `POST /api/config` `GET /api/config/server_host/detect` | 服务状态、配置读写、局域网地址自动检测 |
-| 设备 | `GET /api/devices` `POST /api/devices/select` `POST /api/devices/auth` | 设备列表/勾选/扫码登录（首次登录自动启用首台设备） |
-| 音乐库 | `GET /api/music/songs` `GET /api/music/artists` `GET /api/music/albums` `GET /api/music/scan` | 扫描/浏览本地音乐 |
-| 播放控制 | `POST /api/player/play` `POST /api/player/next` `POST /api/player/volume` `GET /api/player/state` | 播放/切歌/音量/状态 |
-| 播放列表 | `POST /api/player/playlist` `GET /api/player/progress` `POST /api/player/seek` | 列表/进度/拖动 |
-| 流媒体 | `GET /api/music/play/{idx}` `GET /api/music/play/key/{key}` `GET /api/music/proxy/{hash}` `GET /api/music/cover/{idx}` | 流式播放（稳定 key 路由 O(1) 反查）/代理/封面 |
-| 在线搜索 | `GET /api/search/online` `GET /api/artist/{src}/{id}` `GET /api/album/{src}/{id}` | 酷我/网易云搜索 |
-| 下载 | `POST /api/download/song` `POST /api/download/album` `GET /api/download/tasks` | 下载歌曲/专辑/任务管理 |
-| 歌单 | `GET /api/playlist` `POST /api/playlist` `POST /api/playlist/{id}` | 本地歌单 CRUD |
+| 系统 | `GET /api/status` `GET /healthz` `GET /api/events` `GET /api/config` `POST /api/config` | 服务状态/容器探活/事件表/配置读写 |
+| 设备 | `GET /api/devices` `POST /api/devices/select` `POST /api/devices/alias` `POST /api/devices/test_play` `POST /api/devices/auth` | 设备列表/勾选/别名/试播/扫码登录（首次登录或换账号自动启用首台设备） |
+| 音乐库 | `GET /api/music/songs` `GET /api/music/artists` `GET /api/music/albums` `POST /api/music/scan` `POST /api/music/scan/cancel` | 扫描/浏览本地音乐（`GET /api/music/scan` 只读返回进度） |
+| 播放控制 | `POST /api/player/play` `POST /api/player/next` `POST /api/player/volume` `GET /api/player/state` | 播放/切歌/音量/状态（state 默认只返回当前索引附近 200 首） |
+| 播放列表 | `POST /api/player/playlist` `GET /api/player/playlist` `GET /api/player/progress` `POST /api/player/seek` | 列表（`action=move_next` 去重移动）/完整队列/进度/拖动 |
+| 流媒体 | `GET /api/music/play/{idx}` `GET /api/music/play/key/{key}` `GET /api/music/proxy/{hash}` `GET /api/music/cover/{idx}` | 流式播放（稳定 key 路由 O(1) 反查）/代理/封面（`no-cache` + mtime 失效） |
+| 在线搜索 | `GET /api/search/online` `GET /api/search/providers` `GET /api/artist/{src}/{id}` `GET /api/album/{src}/{id}` | 酷我/网易云/插件音源搜索，返回 `errors` 说明失败原因与音源能力表 |
+| 下载 | `POST /api/download/song` `POST /api/download/album` `GET /api/download/tasks` | 下载歌曲/专辑/任务管理（终态含 `skipped`/`upgraded`） |
+| 歌单 | `GET /api/playlist` `POST /api/playlist` `POST /api/playlist/import` `GET /api/playlist/{id}/export.m3u` | 本地歌单 CRUD + M3U 导入/导出 |
 | 歌单同步 | `GET /api/playlist-sync` `POST /api/playlist-sync` `POST /api/playlist-sync/{idx}/refresh` | 网易云歌单同步 |
 | 定时 | `POST /api/timer/sleep` `POST /api/alarm` `DELETE /api/alarm` | 睡眠定时/闹钟 |
-| 语音 | `GET /api/voice/commands` `POST /api/voice/commands` `PUT /api/voice/commands/{idx}` | 指令管理 |
+| 语音 | `GET /api/voice/commands` `POST /api/voice/test` `POST /api/voice/intent` `GET /api/voice/types` `GET /api/voice/misses` | 指令管理/试说/通用文本意图/类型枚举/未命中 |
+| 历史 | `GET /api/music/history` `GET /api/music/history/top` | 播放时间线（含设备/来源）与榜单 |
 | 监控 | `GET /api/monitor/status` `GET /api/monitor/messages` | 双轨监控状态 |
-| 网易云 | `POST /api/netease/verify-cookie` | cookie 校验 |
+| 网易云 | `POST /api/netease/verify-cookie` `GET /api/sources/health` | Cookie 校验 / 音源健康度（实测成功才算可用） |
 
 ---
 
@@ -284,9 +285,17 @@ playlist_sync_interval: 1800         # 同步间隔（秒）
 
 # 设备勾选
 device_selections: {}                # deviceID -> bool
+device_aliases: {}                   # deviceID -> 本地别名（不写回 MiOT）
+
+# 歌词（R4-15）
+online_lyrics_enabled: false         # 无 .lrc 时在线取歌词（默认关，命中后缓存到 /data/lyrics）
+
+# 事件 Webhook（A9/C2，可选）
+webhook_enabled: false
+webhook_url: ""                      # 仅 http/https，禁止 link-local/云元数据地址
 
 # 调试日志
-debug_logging: true                  # 输出到 /data/debug.log
+debug_logging: true                  # 输出到 /data/debug.log（20MB × 5 轮转）
 ```
 
 ### 数据目录
@@ -295,8 +304,9 @@ debug_logging: true                  # 输出到 /data/debug.log
 /data
 ├── config.yaml           # 配置
 ├── songs_cache.json      # 音乐库缓存
-├── downloads.db          # 下载任务数据库（SQLite）
-├── debug.log             # 调试日志
+├── downloads.db          # 下载任务 / 播放历史 / 收藏（SQLite）
+├── debug.log             # 调试日志（20MB × 5 轮转）
+├── lyrics/               # 在线歌词缓存（R4-15，命中才写入）
 └── covers/               # 封面缓存
 ```
 
@@ -399,6 +409,10 @@ docker build --build-arg FFMPEG_SHA256=<sha256> -t musicnest:latest .
 | `pull_request` | 任意 PR | 只构建校验，不登录、不推送 |
 | `workflow_dispatch` | Web 手动触发 | 按当前分支/标签的规则构建并推送 |
 
+工作流先跑 `test` job（`pyflakes` 阻断未定义名称/语法错误 + `pytest` 全量离线探针），
+通过后才进入 `build`；tag 发版额外构建 `linux/amd64,linux/arm64` 双架构（含 QEMU），
+分支/PR 只构建 `linux/amd64` 以缩短反馈时间。
+
 推送目标为 GitHub Container Registry：`ghcr.io/lendo527/musicnest`（owner 自动转小写）。
 工作流使用仓库自带的 `GITHUB_TOKEN`，权限声明为 `contents: read` + `packages: write`，
 并启用 `gha` 构建缓存（`cache-from/cache-to: type=gha`）加速重复构建。
@@ -484,8 +498,77 @@ docker compose up -d --build
   拦截诊断卡；健康度区分"未验证"；设备页全选与说明；歌词/音乐库头部移动端适配；
   在线搜索"已在库"；统一设备解析与批量播放；语音指令页可搜索并补全类型；下载时间线与搜索。
 
-**本轮未做（超出个人内网自用边界或收益偏低）**：service worker/PWA 离线壳、在线歌词抓取、
-重复歌曲检测视图、全屏歌词、账号鉴权体系。以上如需可单独立项。
+**本轮未做（超出个人内网自用边界或收益偏低）**：重复歌曲检测视图、全屏歌词、账号鉴权体系。
+~~service worker/PWA 离线壳、在线歌词抓取~~ 已在第四轮补齐（见下文）。以上如需可单独立项。
+
+> ⚠️ 全站仍无鉴权，仅限内网单用户使用，请勿将 58092 端口映射到公网。
+
+---
+
+## 🔧 第四轮汇总修复（2026-12-15）
+
+本轮合并三份报告（缺陷 Q-1~Q-17、优化 R4-01~R4-15、可拓展 A1~A10/B/C），要点：
+
+### 缺陷修复
+- **语音/拦截**：认领窗口不再按消息时间过滤（排队 5 分钟后第 4 条指令不再丢失）；
+  拦截队列满时回滚冷却并安排下一轮重试；seek 动作补 3s 超时；轨道2 轮询异常写入 `last_error`。
+- **设备**：换账号/登出后复位"自动勾选"标记并清空旧勾选；勾选接口校验设备归属；
+  设备刷新间隔改为每轮重读配置（保存即生效）；设备列表附加别名与最近在线时间。
+- **封面/播放**：封面缓存以"源文件 mtime+size"签名失效，元数据/重下后不再返回旧图；
+  `.nocover` 标记 7 天过期回收；`/api/player/state` 默认只返回当前索引附近 200 首；
+  进度/状态接口加 2.5s 超时；切歌插入默认位置修正；`music_id` 拼 URL 前做编码；
+  闹钟播放移出播放锁（不再阻塞状态接口 15s）。
+- **配置/扫描**：`POST /api/config` 与 `/api/config/import` 共用热更新入口（导入配置立即生效）；
+  扫描 `running` 改为排队计数（消除"假完成"窗口），支持取消并保留原索引；
+  布尔值不再被当作整数写入 `volume/seek/minutes` 等参数。
+
+### 体验优化
+- **在线搜索**：单源并发竞速 + 8s 总预算 + 5 分钟关键词缓存 + 可取消；
+  "全部音源"拆成两个请求，酷我先渲染、网易云超时不再拖住整体；失败原因明确
+  （未配置 Cookie / 网关全不可用 / 超时），并显示在搜索结果上方。
+- **健康度**：只有"最近 10 分钟实测成功"才算可用；全部失败显示 `0/N`，不再假绿灯。
+- **搜索结果**：标题+歌手+专辑 才合并，同源只展示最佳版本，其余折叠"更多版本"；
+  操作列加宽，试听固定 128K（单次最多透传 3MB）。
+- **音质升级**：已存在文件按目标音质校验（128K→320K 会覆盖升级），
+  新增 `skipped`/`upgraded` 终态与筛选/提示。
+- **播放器/队列**：本机播放图标与进度以浏览器为准，时长修复小数显示；
+  "下一首播放"改为去重移动（`action=move_next`）。
+- **扫描**：`POST /api/music/scan`（GET 只读）、取消按钮、速度与剩余时间。
+- **配置/设备/语音**：危险配置二次确认；设备试播 3 秒/停止/重命名；
+  语音试说（dry-run）+ 最近未命中 + 一键加关键词。
+- **下载/设置/歌词**：下载空态 CTA、危险操作收进下拉并确认；
+  失败请求给出中文原因与"重试"条（GET/播放类幂等请求）；
+  曲库行可直接查看歌词（可选在线获取并缓存）。
+- **移动端**：曲库列表改为紧凑卡片（单封面 + 一行副信息，390px 一屏 ≥8 首）。
+
+### 可拓展（本轮落地）
+- **A6**：引擎探针入库——`tests/test_engine_voice.py`、`test_engine_monitor.py`、
+  `test_engine_watcher.py`、`test_scan_progress.py`，共 50+ 用例，全部离线（无需真机/网络）。
+- **A7/A10**：CI 新增 `test` job（pyflakes 阻断 undefined name + `pytest`），
+  build 依赖 test；tag 发版构建 `linux/amd64,linux/arm64`（含 QEMU），分支/PR 只构建 amd64。
+- **A1/A2**：`/api/search/online`、`/api/artist`、`/api/album` 统一走 Provider 注册中心，
+  新增 `/api/search/providers` 能力表（音质档位/歌词/歌单/专辑/歌手/Cookie 依赖）。
+- **A8**：`/healthz` 容器探活（Dockerfile 已加 `HEALTHCHECK`）；`/data/debug.log` 20MB × 5 轮转。
+- **C1**：`POST /api/voice/intent` 通用文本意图接口（限 200 字、30 次/分钟，复用完整执行链）。
+- **C2/A9**：进程内事件表 `GET /api/events` + 可选 Webhook（有界队列、3s 超时、最多重试 1 次、
+  SSRF 校验），事件覆盖拦截/下载终态/未捕获异常。
+- **A4**：`GET /api/voice/types` 类型注册表，前端下拉由后端驱动。
+- **B2**：播放历史 schema v3（设备/来源/时长），新增时间线与 `/api/music/history/top` 榜单接口。
+- **B4**：歌单 M3U 导入/导出（路径越界与缺失条目自动跳过）。
+- **B6**：PWA 图标（192/512/maskable）+ `/sw.js` 离线壳（network-first，API 一律直连）。
+
+### 本轮未做（需立项/真机回归，未硬做）
+- **A5 语音执行链拆分**：属报告"第二迭代"，拆分后必须真机回归播放/音量/定时全链路，
+  本轮已用 A6 测试锁定匹配层，执行链拆分留待有真机时单独做。
+- **A1 完整版**：下载 URL/歌词解析仍未迁入 Provider（现有酷我/网易云分支涉及签名与真实源联调），
+  本轮完成搜索/歌手/专辑接线；Worker 改写需真实音源回归后再做。
+- **A3 配置三表合并**：需要一次性改配置/校验/脱敏三处并迁移，收益低于回归风险，未做。
+- **B1/B3/B5、A11/A12、C4/C5**：涉及多用户账号、插件市场/沙箱、全量下载迁移等，超出个人内网边界。
+
+### iOS 快捷指令示例（C6）
+
+`快捷指令 → 获取 URL 内容`：`POST http://<NAS-IP>:58092/api/voice/intent`，
+请求体 `{"text":"下一首"}`，返回 JSON 的 `data.result_text` 可直接朗读。Home Assistant 同理。
 
 > ⚠️ 全站仍无鉴权，仅限内网单用户使用，请勿将 58092 端口映射到公网。
 

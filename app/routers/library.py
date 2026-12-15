@@ -35,6 +35,8 @@ from app.core import (
     _transcode_status,
     config,
     get_favorite_filepaths,
+    get_history_counts,
+    get_history_entries,
     get_history_filepaths,
     logger,
     play_state,
@@ -72,18 +74,20 @@ async def api_search(body: dict) -> dict:
     return await search_by_keyword(keyword)
 
 
-@router.get("/api/music/scan")
+@router.post("/api/music/scan")
 async def api_music_scan() -> dict:
-    """手动扫描 NAS 音乐库（P1-10: 改为后台任务，立即返回，前端轮询进度）"""
-    # N-2: 守卫与感知都基于 scanner 的 running 标志（进入扫描前立即置位），
-    # 避免大目录遍历期间 running 仍为 false 导致重复投递扫描任务
+    """手动扫描 NAS 音乐库（P1-10: 后台任务，立即返回，前端轮询进度）
+
+    R4-09: 改为 POST（GET 不再触发有副作用的扫描）；并发扫描排队时 running 保持 True。
+    """
     if not scanner.begin_scan_progress():
         return {"code": 0, "data": {"started": False, "running": True,
+                                    "msg": "已有扫描在进行中",
                                     "progress": scanner.get_scan_progress()}}
 
     async def _do_scan():
         try:
-            songs = await scanner.scan()
+            songs = await scanner.scan(reserved=True)
             stats = scanner.get_stats()
             logger.info(f"音乐库扫描完成: {stats['total_songs']} 首歌曲 (本次索引 {len(songs)})")
         except Exception as e:
@@ -92,6 +96,21 @@ async def api_music_scan() -> dict:
     _create_background_task(_do_scan(), "manual_scan")
     return {"code": 0, "data": {"started": True, "running": True,
                                 "progress": scanner.get_scan_progress()}}
+
+
+@router.get("/api/music/scan")
+async def api_music_scan_get() -> dict:
+    """R4-09: GET 只读返回当前扫描状态，不再触发扫描（避免预取/爬虫误触发）"""
+    return {"code": 0, "data": {"started": False, "running": scanner.is_scan_running(),
+                                "msg": "请使用 POST /api/music/scan 触发扫描",
+                                "progress": scanner.get_scan_progress()}}
+
+
+@router.post("/api/music/scan/cancel")
+async def api_music_scan_cancel() -> dict:
+    """R4-09: 取消正在进行的扫描（协作式，保留原索引）"""
+    ok = scanner.cancel_scan()
+    return {"code": 0, "data": {"cancelled": ok, "progress": scanner.get_scan_progress()}}
 
 
 @router.get("/api/music/scan/progress")
@@ -245,13 +264,57 @@ async def _apply_favorites(songs: list[dict]) -> list[dict]:
 
 
 @router.get("/api/music/history")
-async def api_music_history(limit: int = 100) -> dict:
-    """获取最近播放（按最近一次播放时间倒序、去重）"""
+async def api_music_history(limit: int = 100, device_id: str = "", dedupe: bool = True) -> dict:
+    """R3-08/B2: 最近播放（默认按 filepath 去重、最新在前）
+
+    B2: 每条附带 played_at/device_id/source，支持按设备筛选与时间线展示；
+    dedupe=false 时返回完整播放流水（同一首可多次出现）。
+    """
     limit = min(max(limit, 1), 500)
-    paths = await get_history_filepaths(limit)
+    device_id = (device_id or "").strip()
+    fetch_n = limit * 10 if dedupe else limit
+    entries = await get_history_entries(fetch_n, device_id=device_id)
+
+    paths: list[str] = []
+    meta: dict[str, dict] = {}
+    seen = set()
+    for e in entries:
+        fp = e.get("filepath") or ""
+        if not fp or (dedupe and fp in seen):
+            continue
+        seen.add(fp)
+        paths.append(fp)
+        meta[fp] = e
+        if len(paths) >= limit:
+            break
+
     songs = await asyncio.to_thread(_songs_with_index, paths)
+    for s in songs:
+        e = meta.get(s.get("filepath", ""), {})
+        s["played_at"] = e.get("played_at")
+        s["device_id"] = e.get("device_id") or ""
+        s["source"] = e.get("source") or ""
     await _apply_favorites(songs)
     return {"code": 0, "data": {"songs": songs, "total": len(songs)}}
+
+
+@router.get("/api/music/history/top")
+async def api_music_history_top(days: int = 30, limit: int = 20, device_id: str = "") -> dict:
+    """B2: 播放榜单（默认近 30 天 Top 20，可按设备过滤）"""
+    days = min(max(days, 1), 365)
+    limit = min(max(limit, 1), 100)
+    counts = await get_history_counts(days=days, device_id=(device_id or "").strip())
+    ordered = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+    songs = await asyncio.to_thread(_songs_with_index, [fp for fp, _ in ordered])
+    count_map = dict(ordered)
+    data = []
+    for s in songs:
+        s["play_count"] = count_map.get(s.get("filepath", ""), 0)
+        data.append(s)
+    # 保持按次数排序（_songs_with_index 只保证存在性）
+    data.sort(key=lambda s: s.get("play_count", 0), reverse=True)
+    await _apply_favorites(data)
+    return {"code": 0, "data": {"songs": data, "days": days, "total": len(data)}}
 
 
 @router.get("/api/music/suspects")
@@ -466,13 +529,27 @@ async def api_music_preview(request: Request, url: str = "") -> Response:
 
         media_type = resp.headers.get("content-type", "audio/mpeg")
         passthrough = {}
-        for h in ("content-range", "accept-ranges", "content-length"):
+        for h in ("content-range", "accept-ranges"):
             if h in resp.headers:
                 passthrough[h] = resp.headers[h]
 
+        # R4-08: 单次试听最多透传 3MB（128K 约 3 分钟），避免弱网/手机流量拉整首 FLAC；
+        # 内容被截断时不透传原始 content-length，防止浏览器等待永远不来的字节。
+        max_bytes = 3 * 1024 * 1024
+        original_len = resp.headers.get("content-length")
+        try:
+            passthrough["content-length"] = str(min(int(original_len), max_bytes))
+        except (TypeError, ValueError):
+            pass
+
         async def _stream_and_close():
+            sent = 0
             try:
                 async for chunk in resp.aiter_bytes():
+                    if sent + len(chunk) >= max_bytes:
+                        yield chunk[:max_bytes - sent]
+                        break
+                    sent += len(chunk)
                     yield chunk
             finally:
                 await resp.aclose()
@@ -492,24 +569,47 @@ async def api_music_preview(request: Request, url: str = "") -> Response:
 
 
 @router.get("/api/music/preview/resolve")
-async def api_music_preview_resolve(source: str = "", music_id: str = "") -> dict:
-    """P1-1: 解析在线歌曲的试听地址（返回后由 /api/music/preview 代理播放）"""
+async def api_music_preview_resolve(source: str = "", music_id: str = "", quality: str = "128k") -> dict:
+    """P1-1/R4-08: 解析在线歌曲的试听地址
+
+    默认按 128K MP3 解析（30 秒试听约 0.5MB），不再默认拉 FLAC（单曲可达 55MB）。
+    传 quality=flac/320k/192k/128k 可覆盖；FLAC-only 曲目自动回退到可用格式。
+    """
     if not source or not music_id:
         return {"code": 1, "msg": "缺少 source 或 music_id"}
+    quality = (quality or "128k").lower()
     try:
         if source == "kuwo":
             from app.search.kuwo import _get_music_formats
             formats = await _get_music_formats(music_id)
+            if not formats:
+                return {"code": 1, "msg": "未获取到试听地址"}
+            # R4-08: 优先匹配请求音质，其次 mp3（省流量），最后才用 flac
+            want_br = {"128k": 128, "192k": 192, "320k": 320, "flac": 2000}.get(quality, 128)
+            pick = None
             for fmt in formats:
-                if fmt.url:
-                    return {"code": 0, "data": {"url": fmt.url, "format": fmt.type}}
-            return {"code": 1, "msg": "未获取到试听地址"}
+                if quality == "flac" and fmt.type == "flac" and fmt.url:
+                    pick = fmt
+                    break
+                if fmt.type == "mp3" and abs((fmt.bitrate or 0) - want_br) <= 32 and fmt.url:
+                    pick = fmt
+                    break
+            if pick is None:
+                mp3s = [f for f in formats if f.type == "mp3" and f.url]
+                if mp3s:
+                    pick = sorted(mp3s, key=lambda f: abs((f.bitrate or 0) - want_br))[0]
+            if pick is None:
+                pick = next((f for f in formats if f.url), None)
+            if pick is None:
+                return {"code": 1, "msg": "未获取到试听地址"}
+            return {"code": 0, "data": {"url": pick.url, "format": pick.type, "bitrate": pick.bitrate}}
         elif source == "netease":
             from app.search.netease import get_download_url
             cookie = (config.get("netease", {}) or {}).get("cookie", "")
-            url = await get_download_url(music_id, br=320000, cookie=cookie)
+            br = 320000 if quality in ("320k", "flac") else (192000 if quality == "192k" else 128000)
+            url = await get_download_url(music_id, br=br, cookie=cookie)
             if url:
-                return {"code": 0, "data": {"url": url, "format": "mp3"}}
+                return {"code": 0, "data": {"url": url, "format": "mp3", "bitrate": br // 1000}}
             return {"code": 1, "msg": "未获取到试听地址（可能需要配置 Cookie）"}
         return {"code": 1, "msg": f"不支持的音源: {source}"}
     except Exception as e:
@@ -527,7 +627,7 @@ async def api_music_cover(song_index: int) -> Response:
     if not filepath or not os.path.isfile(filepath):
         return Response(status_code=404)
 
-    cache_dir = Path("/tmp/musicnest_cover")
+    cache_dir = core._COVER_CACHE_DIR
     cache_dir.mkdir(parents=True, exist_ok=True)
     # 缓存大小控制：超过上限时清理最老的封面（避免大曲库场景下无限增长）
     # 节流 + 放入线程：glob+stat 遍历数千缓存文件是同步 IO，
@@ -536,53 +636,85 @@ async def api_music_cover(song_index: int) -> Response:
     if now - core._last_cover_cleanup_at > 60.0:
         core._last_cover_cleanup_at = now
         await asyncio.to_thread(_cleanup_cover_cache, cache_dir)
-    cache_key = hashlib.md5(filepath.encode()).hexdigest()
+    # Q-4: 用"源文件 mtime+size"作为缓存有效性签名（存 sidecar .meta）：
+    # 同一路径重下 / 元数据编辑嵌入封面后签名变化 → 旧缓存与 .nocover 立即失效。
+    try:
+        src_stat = os.stat(filepath)
+        src_sig = f"{int(src_stat.st_mtime)}:{src_stat.st_size}"
+    except OSError:
+        return Response(status_code=404)
+    cache_key = core._cover_cache_key(filepath)
     cache_path = cache_dir / f"{cache_key}.jpg"
     nocover_path = cache_dir / f"{cache_key}.nocover"
+    meta_path = cache_dir / f"{cache_key}.meta"
 
-    if not cache_path.exists():
-        # R3-05: 已知无封面 → 直接返回默认图，不再为每个请求跑一次 ffmpeg
-        if nocover_path.exists():
-            return _default_cover_response()
-        # 提取到唯一临时文件后原子替换：多个请求并发提取同一封面时，
-        # 直接 -y 写最终路径会出现一个请求读到另一 ffmpeg 写了一半的图片
-        tmp_cover = cache_dir / f"{cache_key}.{os.getpid()}.{int(time.time() * 1000)}.part"
+    def _cached_is_fresh() -> bool:
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-i", filepath, "-an", "-vcodec", "mjpeg",
-                 "-vframes", "1", "-y", str(tmp_cover),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+            return meta_path.read_text(encoding="utf-8").strip() == src_sig
+        except OSError:
+            return False
+
+    if cache_path.exists():
+        if _cached_is_fresh():
+            return FileResponse(
+                str(cache_path), media_type="image/jpeg",
+                # Q-4: 不再让浏览器缓存一天，否则补齐/替换封面后仍显示旧图
+                headers={"Cache-Control": "no-cache"},
             )
+        # 源文件已变化：删除旧缓存与旧标记，重新提取
+        for suffix in (".jpg", ".nocover", ".meta"):
+            with contextlib.suppress(OSError):
+                (cache_dir / f"{cache_key}{suffix}").unlink(missing_ok=True)
+
+    if nocover_path.exists():
+        # R3-05: 已知无封面 → 直接返回默认图，不再为每个请求跑一次 ffmpeg
+        if _cached_is_fresh():
+            return _default_cover_response()
+        with contextlib.suppress(OSError):
+            nocover_path.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+    # 提取到唯一临时文件后原子替换：多个请求并发提取同一封面时，
+    # 直接 -y 写最终路径会出现一个请求读到另一 ffmpeg 写了一半的图片
+    tmp_cover = cache_dir / f"{cache_key}.{os.getpid()}.{int(time.time() * 1000)}.part"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-i", filepath, "-an", "-vcodec", "mjpeg",
+             "-vframes", "1", "-y", str(tmp_cover),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=10)
+        except asyncio.TimeoutError:
+            # 超时必须 kill 子进程，否则 ffmpeg 成为孤儿进程占用资源
             try:
-                await asyncio.wait_for(proc.wait(), timeout=10)
-            except asyncio.TimeoutError:
-                # 超时必须 kill 子进程，否则 ffmpeg 成为孤儿进程占用资源
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                await proc.wait()
-                logger.warning(f"[Cover] ffmpeg 提取封面超时: {filepath}")
-                with contextlib.suppress(OSError):
-                    tmp_cover.unlink(missing_ok=True)
-                return _default_cover_response()
-            if proc.returncode != 0 or not tmp_cover.exists():
-                # 无封面 → 打标记并返回默认黑胶唱片图（后续请求不再重跑 ffmpeg）
-                with contextlib.suppress(OSError):
-                    tmp_cover.unlink(missing_ok=True)
-                with contextlib.suppress(OSError):
-                    nocover_path.touch()
-                return _default_cover_response()
-            os.replace(tmp_cover, cache_path)
-        except Exception:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            logger.warning(f"[Cover] ffmpeg 提取封面超时: {filepath}")
             with contextlib.suppress(OSError):
                 tmp_cover.unlink(missing_ok=True)
             return _default_cover_response()
+        if proc.returncode != 0 or not tmp_cover.exists():
+            # 无封面 → 打标记并返回默认黑胶唱片图（后续请求不再重跑 ffmpeg）
+            with contextlib.suppress(OSError):
+                tmp_cover.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                nocover_path.touch()
+                meta_path.write_text(src_sig, encoding="utf-8")
+            return _default_cover_response()
+        os.replace(tmp_cover, cache_path)
+        with contextlib.suppress(OSError):
+            meta_path.write_text(src_sig, encoding="utf-8")
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_cover.unlink(missing_ok=True)
+        return _default_cover_response()
 
     return FileResponse(
         str(cache_path), media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "no-cache"},
     )
 
 
@@ -712,6 +844,9 @@ async def api_music_metadata(body: dict) -> dict:
             os.remove(cover_tmp)
     if not ok:
         return {"code": 1, "msg": "写入标签失败（文件可能损坏或被占用）"}
+
+    # Q-4: 标签/内嵌封面已重写，立即失效该路径的封面缓存（含 .nocover）
+    core._invalidate_cover_cache(str(src))
 
     # 重新扫描以刷新索引与展示
     await scanner.scan()

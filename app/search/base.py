@@ -58,6 +58,22 @@ class SearchProvider(ABC):
     def name(self) -> str:
         """音源名称，如 kuwo / netease"""
 
+    @property
+    def capabilities(self) -> dict:
+        """A2: 音源能力表（前端音质下拉/来源徽标/下载入口据此渲染）
+
+        formats: 支持的音质档位；lyrics/playlist/album/artist: 是否支持该能力；
+        needs_cookie: 是否依赖 Cookie 才能获取完整结果。
+        """
+        return {
+            "formats": [],
+            "lyrics": False,
+            "playlist": False,
+            "album": True,
+            "artist": True,
+            "needs_cookie": False,
+        }
+
     @abstractmethod
     async def search(self, keyword: str, limit: int = 10,
                      search_type: str = "music",

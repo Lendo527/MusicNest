@@ -7,6 +7,7 @@ import asyncio
 import copy
 import httpx
 import os
+import time
 import yaml
 
 import app.core as core
@@ -22,6 +23,7 @@ from app.core import (
     _detect_lan_server_host,
     _ensure_server_host,
     _generate_device_id,
+    _get_device_list,
     _init_miot_client,
     _is_token_invalid_cached,
     _merge_config_updates,
@@ -44,6 +46,12 @@ from app.core import (
 
 router = APIRouter()
 
+# Q-2: 记录"_device_autoselect_done"对应的账号，账号变化时复位自动启用标记
+_device_autoselect_user: str = ""
+
+# R4-11: 设备最近一次在线时间（进程内记录；设备列表本身不返回可靠在线时间）
+_device_last_seen: dict[str, float] = {}
+
 
 @router.get("/api/status")
 async def api_status() -> dict:
@@ -58,11 +66,30 @@ async def api_status() -> dict:
     }
 
 
+@router.get("/api/events")
+async def api_events(limit: int = 50) -> dict:
+    """A9: 最近事件表（拦截/下载/播放/异常），用于控制台排查与自动化联调"""
+    from app.events import get_recent
+    limit = max(1, min(int(limit or 50), 200))
+    return {"code": 0, "data": get_recent(limit)}
+
+
 @router.get("/api/sources/health")
 async def api_sources_health() -> dict:
-    """P2-6: 外部依赖健康度（网易云网关 / Cookie / 小米账号）"""
+    """P2-6/R4-03: 外部依赖健康度（网易云网关 / Cookie / 酷我 / 小米账号）
+
+    R4-03: healthy 只代表"最近 10 分钟实测成功"，并回传可用数/最近探测时间；
+    全部失败时 summary 明确显示 0/N，不再出现"10/10 可用"的假绿灯。
+    """
     from app.search.netease import get_gateway_status, get_last_verify_ok_at
+    from app.search.kuwo import get_kuwo_status
     netease_cfg = config.get("netease", {}) or {}
+    gateways = get_gateway_status()
+    healthy_count = sum(1 for g in gateways if g.get("healthy"))
+    probe_times = [
+        g.get("last_ok_at") or g.get("last_fail_at") for g in gateways
+    ]
+    probe_times = [t for t in probe_times if t]
     return {
         "code": 0,
         "data": {
@@ -70,13 +97,16 @@ async def api_sources_health() -> dict:
                 "enabled": bool(netease_cfg.get("enabled", True)),
                 "cookie_set": bool(netease_cfg.get("cookie")),
                 "last_verify_ok_at": get_last_verify_ok_at() or None,
-                "gateways": get_gateway_status(),
+                "available": healthy_count,
+                "total": len(gateways),
+                "last_probe_at": max(probe_times) if probe_times else None,
+                "gateways": gateways,
             },
             "miot": {
                 "configured": config.is_miot_configured(),
                 "token_invalid": _is_token_invalid_cached(),
             },
-            "kuwo": {"enabled": True, "note": "酷我 CDN 直连，无 Cookie 依赖"},
+            "kuwo": get_kuwo_status(),
         },
     }
 
@@ -119,9 +149,10 @@ async def api_config_import(body: dict) -> dict:
     _validate_config_updates(updates)
     if "music_path" in updates:
         updates["music_path"] = _validate_music_path(updates["music_path"])
+    old_music_path = config.get("music_path", "/music")
     config.update(_merge_config_updates(config.get_all(), updates))
-    if "music_path" in updates:
-        scanner.set_music_path(updates["music_path"])
+    # Q-8: 导入配置同样触发热更新（扫描/语音/监控/日志/轮询间隔）
+    await _apply_config_side_effects(updates, old_music_path)
     return {"code": 0, "msg": "配置已导入", "data": _redact_config(config.get_all())}
 
 
@@ -165,32 +196,51 @@ async def api_update_check() -> dict:
 
 
 async def _ensure_default_device_selection() -> None:
-    """R3-03: 首次登录/首次发现设备时默认勾选，避免语音/拦截/播放静默失效
+    """R3-03 / Q-2: 首次登录或换账号后默认勾选，避免语音/拦截/播放静默失效
 
-    规则：当前没有任何已勾选设备时，自动启用第一台在线设备（多设备由前端提示继续选择）。
+    规则：
+      * 自动启用只做一次（用户主动取消全部勾选后不再被打开）；
+      * 换账号（miot_user_id 变化）或登出后复位标记，重新按新账号设备自动启用；
+      * 每次调用都按当前设备列表裁剪 device_selections，清掉旧账号遗留 ID（Q-11）。
     """
+    global _device_autoselect_user
     try:
-        if config.get("_device_autoselect_done", False):
-            return
-        selections: dict = dict(config.get("device_selections", {}) or {})
-        if any(bool(v) for v in selections.values()):
-            config.set("_device_autoselect_done", True)
-            return
         client = await _check_miot()
         devices = await client.get_device_list()
         if not devices:
+            return
+        valid_ids = {d.get("deviceID", "") for d in devices if d.get("deviceID")}
+        selections: dict = dict(config.get("device_selections", {}) or {})
+        pruned = {k: v for k, v in selections.items() if k in valid_ids}
+        selections_changed = pruned != selections
+
+        # Q-2: 账号切换后复位一次性标记，让新账号的设备能自动启用
+        user_id = config.get("miot_user_id", "") or ""
+        if user_id and user_id != _device_autoselect_user:
+            _device_autoselect_user = user_id
+            if config.get("_device_autoselect_done", False):
+                config.set("_device_autoselect_done", False)
+
+        if config.get("_device_autoselect_done", False):
+            if selections_changed:
+                config.set("device_selections", pruned)
+            return
+        if any(bool(v) for v in pruned.values()):
+            config.set("_device_autoselect_done", True)
+            if selections_changed:
+                config.set("device_selections", pruned)
             return
         online = [d for d in devices if d.get("presence") == "online"]
         target = (online or devices)[0]
         did = target.get("deviceID", "")
         if not did:
             return
-        selections[did] = True
-        config.set("device_selections", selections)
+        pruned[did] = True
+        config.set("device_selections", pruned)
         # 只自动启用一次：用户之后主动取消全部勾选时不再被重新打开
         config.set("_device_autoselect_done", True)
         logger.info(
-            "[DeviceSelect] 首次发现设备，默认启用: %s (%s...)；其余设备可在设备页勾选",
+            "[DeviceSelect] 发现设备，默认启用: %s (%s...)；其余设备可在设备页勾选",
             target.get("name", ""), did[:12],
         )
     except Exception as e:
@@ -208,7 +258,10 @@ async def api_detect_server_host() -> dict:
 
 @router.get("/api/devices")
 async def api_devices() -> dict:
-    """设备列表（含勾选状态）"""
+    """设备列表（含勾选状态）
+
+    R4-11: 附加本地别名 display_name 与最近在线时间 last_online_at。
+    """
     try:
         client = await _check_miot()
         devices = await client.get_device_list()
@@ -216,15 +269,49 @@ async def api_devices() -> dict:
         await _ensure_default_device_selection()
         # 合并本地勾选状态
         selections: dict = config.get("device_selections", {})
+        aliases: dict = config.get("device_aliases", {}) or {}
+        now = time.time()
         for d in devices:
             did = d.get("deviceID", "")
             d["selected"] = bool(selections.get(did, False))
+            alias = str(aliases.get(did, "") or "")
+            d["alias"] = alias
+            d["display_name"] = alias or d.get("name", "")
+            if d.get("presence") == "online":
+                _device_last_seen[did] = now
+            d["last_online_at"] = _device_last_seen.get(did) or d.get("last_online_at")
         return {"code": 0, "data": devices}
     except ValueError:
         return {"code": 1, "msg": "未配置小米账号", "data": []}
     except Exception as e:
         logger.error(f"[API] /api/devices 获取设备列表失败: {e}", exc_info=True)
         return {"code": 1, "msg": str(e), "data": []}
+
+
+@router.post("/api/devices/alias")
+async def api_devices_alias(body: dict) -> dict:
+    """R4-11: 设置/清除设备本地别名（不写回 MiOT，全站统一显示）"""
+    device_id = str(body.get("device_id", "") or "")
+    alias = str(body.get("alias", "") or "").strip()
+    if not device_id:
+        return {"code": 1, "msg": "缺少 device_id"}
+    # 去掉控制字符并限制长度，避免把换行/超长文本写进配置与页面
+    alias = "".join(ch for ch in alias if ch.isprintable()).strip()
+    if len(alias) > 20:
+        return {"code": 1, "msg": "别名最多 20 个字符"}
+    try:
+        devices = await _get_device_list(use_cache=False)
+    except Exception as e:
+        return {"code": 1, "msg": f"获取设备列表失败: {e}"}
+    if device_id not in {d.get("deviceID", "") for d in (devices or [])}:
+        return {"code": 1, "msg": "设备不存在或不属于当前账号"}
+    aliases = dict(config.get("device_aliases", {}) or {})
+    if alias:
+        aliases[device_id] = alias
+    else:
+        aliases.pop(device_id, None)
+    config.set("device_aliases", aliases)
+    return {"code": 0, "msg": "别名已保存", "data": {"device_id": device_id, "alias": alias}}
 
 
 @router.post("/api/devices/select")
@@ -239,6 +326,15 @@ async def api_devices_select(body: dict) -> dict:
         return {"code": 1, "msg": "device_id 必须是字符串"}
     if not isinstance(selected, bool):
         return {"code": 1, "msg": "selected 必须是布尔值"}
+    # Q-11: 只允许勾选当前账号真实存在的设备，避免拼错 ID / 旧账号 ID
+    # 让轨道2 持续对不存在的设备发请求，并在 /api/monitor/status 里出现幽灵设备
+    try:
+        devices = await _get_device_list(use_cache=False)
+    except Exception as e:
+        return {"code": 1, "msg": f"获取设备列表失败，无法校验设备: {e}"}
+    valid_ids = {d.get("deviceID", "") for d in (devices or []) if d.get("deviceID")}
+    if device_id not in valid_ids:
+        return {"code": 1, "msg": "设备不存在或不属于当前账号，请刷新设备列表"}
     logger.info(f"[DeviceSelect] device={device_id[:12]}... selected={selected}")
     selections: dict = config.get("device_selections", {})
     selections[device_id] = selected
@@ -364,6 +460,15 @@ async def api_devices_auth(body: dict) -> dict:
             "miot_ssecurity": "",
             "miot_pass_token": "",
         })
+        # Q-2: 换账号后旧账号的勾选与"已自动启用"标记都必须复位，
+        # 否则新账号设备不会被自动启用，播放/语音继续静默失效。
+        config.update({
+            "device_selections": {},
+            "_device_autoselect_done": False,
+            "preferred_device_id": "",
+        })
+        global _device_autoselect_user
+        _device_autoselect_user = ""
         # B10: stop_refresh_loop 已是 no-op（纯被动 401 模式），移除死代码
         # 持有 _miot_init_lock 销毁单例：防止与 _check_miot/_init_miot_client 并发交错，
         # 出现"旧 client 被 close 后仍被其他请求使用"或"刚重建的 client 被 logout 置 None"
@@ -380,6 +485,60 @@ async def api_devices_auth(body: dict) -> dict:
         return {"code": 0, "msg": "已登出"}
 
     return {"code": 1, "msg": f"未知操作: {action}"}
+
+
+async def _apply_config_side_effects(updates: dict, old_music_path: str) -> None:
+    """Q-8: 配置写入后的统一热更新入口（/api/config 与 /api/config/import 共用）
+
+    导入配置以前只落盘不生效（监控/语音/自动扫描仍按旧值跑），
+    这里把所有"保存后需要重建/重启"的分支收敛到一处。
+    """
+    # S-4：music_path 变更后同步扫描器根目录并重建索引
+    if "music_path" in updates and updates["music_path"] != old_music_path:
+        scanner.set_music_path(updates["music_path"])
+        _create_background_task(scanner.scan(), "rescan_after_music_path")
+
+    # 如果更新了定时扫描间隔，实时生效
+    if "auto_scan_interval" in updates:
+        scanner.set_auto_scan(int(updates["auto_scan_interval"]))
+
+    # 如果更新了语音引擎开关，实时生效
+    if "voice_engine_enabled" in updates:
+        voice_engine.enabled = bool(updates["voice_engine_enabled"])
+
+    # 如果更新了对话监控开关，实时生效（V-6：轨道1/轨道2 成对启停）
+    if "conversation_monitor_enabled" in updates:
+        enabled = bool(updates["conversation_monitor_enabled"])
+        if enabled and core.miot_client:
+            await _start_monitor()
+            logger.info("[Config] 对话监控（含轨道2）已实时启动")
+        elif not enabled:
+            await core._stop_monitor()
+            logger.info("[Config] 对话监控与轨道2 已实时停止")
+
+    # V-6: 轨道2 独立开关——关闭时立即停掉旧实例，开启时按需拉起
+    if "media_watcher_enabled" in updates and not bool(updates["media_watcher_enabled"]):
+        await core._stop_media_watcher()
+        logger.info("[Config] 轨道2 已实时停止")
+    elif "media_watcher_enabled" in updates and bool(updates["media_watcher_enabled"]) and core.miot_client:
+        if core.media_watcher is None:
+            await core._start_media_watcher()
+            # Q-10: 只有实例真的起来了才打"已启动"；对话监控关闭时轨道2 会被主动跳过
+            if core.media_watcher is not None:
+                logger.info("[Config] 轨道2 已实时启动")
+            else:
+                logger.info("[Config] 轨道2 未启动：需先开启对话监控")
+
+    # 如果更新了 debug_logging，重新设置调试日志
+    if "debug_logging" in updates:
+        _setup_debug_logging()
+
+    # 轮询间隔 / 轨道2 开关 / 设备刷新间隔变更后重启监控使其立即生效
+    if any(k in updates for k in (
+        "poll_interval", "media_watcher_interval", "media_watcher_enabled",
+        "monitor_device_refresh_interval",
+    )):
+        _restart_monitor_if_running()
 
 
 @router.post("/api/config")
@@ -433,45 +592,8 @@ async def api_config(body: dict) -> dict:
     merged = _merge_config_updates(config.get_all(), updates)
     config.update(merged)
 
-    # S-4：music_path 变更后同步扫描器根目录并重建索引
-    if "music_path" in updates and updates["music_path"] != old_music_path:
-        scanner.set_music_path(updates["music_path"])
-        _create_background_task(scanner.scan(), "rescan_after_music_path")
-
-    # 如果更新了定时扫描间隔，实时生效
-    if "auto_scan_interval" in updates:
-        scanner.set_auto_scan(int(updates["auto_scan_interval"]))
-
-    # 如果更新了语音引擎开关，实时生效
-    if "voice_engine_enabled" in updates:
-        voice_engine.enabled = bool(updates["voice_engine_enabled"])
-
-    # 如果更新了对话监控开关，实时生效（V-6：轨道1/轨道2 成对启停）
-    if "conversation_monitor_enabled" in updates:
-        enabled = bool(updates["conversation_monitor_enabled"])
-        if enabled and core.miot_client:
-            await _start_monitor()
-            logger.info("[Config] 对话监控（含轨道2）已实时启动")
-        elif not enabled:
-            await core._stop_monitor()
-            logger.info("[Config] 对话监控与轨道2 已实时停止")
-
-    # V-6: 轨道2 独立开关——关闭时立即停掉旧实例，开启时按需拉起
-    if "media_watcher_enabled" in updates and not bool(updates["media_watcher_enabled"]):
-        await core._stop_media_watcher()
-        logger.info("[Config] 轨道2 已实时停止")
-    elif "media_watcher_enabled" in updates and bool(updates["media_watcher_enabled"]) and core.miot_client:
-        if core.media_watcher is None:
-            await core._start_media_watcher()
-            logger.info("[Config] 轨道2 已实时启动")
-
-    # 如果更新了 debug_logging，重新设置调试日志
-    if "debug_logging" in updates:
-        _setup_debug_logging()
-
-    # 轮询间隔 / 轨道2 开关变更后重启监控使其立即生效
-    if any(k in updates for k in ("poll_interval", "media_watcher_interval", "media_watcher_enabled")):
-        _restart_monitor_if_running()
+    # Q-8: 热更新统一走公共函数（扫描/语音/监控/日志/轮询间隔）
+    await _apply_config_side_effects(updates, old_music_path)
 
     return {"code": 0, "data": _redact_config(config.get_all())}
 
