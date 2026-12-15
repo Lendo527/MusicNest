@@ -894,7 +894,9 @@ class KuwoProvider(SearchProvider):
             if data.get("status") != 200:
                 return None
             lrclist = data.get("data", {}).get("lrclist", []) or []
-            lines = [f"[{i.get('time', '')}]{i.get('lineLyric', '')}"
+            # R6-03(优化): 接口 time 为纯秒数，统一写成 [mm:ss.xx] 标准 LRC
+            from app.music.lyrics import format_lrc_timestamp
+            lines = [f"{format_lrc_timestamp(i.get('time', 0))}{i.get('lineLyric', '')}"
                      for i in lrclist if i.get("lineLyric")]
             return "\n".join(lines) or None
         except Exception as e:

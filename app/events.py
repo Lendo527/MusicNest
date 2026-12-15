@@ -36,6 +36,31 @@ SUBSCRIBER_MAX = 100
 
 QUEUE_MAX = 100
 
+# R6-C3: Webhook 投递可观测性（进程内统计，供 /api/events/status 排查"事件发了但没到"）
+_stats: dict = {
+    "queued": 0, "delivered": 0, "failed": 0, "dropped": 0,
+    "last_event": "", "last_delivery_at": None, "last_error": "",
+}
+
+
+def reset_stats() -> None:
+    """测试用：清零投递统计"""
+    for k in ("queued", "delivered", "failed", "dropped"):
+        _stats[k] = 0
+    _stats["last_event"] = ""
+    _stats["last_delivery_at"] = None
+    _stats["last_error"] = ""
+
+
+def get_status() -> dict:
+    """R6-C3: Webhook 出口健康度（队列积压/最近投递/最近错误/丢弃数）"""
+    return {
+        **_stats,
+        "queue_size": _queue.qsize() if _queue is not None else 0,
+        "queue_max": QUEUE_MAX,
+        "subscribers": len(_subscribers),
+    }
+
 
 def bind_loop(loop: asyncio.AbstractEventLoop) -> None:
     """启动时绑定主事件循环，允许下载线程通过 run_coroutine_threadsafe 投递"""
@@ -149,8 +174,11 @@ async def _enqueue(item: dict) -> None:
         _worker = asyncio.create_task(_worker_loop(), name="events-webhook")
     try:
         _queue.put_nowait(item)
+        _stats["queued"] += 1
     except asyncio.QueueFull:
         # 明确丢弃策略：不阻塞主链，只记一条 warning
+        _stats["dropped"] += 1
+        _stats["last_error"] = "Webhook 队列已满，事件被丢弃"
         logger.warning("[Events] Webhook 队列已满，丢弃事件: %s", item.get("event"))
 
 
@@ -173,6 +201,8 @@ async def _post_webhook(item: dict) -> bool:
     cfg = _webhook_config()
     url = cfg["url"]
     if not url or not validate_webhook_url(url, cfg.get("allow_loopback")):
+        _stats["failed"] += 1
+        _stats["last_error"] = "Webhook URL 未配置或未通过安全校验"
         return False
     payload = {"source": "musicnest", **item}
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -181,17 +211,26 @@ async def _post_webhook(item: dict) -> bool:
         headers["X-MusicNest-Signature"] = _sign_body(cfg["secret"], body)
     headers["X-MusicNest-Event"] = str(item.get("event", ""))
     timeout = httpx.Timeout(3.0)
+    last_error = ""
     for attempt in range(2):
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.post(url, content=body, headers=headers)
             if resp.status_code < 400:
+                _stats["delivered"] += 1
+                _stats["last_delivery_at"] = time.time()
+                _stats["last_event"] = str(item.get("event", ""))
+                _stats["last_error"] = ""
                 return True
+            last_error = f"HTTP {resp.status_code}"
             logger.debug("[Events] Webhook 返回 %s（尝试 %d/2）", resp.status_code, attempt + 1)
         except Exception as e:
+            last_error = str(e)[:120]
             logger.debug("[Events] Webhook 请求失败（尝试 %d/2）: %s", attempt + 1, e)
         if attempt == 0:
             await asyncio.sleep(0.3)
+    _stats["failed"] += 1
+    _stats["last_error"] = last_error or "Webhook 投递失败"
     return False
 
 

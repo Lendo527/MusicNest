@@ -22,6 +22,9 @@ document.querySelectorAll('.sidebar .nav-link').forEach(link => {
         link.classList.add('active');
         document.querySelectorAll('.page-section').forEach(s => s.classList.remove('active'));
         document.getElementById('page-' + page).classList.add('active');
+        // R6-02(优化): 设备启用横幅只在仪表盘提示，避免占用音乐库等页面首屏
+        const deviceBanner = document.getElementById('deviceEnableBanner');
+        if (deviceBanner) deviceBanner.classList.toggle('mn-banner-page-hidden', page !== 'dashboard');
         // 切页时收起窄屏"更多控制"面板，避免面板盖住新页面内容
         closeMobilePlayerMore();
 
@@ -322,23 +325,38 @@ async function refreshDashboardExtra() {
             catch (e) { return ''; }
         };
         if (healthEl) {
-            // R4-03: 不再用 fail_count<3 判绿；只认"最近 10 分钟实测成功"
-            const gwProbed = !!ne.last_probe_at || healthyCount > 0 || staleCount > 0;
+            // R4-03/R6-03: 只认"最近 10 分钟实测成功"；全部 stale（从未探测）用灰色"未验证"，
+            // 不能显示成红色"0/N 可用"；netease.enabled=false 直接显示"已停用"。
+            const neDisabled = ne.enabled === false;
+            const gwProbed = !!ne.last_probe_at || healthyCount > 0 || staleCount > 0 || failedCount > 0;
             const allFailed = totalGw > 0 && healthyCount === 0 && failedCount > 0;
-            const gwClass = !gwProbed ? 'text-muted' : (healthyCount > 0 ? 'text-success' : 'text-danger');
+            const allStale = totalGw > 0 && healthyCount === 0 && failedCount === 0;
             const probeAt = fmtProbe(ne.last_probe_at);
-            let gwText = !gwProbed ? '未验证'
-                : (healthyCount + '/' + totalGw + ' 可用'
-                   + (staleCount ? ' · ' + staleCount + ' 个未验证' : '')
-                   + (probeAt ? ' · 最近探测 ' + probeAt : ''));
-            if (allFailed) gwText = '0/' + totalGw + ' 不可用' + (probeAt ? ' · 最近探测 ' + probeAt : '');
-            const failExtra = (failedCount > 0 || staleCount > 0)
+            let gwClass = 'text-muted';
+            let gwText = '未验证';
+            if (neDisabled) {
+                gwText = '已停用';
+            } else if (allStale) {
+                gwText = '未验证 ' + totalGw + ' 个' + (probeAt ? ' · 最近探测 ' + probeAt : '');
+            } else if (!gwProbed) {
+                gwText = '未验证';
+            } else if (healthyCount > 0) {
+                gwClass = 'text-success';
+                gwText = healthyCount + '/' + totalGw + ' 可用'
+                    + (staleCount ? ' · ' + staleCount + ' 个未验证' : '')
+                    + (probeAt ? ' · 最近探测 ' + probeAt : '');
+            } else {
+                gwClass = 'text-danger';
+                gwText = (totalGw ? '0/' + totalGw + ' 不可用' : '未配置网关')
+                    + (probeAt ? ' · 最近探测 ' + probeAt : '');
+            }
+            const failExtra = (!allStale && (failedCount > 0 || staleCount > 0))
                 ? '<div class="small text-muted mt-1">' +
                   (failedCount > 0 ? '失败 ' + failedCount + ' 个' : '') +
                   (staleCount > 0 ? (failedCount ? '，' : '') + '未验证 ' + staleCount + ' 个' : '') +
                   (coolingCount ? '，冷却中 ' + coolingCount + ' 个' : '') + '</div>' : '';
             let actionTip = '';
-            if (allFailed) {
+            if (allFailed && !neDisabled) {
                 actionTip = '<div class="small text-warning mt-1">' +
                     (ne.cookie_set ? '网易云网关不可用，可稍后重试或改用酷我' : '未配置网易云 Cookie：请粘贴 MUSIC_U 或只使用酷我') +
                     '</div>';
@@ -1581,7 +1599,7 @@ async function playSong(index) {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({action: 'set', songs: songs}),
-            });
+            }).then(() => _reportLocalState({is_playing: true}));
             return;
         }
 
@@ -1938,8 +1956,11 @@ function updatePlayerUI(state) {
     // 播放模式图标由 updateModeIcon 在 fetchPlayerState 中无条件调用，此处不再重复设置
 
     // 音量
-    if (state.volume !== undefined) {
-        document.getElementById('playerVolume').value = state.volume;
+    // R6-07(优化): 本机播放时音量条的真相源是 audio.volume（后端只做回写）
+    let shownVolume = state.volume;
+    if (localPlaybackEnabled && localAudio) shownVolume = Math.round(localAudio.volume * 100);
+    if (shownVolume !== undefined) {
+        document.getElementById('playerVolume').value = shownVolume;
     }
     // 高亮当前播放歌曲
     highlightCurrentSong();
@@ -1969,6 +1990,19 @@ async function fetchPlayerState() {
         } else if (data.is_playing) {
             // 音箱独立播放（非 MusicNest 发起），但仍在播放
             updatePlayerUI(data);
+            document.getElementById('bottomPlayer').classList.remove('d-none');
+        } else if (localPlaybackEnabled && localAudio && !localAudio.paused) {
+            // R6-06: 本机播放中，后端状态可能还没回写完成，不要清封面/高亮
+            const song = currentSongObj || null;
+            updatePlayerUI({
+                song: song,
+                current_index: song ? song._idx : currentLibraryIdx,
+                playlist_length: (window._currentPlaylist || []).length,
+                is_playing: true,
+                duration: song ? (song.duration || 0) : currentDuration,
+                volume: Math.round(localAudio.volume * 100),
+                stale: false,
+            });
             document.getElementById('bottomPlayer').classList.remove('d-none');
         } else {
             // 没有正在播放的歌曲
@@ -2444,13 +2478,21 @@ function startSeekDrag(event) {
 // ===== 音量控制 =====
 let _volumeDebounceTimer = null;
 function playerSetVolume(vol) {
+    const value = Math.min(Math.max(parseInt(vol) || 0, 0), 100);
+    // R6-07(优化): 本机播放时音量直接作用在 audio.volume，并回写状态
+    if (localPlaybackEnabled && localAudio) {
+        localAudio.volume = value / 100;
+        localStorage.setItem('musicnest_localVolume', String(value));
+        _reportLocalState({volume: value});
+        return;
+    }
     if (_volumeDebounceTimer) clearTimeout(_volumeDebounceTimer);
     _volumeDebounceTimer = setTimeout(async () => {
         _volumeDebounceTimer = null;
         await api('/api/player/volume', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({volume: parseInt(vol)})
+            body: JSON.stringify({volume: value})
         });
     }, 200);
 }
@@ -2471,6 +2513,9 @@ let localPlaybackEnabled = localStorage.getItem('musicnest_localPlayback') === '
 function _ensureLocalAudio() {
     if (localAudio) return localAudio;
     localAudio = new Audio();
+    // R6-07(优化): 本机音量与播放器音量条联动，刷新后保持
+    const savedVol = parseInt(localStorage.getItem('musicnest_localVolume') || '100', 10);
+    localAudio.volume = Math.min(Math.max(isNaN(savedVol) ? 100 : savedVol, 0), 100) / 100;
     localAudio.addEventListener('timeupdate', () => {
         if (!localPlaybackEnabled) return;
         const dur = isFinite(localAudio.duration) ? localAudio.duration : currentDuration;
@@ -2487,6 +2532,24 @@ function _ensureLocalAudio() {
         showToast('本机播放失败（该格式浏览器不支持，可尝试下载 MP3）', 'danger');
     });
     return localAudio;
+}
+
+// R6-06: 本机播放状态回写后端（current_index/is_playing/volume），
+// 让 /api/player/state 轮询不再把封面与高亮清空，语音"什么歌"也能对上。
+function _reportLocalState(extra) {
+    if (!localPlaybackEnabled) return;
+    const payload = Object.assign({
+        is_playing: localAudio ? !localAudio.paused : true,
+    }, extra || {});
+    if (payload.song_index === undefined && currentLibraryIdx !== null && currentLibraryIdx !== undefined) {
+        payload.song_index = currentLibraryIdx;
+    }
+    if (payload.song_index === undefined && payload.volume === undefined) return;
+    api('/api/player/local-state', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+    }).catch(() => { /* 本机播放不依赖后端，失败忽略 */ });
 }
 
 function updateLocalPlayButton() {
@@ -2552,6 +2615,12 @@ async function toggleLocalPlayback() {
     updateLocalPlayButton();
     if (!localPlaybackEnabled) {
         if (localAudio) localAudio.pause();
+        // R6-06: 关闭本机播放时同步"暂停"状态（此时 _reportLocalState 已短路）
+        api('/api/player/local-state', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({is_playing: false}),
+        }).catch(() => {});
         showToast('已关闭本机播放');
         return;
     }
@@ -2562,6 +2631,7 @@ async function toggleLocalPlayback() {
         return;
     }
     _playLocalIndex(currentLibraryIdx, localPosition || 0);
+    _reportLocalState({is_playing: true});
 }
 
 async function _localMoveAfterServer(r, action) {
@@ -2606,6 +2676,7 @@ async function _localStep(dir) {
         stale: false,
     });
     _playLocalIndex(song._idx, 0);
+    _reportLocalState({song_index: song._idx, is_playing: true});
 }
 
 async function playerToggle() {
@@ -2614,10 +2685,12 @@ async function playerToggle() {
             localAudio.play().catch(() => {});
             document.getElementById('playerPlayIcon').className = 'bi bi-pause-fill';
             if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+            _reportLocalState({is_playing: true});
         } else {
             localAudio.pause();
             document.getElementById('playerPlayIcon').className = 'bi bi-play-fill';
             if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+            _reportLocalState({is_playing: false});
         }
         return;
     }
@@ -3614,12 +3687,20 @@ async function loadAlarms() {
     tb.innerHTML = alarms.map(a => {
         const daysText = (a.days && a.days.length > 0)
             ? a.days.map(d => dayNames[d] || d).join(' ') : '每天';
+        // R6-B1: 展示闹钟高级字段（歌单/音量/渐入/一次性日期）
+        const extras = [];
+        if (a.playlist_id) extras.push('指定歌单');
+        if (typeof a.volume === 'number') extras.push('音量 ' + a.volume);
+        if (a.fade_in) extras.push('渐入 ' + a.fade_in + 's');
+        if (a.date) extras.push(a.date);
+        const songText = (a.song_hint || (a.playlist_id ? '指定歌单' : '默认歌单'))
+            + (extras.length ? ' · ' + extras.join(' · ') : '');
         return `
         <tr>
             <td><code class="small">${escHtml(a.id)}</code></td>
             <td><strong>${String(a.hour).padStart(2, '0')}:${String(a.minute).padStart(2, '0')}</strong></td>
             <td><span class="badge bg-secondary">${escHtml(daysText)}</span></td>
-            <td><small class="text-muted">${escHtml(a.song_hint || '默认歌单')}</small></td>
+            <td><small class="text-muted">${escHtml(songText)}</small></td>
             <td>
                 <button class="btn btn-sm btn-outline-danger" data-alarm-id="${escAttr(a.id)}" onclick="MN.deleteAlarm(this.dataset.alarmId)" title="删除">
                     <i class="bi bi-trash"></i>
@@ -3644,7 +3725,28 @@ function showAddAlarm() {
     document.getElementById('alarmHour').value = 8;
     document.getElementById('alarmMinute').value = 0;
     document.getElementById('alarmSongHint').value = '';
+    // R6-B1: 高级字段复位并拉取歌单列表
+    const volEl = document.getElementById('alarmVolume');
+    if (volEl) volEl.value = '';
+    const fadeEl = document.getElementById('alarmFade');
+    if (fadeEl) fadeEl.value = 0;
+    const dateEl = document.getElementById('alarmDate');
+    if (dateEl) dateEl.value = '';
     setAlarmDays('none');
+    _loadAlarmPlaylistOptions();
+}
+
+// R6-B1: 闹钟可选歌单下拉（复用 /api/playlist）
+async function _loadAlarmPlaylistOptions() {
+    const sel = document.getElementById('alarmPlaylist');
+    if (!sel) return;
+    try {
+        const r = await api('/api/playlist');
+        const list = (r && r.code === 0 && Array.isArray(r.data)) ? r.data : [];
+        sel.innerHTML = '<option value="">默认歌单</option>' + list.map(p =>
+            '<option value="' + escAttr(p.id) + '">' + escHtml(p.name || p.id) + '</option>'
+        ).join('');
+    } catch (e) { /* 拉取失败保持"默认歌单" */ }
 }
 
 function hideAlarmEditor() {
@@ -3661,6 +3763,25 @@ async function createAlarm() {
 
     const days = Array.from(document.querySelectorAll('.alarm-day:checked')).map(b => parseInt(b.value));
     const body = { hour, minute, days, song_hint: songHint };
+
+    // R6-B1: 高级字段（空值表示用默认，避免把 undefined 传给后端触发类型校验）
+    const playlistEl = document.getElementById('alarmPlaylist');
+    if (playlistEl && playlistEl.value) body.playlist_id = playlistEl.value;
+    const volRaw = document.getElementById('alarmVolume') ? document.getElementById('alarmVolume').value.trim() : '';
+    if (volRaw !== '') {
+        const vol = parseInt(volRaw, 10);
+        if (isNaN(vol) || vol < 0 || vol > 100) { showToast('音量需为 0-100 的整数', 'danger'); return; }
+        body.volume = vol;
+    }
+    const fadeRaw = document.getElementById('alarmFade') ? document.getElementById('alarmFade').value.trim() : '';
+    if (fadeRaw !== '') {
+        const fade = parseInt(fadeRaw, 10);
+        if (isNaN(fade) || fade < 0 || fade > 300) { showToast('渐入需为 0-300 秒', 'danger'); return; }
+        body.fade_in = fade;
+    }
+    const dateEl = document.getElementById('alarmDate');
+    if (dateEl && dateEl.value) body.date = dateEl.value;
+
     const r = await api('/api/alarm', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -4206,7 +4327,9 @@ function _renderSearchErrors(errors) {
         const hard = (e.level || 'error') === 'error';
         const cls = hard ? 'text-danger' : 'text-muted';
         const icon = hard ? 'bi-wifi-off' : 'bi-search';
-        return `<div class="${cls}"><i class="bi ${icon}"></i> ${escHtml(e.reason || (e.source + ' 搜索失败'))}` +
+        // R6-07(优化): 失败原因最多两行，超出省略；完整内容放 title
+        const reason = e.reason || (e.source + ' 搜索失败');
+        return `<div class="${cls}" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;" title="${escAttr(reason)}"><i class="bi ${icon}"></i> ${escHtml(reason)}` +
             (hard && e.source && e.source !== 'kuwo' ? ' <button class="btn btn-sm btn-link p-0 small" onclick="MN.useOnlySource(\'kuwo\')">改用酷我</button>' : '') +
             '</div>';
     }).join('');
@@ -4332,8 +4455,14 @@ async function loadProviderCaps() {
             const caps = _providerCaps[opt.value];
             const base = opt.dataset.baseLabel || opt.textContent.replace(/（.*?）$/, '');
             opt.dataset.baseLabel = base;
-            opt.textContent = base + (caps && caps.needs_cookie ? '（需 Cookie）' : '');
+            // R6-08(优化): 设置页停用的音源在下拉里标注并禁用，避免选了也搜不到
+            const disabled = !!(caps && caps.enabled === false);
+            opt.disabled = disabled;
+            opt.textContent = base + (disabled ? '（已停用）' : (caps && caps.needs_cookie ? '（需 Cookie）' : ''));
         });
+        if (sel.options[sel.selectedIndex] && sel.options[sel.selectedIndex].disabled) {
+            sel.value = 'all';
+        }
     }
 }
 

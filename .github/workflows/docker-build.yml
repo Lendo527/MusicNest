@@ -33,6 +33,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install "fastapi>=0.110" "uvicorn[standard]>=0.29" httpx aiofiles pyyaml jinja2 pytest pytest-cov pyflakes
 
+      # R6-05: 封面提取用例依赖 ffmpeg/libmp3lame，缺依赖时用例会 pytest.fail
+      # （不再静默 skip），因此 CI 必须安装完整 ffmpeg。
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
       # R5-03: pyflakes 与 tee 组合在 pipefail 下会被"警告"当成失败，
       # 导致 test job 永远红、build 永不执行。这里先落盘再判断，
       # 只让 undefined name / syntax error 阻断，其余提示仅打印。
@@ -48,8 +55,8 @@ jobs:
       - name: "JS syntax check (A11: 单文件前端无构建链，用 node --check 兜底)"
         run: node --check app/static/js/app.js
 
-      - name: Pytest (A6 探针入库 / A11 覆盖率)
-        run: python -m pytest -q tests --cov=app --cov-report=term-missing:skip-covered
+      - name: Pytest (A6 探针入库 / A11 覆盖率 / R6-A12 覆盖率下限)
+        run: python -m pytest -q tests --cov=app --cov-report=term-missing:skip-covered --cov-fail-under=30
 
   build:
     runs-on: ubuntu-latest

@@ -685,6 +685,8 @@
         .mn-banner-warn { background: rgba(229,192,123,0.12); border: 1px solid rgba(229,192,123,0.45); color: var(--accent-yellow); }
         .mn-banner-info { background: rgba(97,175,239,0.12); border: 1px solid rgba(97,175,239,0.45); color: var(--accent); }
         .mn-banner .btn { flex: 0 0 auto; }
+        /* R6-02(优化): 设备启用横幅只在仪表盘展示，其他页不占首屏 */
+        #deviceEnableBanner.mn-banner-page-hidden { display: none !important; }
         /* 播放器布局（桌面）：左侧信息 / 中间进度与控制 / 右侧扩展控制 */
         .player-inner { display: flex; align-items: center; height: 64px; gap: 12px; padding: 0 16px; }
         .player-left { flex: 0 0 auto; min-width: 0; max-width: 32%; }
@@ -831,6 +833,91 @@
             .mn-search-table td img { width: 30px !important; height: 30px !important; }
             .mn-search-table .btn { font-size: 11px !important; padding: 2px 6px !important; }
             .mn-search-table .badge { font-size: 9px !important; }
+
+            /* R6-01(优化): 搜索结果改成 flex 紧凑卡（≤110px/条）——标题独占第二列，
+               歌手/音源/音质/操作并排一行，不再每个字段各占一行 */
+            table.mn-cards.mn-search-table tbody tr {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 2px 8px;
+                margin: 6px 8px;
+                padding: 8px 10px;
+                min-height: 80px;
+                max-height: 110px;
+            }
+            table.mn-cards.mn-search-table tbody td {
+                display: inline-flex;
+                align-items: center;
+                width: auto !important;
+                padding: 0 !important;
+                border: 0;
+                text-align: left;
+                white-space: nowrap;
+            }
+            table.mn-cards.mn-search-table tbody td::before { content: none; }
+            table.mn-cards.mn-search-table tbody td:nth-child(1) { order: 1; flex: 0 0 auto; }
+            table.mn-cards.mn-search-table tbody td:nth-child(2) {
+                order: 2;
+                flex: 1 1 calc(100% - 46px);
+                min-width: 0;
+                font-size: 14px;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            table.mn-cards.mn-search-table tbody td:nth-child(3) {
+                order: 3;
+                flex: 1 1 40%;
+                min-width: 0;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                font-size: 12px;
+                color: var(--text-secondary);
+            }
+            table.mn-cards.mn-search-table tbody td:nth-child(4) { display: none; }
+            table.mn-cards.mn-search-table tbody td:nth-child(5) { order: 4; font-size: 12px; }
+            table.mn-cards.mn-search-table tbody td:nth-child(6) { order: 5; }
+            table.mn-cards.mn-search-table tbody td:nth-child(7) { order: 6; margin-left: auto; }
+            table.mn-cards.mn-search-table tbody td[colspan] {
+                display: block;
+                width: 100% !important;
+                text-align: center;
+            }
+
+            /* R6-02(优化): 曲库首屏——统计卡压成一行 chip（统计 + 扫描按钮），
+               头部间距收紧，390px 宽一屏可多出 1~2 行歌曲 */
+            #page-music .music-head { margin-bottom: 8px !important; }
+            #page-music .music-pills { margin-top: 6px; }
+            #scanCard {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                padding: 6px 10px;
+                margin-bottom: 8px !important;
+            }
+            #scanCard .card-header {
+                padding: 0;
+                border: 0;
+                background: transparent;
+                flex: 0 0 auto;
+            }
+            #scanCard .card-header > span { display: none; }
+            #scanCard .card-header .btn { padding: 2px 8px; font-size: 12px; white-space: nowrap; }
+            #scanCard .card-body {
+                padding: 0;
+                flex: 1 1 auto;
+                min-width: 0;
+                overflow: hidden;
+            }
+            #scanStatus .d-flex {
+                flex-wrap: nowrap;
+                overflow-x: auto;
+                gap: 10px !important;
+                font-size: 12px;
+                white-space: nowrap;
+            }
+            #scanStatus .text-muted { flex-basis: auto; }
+            #scanStatus p { margin: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         }
         /* O8: 音质下拉固定宽度，避免被 table-layout:fixed 压成省略号 */
         .mn-fmt-select { width: 92px; min-width: 92px; }
@@ -1638,6 +1725,27 @@
                 <div class="mb-2">
                     <label class="form-label">歌曲搜索（可选）</label>
                     <input type="text" class="form-control form-control-dark" id="alarmSongHint" placeholder="输入歌曲名搜索，留空则播默认歌单">
+                </div>
+                <!-- R6-B1: 闹钟高级字段（歌单/音量/渐入/一次性日期） -->
+                <div class="row g-2 mb-2">
+                    <div class="col-6">
+                        <label class="form-label">播放歌单（可选）</label>
+                        <select class="form-select form-select-sm form-select-dark" id="alarmPlaylist">
+                            <option value="">默认歌单</option>
+                        </select>
+                    </div>
+                    <div class="col-3">
+                        <label class="form-label">音量</label>
+                        <input type="number" class="form-control form-control-dark" id="alarmVolume" min="0" max="100" placeholder="默认">
+                    </div>
+                    <div class="col-3">
+                        <label class="form-label">渐入(秒)</label>
+                        <input type="number" class="form-control form-control-dark" id="alarmFade" min="0" max="300" value="0">
+                    </div>
+                </div>
+                <div class="mb-2">
+                    <label class="form-label">一次性日期（可选，填写后只响一次）</label>
+                    <input type="date" class="form-control form-control-dark" id="alarmDate">
                 </div>
                 <button class="btn btn-accent btn-sm" onclick="MN.createAlarm()">
                     <i class="bi bi-check-lg"></i> 创建

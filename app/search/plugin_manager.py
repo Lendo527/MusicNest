@@ -67,21 +67,29 @@ class PluginManager:
             True 至少加载一个 provider，False 失败
         """
         try:
-            from app.search import register_provider
+            from app.search import BUILTIN_PROVIDER_NAMES, register_provider
             # 动态导入插件模块
             module_path = f"app.search.plugins.{plugin_name}"
             module = importlib.import_module(module_path)
 
-            # 查找模块中所有 SearchProvider 子类（一个插件可定义多个 Provider）
+            # R6-01: 只实例化插件模块自己定义的 Provider（避免 import 进来的基类/别名被重复实例化）
             loaded_any = False
             for attr_name in dir(module):
                 attr = getattr(module, attr_name)
                 if (isinstance(attr, type)
                         and issubclass(attr, SearchProvider)
-                        and attr is not SearchProvider):
+                        and attr is not SearchProvider
+                        and getattr(attr, "__module__", "") == module.__name__):
                     # 实例化 provider
                     try:
                         provider = attr()
+                        # R6-01: 插件不得占用内置音源名，否则内置 kuwo/netease 会被顶掉
+                        if provider.name in BUILTIN_PROVIDER_NAMES:
+                            logger.warning(
+                                "[Plugins] 插件 %s 使用内置音源名 %s，已忽略（请改用其他 name）",
+                                plugin_name, provider.name,
+                            )
+                            continue
                         self._providers[provider.name] = provider
                         self._provider_source[provider.name] = plugin_name
                         # R5-A1: 关键一步——写入全局注册中心

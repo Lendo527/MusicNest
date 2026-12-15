@@ -76,6 +76,13 @@ async def api_events(limit: int = 50, type: str = "", since: float = 0) -> dict:
     return {"code": 0, "data": get_recent(limit, event_type=(type or ""), since=since or 0)}
 
 
+@router.get("/api/events/status")
+async def api_events_status() -> dict:
+    """R6-C3: Webhook 投递可观测性（队列积压/最近投递/最近错误/丢弃数/订阅者数）"""
+    from app.events import get_status
+    return {"code": 0, "data": get_status()}
+
+
 @router.post("/api/events/test")
 async def api_events_test() -> dict:
     """R5-A8/C2: 主动发送一条测试事件，验证 webhook 配置与签名"""
@@ -132,8 +139,9 @@ async def api_sources_health() -> dict:
     healthy_count = sum(1 for g in gateways if g.get("healthy"))
     stale_count = sum(1 for g in gateways if g.get("state") == "stale")
     failed_count = sum(1 for g in gateways if g.get("state") == "failed")
+    # R6-03: 最近探测时间取 last_probe_at（仅未验证的网关只有它，取 last_ok/last_fail 会显示"未验证"）
     probe_times = [
-        g.get("last_ok_at") or g.get("last_fail_at") for g in gateways
+        g.get("last_probe_at") or g.get("last_ok_at") or g.get("last_fail_at") for g in gateways
     ]
     probe_times = [t for t in probe_times if t]
     return {
@@ -164,6 +172,7 @@ async def api_config_export() -> Response:
     """导出配置（凭据脱敏）"""
     redacted = _redact_config(config.get_all())
     redacted.pop("netease_cookie_set", None)
+    redacted.pop("webhook_secret_set", None)
     body = yaml.safe_dump(redacted, allow_unicode=True, default_flow_style=False)
     return Response(
         content=body, media_type="application/x-yaml",
@@ -186,6 +195,11 @@ async def api_config_import(body: dict) -> dict:
     updates = {}
     for key, value in loaded.items():
         if key in _CONFIG_WRITE_BLOCKED_KEYS or key in _CONFIG_IGNORED_KEYS or key == "netease_cookie_set":
+            continue
+        if key == "webhook_secret" and (
+            not str(value or "").strip() or str(value).strip() == _COOKIE_SENTINEL
+        ):
+            # R6-02: 导出的脱敏文件里 webhook_secret 为空 → 不覆盖现有密钥
             continue
         if key not in DEFAULT_CONFIG:
             continue
@@ -644,6 +658,15 @@ async def api_config(body: dict) -> dict:
             updates["download"]["flac_priority"] = bool(legacy_flac)
 
     updates.pop("version", None)
+    # R6-02: GET 派生字段（*_set）只读，回传时不写入配置文件
+    updates.pop("webhook_secret_set", None)
+    updates.pop("netease_cookie_set", None)
+
+    # R6-02: webhook_secret 空值/哨兵视为"不修改"，避免前端回传脱敏配置时清空密钥
+    if "webhook_secret" in updates:
+        secret_val = str(updates.get("webhook_secret") or "").strip()
+        if not secret_val or secret_val == _COOKIE_SENTINEL:
+            updates.pop("webhook_secret", None)
 
     # S-3：先完成全部校验，再落盘（避免"500 但配置已改"的半生效状态）
     _validate_config_updates(updates)

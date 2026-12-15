@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter
 import asyncio
+import re
 import time
 import uuid
 
@@ -98,8 +99,18 @@ def clear_search_cache() -> None:
     _SEARCH_CACHE.clear()
 
 
+def _sanitize_reason_detail(detail: str, limit: int = 40) -> str:
+    """R6-07(优化): 失败原因只保留可读短文本（去掉 URL/换行，避免把内部地址抛到前端）"""
+    text = re.sub(r"https?://\S+", "网关地址", str(detail or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return text
+
+
 def _search_error_reason(name: str, detail: str = "") -> str:
     """R4-01/R5-02(优化): 把音源失败翻译成可操作原因（区分"音源坏了"与"没这首歌"）"""
+    detail = _sanitize_reason_detail(detail)
     if name == "netease":
         cookie = (config.get("netease", {}) or {}).get("cookie", "")
         try:
@@ -121,6 +132,16 @@ def _search_error_reason(name: str, detail: str = "") -> str:
     if name == "kuwo":
         return "酷我接口请求超时或不可用" + (f"（{detail}）" if detail else "")
     return f"{name} 搜索失败" + (f"（{detail}）" if detail else "")
+
+
+def _provider_enabled(name: str) -> bool:
+    """R6-08(优化): 音源启停开关真正生效（网易云有 enabled 配置，酷我/插件默认启用）"""
+    try:
+        if name == "netease":
+            return bool((config.get("netease", {}) or {}).get("enabled", True))
+    except Exception:
+        return True
+    return True
 
 
 @router.get("/api/search/online")
@@ -146,13 +167,31 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
     providers = get_all_providers()
 
     # 兼容前端历史参数：source=all/kuwo/netease，也可能是插件名
-    targets = list(providers.keys()) if source in ("", "all") else [source]
+    # R6-08: 聚合搜索跳过已停用音源；显式指定停用音源时给出明确原因
+    if source in ("", "all"):
+        targets = [n for n in providers.keys() if _provider_enabled(n)]
+        if not targets:
+            return {
+                "code": 1,
+                "msg": "所有在线音源均已停用（请在设置页启用网易云，或使用酷我）",
+                "data": [],
+                "errors": [{"source": "", "reason": "所有在线音源均已停用", "level": "error"}],
+            }
+    else:
+        targets = [source]
     unknown = [s for s in targets if s not in providers]
     if unknown and source not in ("", "all"):
         return {
             "code": 1,
             "msg": f"不支持的音源: {source}（可用: {', '.join(providers.keys())}）",
             "data": [],
+        }
+    if source not in ("", "all") and not _provider_enabled(source):
+        return {
+            "code": 1,
+            "msg": f"音源 {source} 已在设置中停用",
+            "data": [],
+            "errors": [{"source": source, "reason": f"{source} 已停用（设置页可重新启用）", "level": "error"}],
         }
     cookie = (config.get("netease", {}) or {}).get("cookie", "")
 
@@ -184,7 +223,7 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
             logger.warning(f"[Search] {name} 不可用: {e.reason}")
             return name, [], _search_error_reason(name, e.reason)
         except Exception as e:
-            err = f"{name} 搜索失败: {e}"
+            err = f"{name} 搜索失败: {_sanitize_reason_detail(e)}"
             logger.warning(f"[Search] {name} 搜索异常: {e}")
             return name, [], err
 
@@ -230,7 +269,7 @@ async def api_search_providers() -> dict:
     out = []
     for name, provider in get_all_providers().items():
         caps = getattr(provider, "capabilities", {}) or {}
-        out.append({"name": name, **caps})
+        out.append({"name": name, **caps, "enabled": _provider_enabled(name)})
     return {"code": 0, "data": out}
 
 
@@ -351,7 +390,15 @@ async def api_download_album(body: dict) -> dict:
         if not album_name:
             album_name = detail.get("name", "") if isinstance(detail, dict) else ""
     else:
-        return {"code": 1, "msg": f"暂不支持该音源的专辑下载: {source}"}
+        # R6-A3: 插件音源整张专辑走 Provider.get_album_detail（能力表 album 默认 True）
+        from app.search import get_provider
+        provider = get_provider(source)
+        if provider is None:
+            return {"code": 1, "msg": f"不支持的音源: {source}"}
+        detail = await provider.get_album_detail(album_id)
+        tracks = detail.get("tracks", []) if isinstance(detail, dict) else []
+        if not album_name and isinstance(detail, dict):
+            album_name = detail.get("name", "")
 
     if not tracks:
         return {"code": 1, "msg": "未获取到专辑歌曲"}
@@ -461,6 +508,24 @@ async def api_playlist_sync_list() -> dict:
     return {"code": 0, "data": result}
 
 
+async def _provider_playlist_tracks(source: str, pl_id: str) -> tuple[list, str]:
+    """R6-A3: 统一歌单曲目入口（内置网易云保持原实现，插件音源走 Provider 扩展接口）
+
+    返回 (tracks, error_msg)；error_msg 非空表示该音源不可用。
+    """
+    if source == "netease":
+        cookie = (config.get("netease", {}) or {}).get("cookie", "")
+        return await netease_get_playlist_tracks(pl_id, cookie=cookie), ""
+    from app.search import get_provider
+    provider = get_provider(source)
+    if provider is None:
+        return [], f"未注册的音源: {source}"
+    caps = getattr(provider, "capabilities", {}) or {}
+    if not caps.get("playlist"):
+        return [], f"音源 {source} 不支持歌单同步"
+    return await provider.playlist_tracks(pl_id, cookie=""), ""
+
+
 @router.post("/api/playlist-sync")
 async def api_playlist_sync_add(body: dict) -> dict:
     """添加歌单监听"""
@@ -504,7 +569,19 @@ async def api_playlist_sync_add(body: dict) -> dict:
                 "track_count": len(tracks),
             }
         else:
-            return {"code": 1, "msg": "暂不支持该音源的歌单"}
+            # R6-A3: 插件音源歌单走 Provider.playlist_tracks（能力表门控）
+            tracks, err = await _provider_playlist_tracks(source, pl_id)
+            if err:
+                return {"code": 1, "msg": err}
+            if not tracks:
+                return {"code": 1, "msg": "验证失败，请检查歌单ID是否正确"}
+            playlist_info = {
+                "source": source,
+                "id": pl_id,
+                "name": body.get("name", f"{source}歌单-{pl_id}"),
+                "enabled": True,
+                "track_count": len(tracks),
+            }
 
         # 保存到配置
         playlists = config.get("playlist_sync", [])
@@ -546,11 +623,9 @@ async def api_playlist_sync_refresh(source: str, pl_id: str) -> dict:
     pl = playlists[idx]
     pl_name = pl.get("name", "")
 
-    if source == "netease":
-        cookie = config.get("netease", {}).get("cookie", "")
-        tracks = await netease_get_playlist_tracks(pl_id, cookie=cookie)
-    else:
-        return {"code": 1, "msg": "暂不支持该音源"}
+    tracks, err = await _provider_playlist_tracks(source, pl_id)
+    if err:
+        return {"code": 1, "msg": err}
 
     synced = await get_synced_ids(source, pl_id)
     new_tracks = [t for t in tracks if t.id not in synced]

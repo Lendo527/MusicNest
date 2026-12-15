@@ -16,6 +16,19 @@ logger = logging.getLogger("musicnest.lyrics")
 
 # LRC 时间标签正则：[mm:ss.xx] 或 [mm:ss.xxx]
 _LRC_TIME_RE = re.compile(r"\[(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+# R6-03(优化): 酷我 songinfoandlrc 的 time 是纯秒数（"0.0"），写成 [0.0] 时
+# 上面的正则解析不了，导致整首歌词被当成无时间标签丢弃。
+_PLAIN_SEC_RE = re.compile(r"\[\s*(\d+(?:\.\d+)?)\s*\]")
+
+
+def format_lrc_timestamp(seconds) -> str:
+    """把秒数格式化为标准 LRC 时间标签 [mm:ss.xx]（R6-03 归一化）"""
+    try:
+        sec = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        return "[00:00.00]"
+    minutes = int(sec // 60)
+    return f"[{minutes:02d}:{sec - minutes * 60:05.2f}]"
 
 
 def parse_lrc(lrc_text: str) -> list[tuple[float, str]]:
@@ -39,17 +52,24 @@ def parse_lrc(lrc_text: str) -> list[tuple[float, str]]:
         pos = 0
         while True:
             m = _LRC_TIME_RE.match(stripped, pos)
-            if not m:
-                break
-            mm = int(m.group(1))
-            ss = int(m.group(2))
-            ms_str = m.group(3) or "0"
-            # 补齐到 3 位毫秒
-            ms_str = ms_str.ljust(3, "0")
-            ms = int(ms_str)
-            time_sec = mm * 60 + ss + ms / 1000.0
-            times.append(time_sec)
-            pos = m.end()
+            if m:
+                mm = int(m.group(1))
+                ss = int(m.group(2))
+                ms_str = m.group(3) or "0"
+                # 补齐到 3 位毫秒
+                ms_str = ms_str.ljust(3, "0")
+                ms = int(ms_str)
+                time_sec = mm * 60 + ss + ms / 1000.0
+                times.append(time_sec)
+                pos = m.end()
+                continue
+            # R6-03: 兼容纯秒数标签 [12.3] / [123.45]
+            m2 = _PLAIN_SEC_RE.match(stripped, pos)
+            if m2:
+                times.append(float(m2.group(1)))
+                pos = m2.end()
+                continue
+            break
 
         if not times:
             # 无时间标签的行跳过（可能是 ID 标签如 [ti:xxx] [ar:xxx]）

@@ -636,7 +636,15 @@ async def api_music_preview_resolve(source: str = "", music_id: str = "", qualit
             if url:
                 return {"code": 0, "data": {"url": url, "format": "mp3", "bitrate": br // 1000}}
             return {"code": 1, "msg": "未获取到试听地址（可能需要配置 Cookie）"}
-        return {"code": 1, "msg": f"不支持的音源: {source}"}
+        # R6-A3: 插件音源走 Provider.get_download_url（内置 kuwo/netease 保留各自的多格式挑选）
+        from app.search import get_provider
+        provider = get_provider(source)
+        if provider is None:
+            return {"code": 1, "msg": f"不支持的音源: {source}"}
+        url = await provider.get_download_url(pure_id, quality=quality)
+        if url:
+            return {"code": 0, "data": {"url": url, "format": "mp3" if quality != "flac" else "flac"}}
+        return {"code": 1, "msg": "未获取到试听地址（该音源可能不支持试听）"}
     except Exception as e:
         logger.warning(f"[Preview] 解析试听地址失败: {e}")
         return {"code": 1, "msg": f"解析失败: {e}"}

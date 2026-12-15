@@ -2593,8 +2593,10 @@ async def lifespan(app: FastAPI):
     # 初始化语音引擎
     _init_voice_engine()
 
-    # R5-A1: 启动期加载插件音源（注册进 app.search 注册中心；失败降级为内置两源）
+    # R5-A1/R6-01: 先注册内置音源，再加载插件（插件同名覆盖会被注册中心拒绝）
     try:
+        from app.search import get_all_providers
+        await asyncio.to_thread(get_all_providers)
         from app.search.plugin_manager import ensure_plugins_loaded
         await asyncio.to_thread(ensure_plugins_loaded)
     except Exception as e:
@@ -3859,6 +3861,8 @@ def _parse_player_info(raw: dict) -> dict:
 _REDACTED_CONFIG_KEYS = (
     "miot_token", "miot_ssecurity", "miot_pass_token",
     "_auth_lp_url", "_auth_device_id", "netease_cookie",
+    # R6-02: webhook 签名密钥可伪造事件来源，不能通过 GET /api/config 明文返回
+    "webhook_secret",
 )
 
 
@@ -3873,7 +3877,7 @@ _CONFIG_WRITE_BLOCKED_KEYS = (
 
 # 允许 POST 但实际忽略的键（GET 返回体原样回传时用于对齐契约，M-10）
 # N-3: netease_cookie_set 是 GET 派生字段，POST 侧必须与 version 同等忽略
-_CONFIG_IGNORED_KEYS = ("version", "netease_cookie", "netease_cookie_set", "_device_autoselect_done", "_device_autoselect_user_id")
+_CONFIG_IGNORED_KEYS = ("version", "netease_cookie", "netease_cookie_set", "webhook_secret_set", "_device_autoselect_done", "_device_autoselect_user_id")
 
 
 # Cookie 脱敏哨兵：GET 不回显明文，POST 收到哨兵/空值视为"不修改"
@@ -3914,6 +3918,8 @@ def _redact_config(data: dict) -> dict:
         cookie_set = bool(netease.get("cookie"))
         out["netease"] = {**netease, "cookie": ""}
     out["netease_cookie_set"] = cookie_set
+    # R6-02: webhook 密钥同样只回传"是否已配置"，前端据此显示占位符
+    out["webhook_secret_set"] = bool(data.get("webhook_secret"))
     return out
 
 

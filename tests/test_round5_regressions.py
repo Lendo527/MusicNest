@@ -32,9 +32,12 @@ def run(coro):
 # ===== P0: 封面缓存 =====
 
 def test_cover_extract_uses_jpg_extension_and_succeeds(tmp_path, monkeypatch):
-    """R5-01: 临时文件必须是 .jpg（ffmpeg 靠扩展名/muxer 推断容器）"""
+    """R5-01: 临时文件必须是 .jpg（ffmpeg 靠扩展名/muxer 推断容器）
+
+    R6-05: 缺 ffmpeg 不再静默 skip（否则等于没有护栏），CI 已安装 ffmpeg。
+    """
     if not shutil.which("ffmpeg"):
-        pytest.skip("ffmpeg 未安装")
+        pytest.fail("缺少 ffmpeg，无法验证封面提取（CI 需安装 ffmpeg）")
     src = tmp_path / "cover.mp3"
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
@@ -44,7 +47,7 @@ def test_cover_extract_uses_jpg_extension_and_succeeds(tmp_path, monkeypatch):
         "-id3v2_version", "3", "-frames:v", "1", str(src),
     ]
     if subprocess.run(cmd, capture_output=True).returncode != 0:
-        pytest.skip("当前 ffmpeg 缺少 libmp3lame，跳过封面提取用例")
+        pytest.fail("当前 ffmpeg 缺少 libmp3lame，无法验证封面提取（CI 需安装完整 ffmpeg）")
 
     cache_dir = tmp_path / "cover_cache"
     monkeypatch.setattr(core, "_COVER_CACHE_DIR", cache_dir)
@@ -83,12 +86,16 @@ def test_purge_legacy_cover_markers(tmp_path):
 # ===== P1: 压制块内不能下发 play =====
 
 def test_no_play_call_inside_suppress_block():
-    """R5-02: `_play_on_device` 不得出现在 `async with _suppress_native(...)` 块内
+    """R5-02/R6-05: 压制块内不得在 stop 之前下发 play
 
-    __aexit__ 会再发一批 stop；如果 play 在块内，最后一批 stop 会把刚起播的
-    闹钟/切歌停掉。用 AST 直接守住这个结构，避免以后又被写回去。
+    `async with _suppress_native(...)` 的 __aexit__ 会再发一批 stop；
+    如果 play 在块内且早于 stop，最后一批 stop 会把刚起播的闹钟/切歌停掉。
+    护栏覆盖 _play_on_device / _play_song_list_on_device / _play_with_verify /
+    _play_online_song（后者传 suppress= 时由它自己负责 stop→play 顺序）。
     """
     tree = ast.parse((ROOT / "app" / "core.py").read_text(encoding="utf-8"))
+    play_names = ("_play_on_device", "_play_song_list_on_device",
+                  "_play_with_verify", "_play_online_song")
     offenders = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.AsyncWith):
@@ -105,12 +112,17 @@ def test_no_play_call_inside_suppress_block():
         for child in ast.walk(node):
             if isinstance(child, ast.Call):
                 name = getattr(child.func, "id", "")
-                if name in ("_play_on_device", "_play_song_list_on_device"):
+                if name in play_names:
+                    # _play_online_song 传了 suppress= 时自身会在 play 前 stop
+                    if name == "_play_online_song" and any(
+                        kw.arg == "suppress" for kw in child.keywords
+                    ):
+                        continue
                     play_lines.append(getattr(child, "lineno", 0))
-                # _play_online_song 内部会先 stop 再 play，不在本护栏范围
-            if isinstance(child, ast.Attribute) and child.attr == "stop":
-                parent_call = getattr(child, "lineno", 0)
-                stop_lines.append(parent_call)
+            # R6-05: 只认压制器自身的 stop（其它对象的 .stop 不算数）
+            if (isinstance(child, ast.Attribute) and child.attr == "stop"
+                    and getattr(child.value, "id", "") == "suppressor"):
+                stop_lines.append(getattr(child, "lineno", 0))
         for line in play_lines:
             # play 之前必须已经显式 stop 过（__aexit__ 的 stop 是幂等的）
             if not stop_lines or min(stop_lines) > line:
@@ -180,7 +192,7 @@ def test_move_next_ignores_current_song():
 
 
 def test_player_state_window_is_slim_and_small():
-    """R5-14: 60 首窗口只保留必需字段，序列化后应 <20KB"""
+    """R5-14/R6-04: API 默认窗口 60 首、只保留必需字段，序列化后应 <20KB"""
     import json
     backup = (list(core.play_state.playlist), core.play_state.current_index)
     try:
@@ -194,11 +206,15 @@ def test_player_state_window_is_slim_and_small():
             for i in range(500)
         ]
         core.play_state.current_index = 200
-        state = core.play_state.get_state_dict()
+        # R6-04/R6-13: 不传参数时必须走默认 60 首窗口（不再默认 200）
+        state = run(player_router.api_player_state())["data"]
         assert len(state["playlist"]) == 60
         assert state["playlist_offset"] > 0
         assert all("extra_field_should_be_dropped" not in s for s in state["playlist"])
         assert len(json.dumps(state, ensure_ascii=False).encode()) < 20 * 1024
+        # 显式要求 200 首时仍能拿到 200 首（向后兼容）
+        big = run(player_router.api_player_state(200))["data"]
+        assert len(big["playlist"]) == 200
     finally:
         core.play_state.playlist, core.play_state.current_index = backup
 
@@ -459,11 +475,17 @@ def test_provider_extension_interface():
 
 # ===== R5-A1: 插件文件 → 注册中心 → 能力表/搜索 → 配置停用 =====
 
-def test_plugin_provider_end_to_end(monkeypatch):
+def test_plugin_provider_end_to_end(tmp_path, monkeypatch):
+    """R5-A1/R6-05: 插件文件 → 注册中心 → 能力表/搜索 → 配置停用
+
+    R6-05 #2: 插件文件写在 tmp_path 并通过扩展包 __path__ 注入，
+    不再往仓库里写文件（避免污染工作区与用例顺序依赖）。
+    """
     import app.search as search_mod
+    import app.search.plugins as plugins_pkg
     from app.search import plugin_manager as pm_mod
 
-    plugin_file = ROOT / "app" / "search" / "plugins" / "unit_fake_provider.py"
+    plugin_file = tmp_path / "unit_fake_provider.py"
     plugin_file.write_text(
         "from app.search.base import SearchProvider, SearchResult\n\n"
         "class UnitFakeProvider(SearchProvider):\n"
@@ -479,11 +501,9 @@ def test_plugin_provider_end_to_end(monkeypatch):
         "    async def get_album_detail(self, album_id):\n"
         "        return {}\n"
     )
-    global_pm = pm_mod.plugin_manager
-    monkeypatch.setattr(global_pm, "_available", None)  # 清发现缓存，让新文件可见
-    monkeypatch.setattr(global_pm, "_loaded", set())
+    monkeypatch.setattr(plugins_pkg, "__path__", [str(tmp_path)] + list(plugins_pkg.__path__))
     try:
-        pm = pm_mod.PluginManager()
+        pm = pm_mod.PluginManager(plugins_dir=str(tmp_path))
         pm.load_all(["unit_fake_provider"])
         assert search_mod._PROVIDERS["fakeunit"].name == "fakeunit"
 
@@ -499,10 +519,7 @@ def test_plugin_provider_end_to_end(monkeypatch):
         names = [p["name"] for p in run(download_router.api_search_providers())["data"]]
         assert "fakeunit" not in names
     finally:
-        plugin_file.unlink(missing_ok=True)
         search_mod._PROVIDERS.pop("fakeunit", None)
-        global_pm._available = None
-        global_pm._loaded = set()
 
 
 def test_plugin_lyrics_is_used_by_worker(monkeypatch):

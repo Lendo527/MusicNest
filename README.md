@@ -293,7 +293,8 @@ online_lyrics_enabled: false         # 无 .lrc 时在线取歌词（默认关�
 # 事件 Webhook（A9/C2，可选）
 webhook_enabled: false
 webhook_url: ""                      # 仅 http/https，禁止 link-local/云元数据/loopback
-webhook_secret: ""                   # 配置后附带 X-MusicNest-Signature: sha256=<hmac>
+webhook_secret: ""                   # 配置后附带 X-MusicNest-Signature: sha256=<hmac>；
+                                     # GET /api/config 与导出只回传 webhook_secret_set 标志
 webhook_events: []                   # 事件白名单（空=全部）；如 play/download_start/device_offline/test
 webhook_allow_loopback: false        # 默认拒绝 127.0.0.1/::1，确有本机接收端才打开
 
@@ -712,6 +713,96 @@ Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secre
 6. 开启本机播放 → 关闭/离线音箱也能播放与切歌。
 
 > ⚠️ 全站仍无鉴权，仅限内网单用户使用，请勿将 58092 端口映射到公网。
+
+---
+
+## 🔧 第六轮汇总修复（2026-12-15，v0.0.95）
+
+第六轮（末轮）合并缺陷报告 13 条、优化报告 15 条与可拓展报告"本轮建议 5 条"。
+只做个人内网自用边界内的修复，不引入多用户/鉴权/公网暴露。
+
+### 缺陷修复（R6-01 ~ R6-05 必改项）
+
+- **R6-01 内置音源初始化 + 同名覆盖护栏**（同时对应可拓展 A1）：
+  - `app/search/__init__.py` 引入 `BUILTIN_PROVIDER_NAMES` 与内置实例身份表，
+    `_ensure_init()` 由"注册表为空才初始化"改为"缺谁补谁"，插件先加载也不会丢内置两源；
+    `get_provider()` 也会触发初始化（旧实现不初始化，插件路径下会拿不到内置源）。
+  - `register_provider()` 用实例身份拒绝"插件用 `name="kuwo"` 覆盖内置实现"，
+    `unregister_provider()` 只按实例身份保护内置名。
+  - `PluginManager.load_plugin()` 只实例化**插件模块自身定义**的 Provider（避免 import
+    进来的基类被重复实例化），并显式拒绝内置同名音源（不注册、不写 `_providers`）。
+  - 启动顺序改为"先注册内置 → 再加载插件"，配置启停（`apply_enabled`）不会误删内置源。
+- **R6-02 `webhook_secret` 脱敏**：加入 `_REDACTED_CONFIG_KEYS`，`GET /api/config` 只返回
+  `webhook_secret_set`；`POST /api/config` 与 `/api/config/import` 收到空值/`******`
+  视为"不修改"；导出文件不含派生标志，避免脱敏配置回传时把签名密钥清空。
+- **R6-03 健康度全 stale 展示**：网关"从未探测"（全部 stale）时前端显示灰色
+  `未验证 N 个`，不再误报红色 `0/N 可用`；`netease.enabled=false` 显示"已停用"；
+  后端 `last_probe_at` 改取网关 `last_probe_at`（只看 `last_ok/last_fail` 会一直是空）。
+- **R6-04/R6-13 状态接口默认窗口 60**：`GET /api/player/state` 未传参时与
+  `PlayState.get_state_dict()` 对齐为 60 首（旧实现默认 200，2 万首队列轮询体量翻 3 倍）；
+  显式 `?playlist_limit=200` 仍返回 200 首。
+- **R6-05 测试护栏**：
+  - AST 压制护栏扩展到 `_play_with_verify` / `_play_online_song` / `_play_song_list_on_device`，
+    且 stop 只认 `suppressor.stop`（其它对象的 `.stop` 不再"放行"）；
+  - 插件端到端用例改用 `tmp_path` + 独立 `PluginManager`，不再往仓库写插件文件；
+  - 封面用例缺 ffmpeg/libmp3lame 由 `skip` 改为 `pytest.fail`，CI 增加 ffmpeg 安装步骤。
+- **R6-06 本机播放状态回写**：新增 `POST /api/player/local-state`，前端本机播放/切歌/暂停时
+  上报 `song_index/is_playing/volume`，后端按 `_idx`/`filepath` 定位并回写
+  `current_index/is_playing/duration/volume`；轮询不再把封面与高亮清空。
+- R6-07 ~ R6-13（需要真机/大改的项）按报告结论本轮不做，保持现状并在下一版单独立项。
+
+### 体验优化（P1 4 条 + 顺手项）
+
+- **移动端搜索结果紧凑（≤110px/条）**：`mn-search-table` 在 ≤576px 改为 flex 紧凑卡：
+  封面 30px + 标题一行，歌手/音源/音质/操作并排第二行，不再每个字段各占一行。
+- **曲库首屏**：设备启用横幅只在仪表盘显示；移动端扫描统计卡压成一行 chip
+  （统计 + 扫描按钮），头部间距收紧，390px 宽一屏多出 1~2 行歌曲。
+- **酷我歌词 `[0.0]` 归一化**：新增 `format_lrc_timestamp()`，酷我 H5 接口的纯秒数
+  统一写成 `[mm:ss.xx]`；`parse_lrc()` 也兼容纯秒数标签（旧实况下整首歌词会被丢弃）。
+  下载器回退路径同步修改。
+- **本机播放音量**：音量条在本机播放时直接写 `audio.volume`（并持久化
+  `musicnest_localVolume`），同时回写后端状态；刷新/重开浏览器音量不丢。
+- 顺手项：搜索失败原因脱敏（去 URL/换行，≤40 字，前端最多两行 + title）；
+  `netease.enabled=false` 时聚合搜索跳过该源、显式请求给出"已停用"、能力表返回
+  `enabled` 供下拉标注"已停用"并禁用；Webhook 投递可观测性见下。
+
+### 可拓展（本轮 5 条 + 第二迭代评估）
+
+- **A1 内置 Provider 初始化 + 同名护栏**：见 R6-01。
+- **A2 语音执行层 FakeMiot 测试**：新增 `tests/test_voice_exec.py`（8 条：next/previous/
+  stop/set_volume 绝对与 +10/查询当前歌/睡眠定时/未知指令类型兜底）。
+- **A3 Provider 调用点迁移（前 5 组）**：下载 worker（插件源走
+  `get_download_url`）、歌单同步 worker、歌单添加/手动刷新、整张专辑下载、
+  试听解析（未知音源走 `get_download_url`）统一走 Provider 扩展接口；
+  内置 kuwo/netease 保留原有音质降级逻辑，避免行为回退。
+- **B1 闹钟高级字段前端**：新增歌单下拉（`/api/playlist`）、音量、渐入秒数、
+  一次性日期输入，列表展示高级字段；后端校验（0-100/0-300/YYYY-MM-DD/歌单存在）此前已就绪。
+- **A4 配置键一致性测试**：AST 扫描 `config.get("...")` 字面量，必须存在于
+  `DEFAULT_CONFIG`（历史/派生键白名单外）；并校验 `GET /api/config` 的派生字段
+  可原样 POST 回去。
+- **第二迭代（评估后落地/未做）**：
+  - 落地：A12（CI 增加 `--cov-fail-under=30` 与关键路由契约用例）、
+    C3（`app/events.py` 记录 `queued/delivered/failed/dropped/last_error/last_delivery_at`，
+    新增 `GET /api/events/status`）。
+  - 未做：A5（`load_all()` 已是幂等 + `_loaded` 缓存，移除会破坏设置页即时启停，不改）、
+    C1（前端 EventSource 实时事件：现有 5s 轮询 + SSE 接口并存，改造收益低且需真机联调）、
+    B2（静音淡出/duck 仲裁：需要真机验证音量曲线与 TTS 抢占，避免把闹钟淡出做成哑音）。
+
+### 本轮手工验证步骤
+
+1. `pytest -q tests`（114 passed）、`pyflakes app tests`（0 行）、
+   `node --check app/static/js/app.js`。
+2. 启动服务后冒烟：`GET /api/status`、`GET /api/player/state`（默认 60 首）、
+   `GET /api/search/providers`（含 `enabled`）、`GET /api/config`（`webhook_secret` 为空、
+   有 `webhook_secret_set`）、`GET /api/sources/health`、`GET /api/events/status`。
+3. 插件场景：插件目录放一个 `name="kuwo"` 的插件 → 日志出现"拒绝覆盖内置音源"，
+   `/api/search/providers` 仍只有内置 kuwo/netease；插件用自有 name 时可搜索/下载/歌单同步。
+4. 设置页保存空 `webhook_secret` → 原密钥仍在（`/api/events/test` 仍带签名）。
+5. 手机宽度（≤576px）：在线搜索结果单条 ≤110px、曲库一屏 ≥7 首；扫描卡只占一行。
+6. 开启本机播放 → 音量条生效且刷新后保持；暂停/切歌后状态页封面与高亮不被清空。
+7. 酷我歌曲下载后 `.lrc` 首行为 `[00:00.00]`，播放页歌词能滚动。
+
+> 说明：本版仍无鉴权，仅限内网单用户使用；所有新增接口不改变该安全边界。
 
 ---
 

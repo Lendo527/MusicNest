@@ -7,6 +7,30 @@ app/main.py 和 build_oci.py 也从本文件读取；
 每次发版只需修改本文件的 __version__ 和下方版本历史注释。
 
 版本历史：
+  0.0.95 - 第六轮（末轮）汇总修复(缺陷13+优化15+可拓展5):
+           缺陷:
+             R6-01 search: 内置 Provider 缺谁补谁(get_provider 也初始化);
+                    BUILTIN_PROVIDER_NAMES + 实例身份护栏, 插件同名覆盖被拒;
+                    load_plugin 只实例化插件自身类, 启动先内置后插件;
+             R6-02 config: webhook_secret 脱敏 + webhook_secret_set,
+                    空值/哨兵不覆盖, 导出不含派生字段;
+             R6-03 health: 全 stale 显示"未验证 N 个"不再假红, 停用显示"已停用";
+                    last_probe_at 取网关 last_probe_at;
+             R6-04/R6-13 player/state 默认窗口 200 → 60(与状态机对齐);
+             R6-05 tests: AST 护栏扩到 4 个 play 入口且只认 suppressor.stop;
+                    插件用例改 tmp_path; 封面用例缺 ffmpeg 改 fail + CI 装 ffmpeg;
+             R6-06 player: 新增 POST /api/player/local-state(本机播放状态回写);
+           优化:
+             移动端搜索结果 flex 紧凑卡(≤110px/条); 曲库首屏(横幅只在仪表盘 +
+                    扫描卡一行 chip); 酷我歌词 [0.0] → [mm:ss.xx] 归一化
+                    (parse_lrc 兼容纯秒数); 本机播放音量接 audio.volume 并回写;
+                    搜索失败原因脱敏; netease.enabled 真正生效(聚合跳过/下拉禁用);
+           可拓展:
+             A1 内置 Provider 初始化+同名护栏; A2 tests/test_voice_exec.py 8 条;
+             A3 下载/歌单/专辑/试听调用点迁移 Provider 扩展接口;
+             B1 闹钟高级字段前端(歌单/音量/渐入/一次性日期);
+             A4 配置键一致性 + 路由契约 + 覆盖率下限 30%;
+             C3 Webhook 投递统计 + GET /api/events/status;
   0.0.94 - 第五轮汇总修复(缺陷21+优化17+可拓展13):
            缺陷:
              cover: 临时文件改 *.jpg.part + -f image2(muxer 推断失败导致封面全量失败);
@@ -1113,4 +1137,4 @@ app/main.py 和 build_oci.py 也从本文件读取；
 # F14: 语音指令自然语言增强 — "这是什么歌"(播报当前歌曲)、"快进30秒"/"后退10秒"(seek)、
 #   "回到开头"(重播)、"播放XX的歌"(按歌手搜索本地库播放)。
 
-__version__ = "0.0.94"
+__version__ = "0.0.95"

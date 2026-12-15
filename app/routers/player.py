@@ -192,17 +192,18 @@ async def api_device_control(body: dict) -> dict:
 async def api_player_state(playlist_limit: int | None = None) -> dict:
     """获取播放器状态，自动感知音箱是否正在独立播放
 
-    Q-5: playlist_limit 控制返回的队列窗口（默认 200，围绕 current_index 截取），
+    Q-5: playlist_limit 控制返回的队列窗口（默认 60 首，围绕 current_index 截取），
     避免 2 万首队列时每次轮询返回 ~2MB。队列明细用 GET /api/player/playlist。
     R5-11: 显式传 0 表示只要状态不要队列；负数钳到 0，不再绕过窗口化。
+    R6-04/R6-13: 默认窗口与 PlayState.get_state_dict 对齐为 60（不再默认 200）。
     """
     if playlist_limit is None:
-        limit = 200
+        limit = 60
     else:
         try:
             limit = min(max(int(playlist_limit), 0), 2000)
         except (TypeError, ValueError):
-            limit = 200
+            limit = 60
     state = play_state.get_state_dict(limit)
     if state["current_index"] is not None:
         return {"code": 0, "data": state}
@@ -266,6 +267,61 @@ async def api_player_state(playlist_limit: int | None = None) -> dict:
     except Exception as e:
         logger.debug(f"[Player] 检测音箱播放状态失败: {e}")
         return {"code": 0, "data": state}
+
+
+@router.post("/api/player/local-state")
+async def api_player_local_state(body: dict) -> dict:
+    """R6-06: 本机播放（浏览器出声）状态回写
+
+    前端本机播放时不会走 /api/player/play，后端 current_index 一直为空，
+    导致 /api/player/state 轮询把封面/高亮清掉。这里按库索引（_idx）或
+    filepath 在当前队列里定位，回写 current_index/is_playing/volume。
+    """
+    body = body if isinstance(body, dict) else {}
+    raw_idx = body.get("song_index", None)
+    if raw_idx is not None and (isinstance(raw_idx, bool) or not isinstance(raw_idx, int)):
+        return {"code": 1, "msg": "song_index 必须是整数"}
+    is_playing = body.get("is_playing", None)
+    if is_playing is not None and not isinstance(is_playing, bool):
+        return {"code": 1, "msg": "is_playing 必须是布尔值"}
+    raw_volume = body.get("volume", None)
+    volume = None
+    if raw_volume is not None:
+        try:
+            volume = min(max(int(raw_volume), 0), 100)
+        except (TypeError, ValueError):
+            return {"code": 1, "msg": "volume 必须是 0-100 的整数"}
+
+    async with _play_lock:
+        playlist = play_state.playlist or []
+        filepath = str(body.get("filepath", "") or "")
+        if raw_idx is not None or filepath:
+            pos = None
+            for i, item in enumerate(playlist):
+                if not isinstance(item, dict):
+                    continue
+                if raw_idx is not None and item.get("_idx") == raw_idx:
+                    pos = i
+                    break
+                if filepath and item.get("filepath") == filepath:
+                    pos = i
+                    break
+            if pos is None:
+                # 队列尚未同步（前端 POST playlist 与本次上报并发）→ 保留现状
+                return {"code": 1, "msg": "歌曲不在当前播放队列中"}
+            play_state.current_index = pos
+            cur = playlist[pos]
+            try:
+                play_state.duration = int(cur.get("duration") or 0)
+            except (TypeError, ValueError):
+                play_state.duration = 0
+        if is_playing is not None:
+            play_state.is_playing = is_playing
+            play_state._play_start_time = time.monotonic() if is_playing else 0.0
+        if volume is not None:
+            play_state.volume = volume
+        core._schedule_play_state_save()
+    return {"code": 0, "data": play_state.get_state_dict(0)}
 
 
 @router.post("/api/player/play")

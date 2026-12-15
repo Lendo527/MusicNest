@@ -463,12 +463,13 @@ async def _fetch_lyrics(source: str, music_id: str, title: str, artist: str) -> 
                 if data.get("status") == 200:
                     lrclist = data.get("data", {}).get("lrclist", [])
                     if lrclist:
+                        # R6-03(优化): 酷我 time 是纯秒数，归一化为标准 LRC 时间标签
+                        from app.music.lyrics import format_lrc_timestamp
                         lines = []
                         for item in lrclist:
-                            t = item.get("time", "")
                             txt = item.get("lineLyric", "")
                             if txt:
-                                lines.append(f"[{t}]{txt}")
+                                lines.append(f"{format_lrc_timestamp(item.get('time', 0))}{txt}")
                         return "\n".join(lines)
         except Exception as e:
             logger.warning(f"[Lyrics] 获取酷我歌词失败: {e}")
@@ -723,6 +724,20 @@ async def _process_task(task) -> bool:
                     except Exception as e:
                         logger.debug(f"[Download] 更新任务格式失败: {e}")
                     logger.info(f"[Download] {task_id} FLAC 不可用，降级到 mp3 320k")
+
+        elif source not in ("kuwo", "netease"):
+            # R6-A3: 插件音源统一走 Provider 扩展接口（内置两源保持原有降级逻辑）
+            from app.search import get_provider
+            provider = get_provider(source)
+            if provider is None:
+                await update_task_status(task_id, "error", error_msg=f"未注册的音源: {source}")
+                return False
+            download_url = await provider.get_download_url(
+                music_id, quality=format_type, cookie="",
+            )
+            if not download_url:
+                await update_task_status(task_id, "error", error_msg=f"音源 {source} 无法提供下载链接")
+                return False
 
         if not download_url:
             await update_task_status(task_id, "error", "无法获取下载链接")
@@ -993,8 +1008,13 @@ async def playlist_sync_worker(sync_interval: int = 1800):
                     # 锚点变化，拉取曲目列表
                     tracks = await get_playlist_tracks(pl_id, cookie=cookie)
                 else:
-                    # 酷我歌单暂不支持（按歌曲名搜索太模糊）
-                    continue
+                    # R6-A3: 插件音源歌单走 Provider.playlist_tracks（能力表未声明 playlist 则跳过）
+                    from app.search import get_provider
+                    provider = get_provider(source)
+                    caps = (getattr(provider, "capabilities", {}) or {}) if provider else {}
+                    if provider is None or not caps.get("playlist"):
+                        continue
+                    tracks = await provider.playlist_tracks(pl_id, cookie="")
 
                 # 已同步 ID
                 synced = await get_synced_ids(source, pl_id)
