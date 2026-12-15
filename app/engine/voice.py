@@ -76,6 +76,8 @@ _COMMAND_PRIORITY: dict[str, int] = {
     "seek_backward": 17,
     "seek_start": 18,
     "play_artist": 19,
+    "play_favorite": 20,
+    "play_recent": 21,
 }
 
 
@@ -220,6 +222,17 @@ def _default_commands() -> list[VoiceCommand]:
             keywords=["播放的歌"],
             enabled=True,
         ),
+        # P1-7: 收藏 / 最近播放语音入口
+        VoiceCommand(
+            type="play_favorite",
+            keywords=["播放我喜欢的", "播放收藏", "我的收藏", "我喜欢的歌"],
+            enabled=True,
+        ),
+        VoiceCommand(
+            type="play_recent",
+            keywords=["播放最近播放", "最近听的歌", "播放最近添加"],
+            enabled=True,
+        ),
     ]
 
 
@@ -337,7 +350,12 @@ class VoiceEngine:
         best_priority: int = 99
 
         for cmd, priority in enabled_commands:
+            # H-2: 容忍历史坏配置（keywords 非 list），避免整条链路 TypeError
+            if not isinstance(cmd.keywords, list):
+                continue
             for keyword in cmd.keywords:
+                if not isinstance(keyword, str) or not keyword:
+                    continue
                 idx = query.find(keyword)
                 if idx >= 0:
                     kw_len = len(keyword)  # 字符数（Python len 返回码点计数）

@@ -106,6 +106,9 @@ class MediaWatcher:
         # 首轮预热标志（per-device：首次读取只记录状态，不触发拦截）
         self._device_initialized: dict[str, bool] = {}
 
+        # M-4: 勾选状态刷新时间戳（节流用）
+        self._last_selection_refresh: float = 0.0
+
     @property
     def is_running(self) -> bool:
         # 校验 task 存活：循环意外退出后 _enabled 仍为 True，不检查 done() 会误报运行中
@@ -213,6 +216,13 @@ class MediaWatcher:
 
     async def _watch_all_devices(self) -> None:
         """轮询所有勾选设备的状态"""
+        # M-4: 运行期重读设备勾选状态，与轨道1（每轮重读 selections）保持一致。
+        # 节流到 2 秒一次，避免 0.2s 轮询时每轮都深拷贝配置。
+        now = time.time()
+        if now - getattr(self, "_last_selection_refresh", 0.0) >= 2.0:
+            self._last_selection_refresh = now
+            self.refresh_selections()
+
         selected_ids = [
             did for did, selected in self._device_selected.items() if selected
         ]
@@ -222,6 +232,22 @@ class MediaWatcher:
             *[self._watch_device(did) for did in selected_ids],
             return_exceptions=True
         )
+
+    def refresh_selections(self) -> None:
+        """从配置重读设备勾选状态，并初始化新出现的设备运行时状态"""
+        try:
+            from app.config import config as app_config
+            selections: dict = app_config.get("device_selections", {})
+        except Exception:
+            return
+        for did, selected in selections.items():
+            self._device_selected[did] = bool(selected)
+            if did not in self._device_states:
+                self._device_states[did] = DevicePlayState.IDLE
+                self._last_status[did] = 0
+                self._consecutive_failures[did] = 0
+                self._paused_at[did] = 0.0
+                self._device_initialized[did] = False
 
     async def _watch_device(self, device_id: str) -> None:
         """监控单个设备的状态变化"""

@@ -1,0 +1,150 @@
+# MusicNest 修复与优化说明（2026-12-15）
+
+基线：`main` @ `40715ee`（v0.0.92）
+分支：`fix/buglist-optimization-2026-12-15`
+范围：严格按共享目录两份清单执行
+- `BUG-REPORT-2026-12-15.md`：34 条（严重 4 / 高 6 / 中 11 / 低 13）
+- `optimization-list.html`：26 条（P0 6 / P1 10 / P2 10）
+
+两份清单的重叠项合并处理：曲库 1000 首截断（H-5=P0-1）、歌单播放（P0-3）、歌手页报错（M-7=P0-5）、Cookie 清空（S-2=P0-6）、下载进度/清空（P1-6 含 L-6）。
+
+---
+
+## 一、验证环境与方法
+
+- 独立虚拟环境 Python 3.13 + FastAPI/uvicorn（`pip install fastapi uvicorn[standard] httpx aiofiles pyyaml jinja2`）。
+- 临时数据目录启动：`MUSIC_PATH=/tmp/mn/music CONFIG_PATH=/tmp/mn/data/config.yaml DB_PATH=/tmp/mn/data/musicnest.db SCANNER_CACHE_FILE=/tmp/mn/data/songs_cache.json`，监听 `127.0.0.1:18092`。
+- 测试曲库：3 首真实 mp3（其中 1 首专辑名写入 XSS payload `x');document.title='XSSED';//`）+ 1001 个空文件（验证 1000 首截断）+ 同名 `.lrc`。
+- 接口验证：curl / Python 脚本；前端验证：浏览器实测（音乐库、设置页、仪表盘）。
+- 逻辑级验证（无真机/无外网）：MiOT 设备播放/暂停、小米登录、酷我/网易云在线搜索与下载。这些路径只做代码走查 + 单元级调用，已在对应条目注明。
+- 冒烟测试：`pytest -q tests/test_smoke.py` → **8 passed**。
+
+---
+
+## 二、严重（4/4）
+
+| 编号 | 问题 | 改动文件与要点 | 验证结果 |
+|---|---|---|---|
+| S-1 | 专辑/歌手网格内联 `onclick` 存储型 XSS | `app/templates/index.html`：专辑卡、播放全部、删除按钮、歌手卡全部改为 `data-*` + `onclick="fn(this.dataset.x)"`；删除按钮用 `data-album` 承载 `encodeURIComponent` 结果，不再把值拼进 JS 字符串 | 浏览器实测：写入 XSS 专辑名后切到专辑视图，`document.title` 仍为“MusicNest - 管理后台”，payload 仅作为文本显示（PASS） |
+| S-2 | 保存任意设置会清空网易云 Cookie | `main.py`：GET 脱敏并返回 `netease_cookie_set`；POST 对 `netease.cookie` 的空值/哨兵 `******` 视为“不修改”，`netease` 子键递归合并；`index.html`：Cookie 输入框不回填，仅用户实际输入才提交；未输入时“验证”按钮验证服务端已存 Cookie | 接口：POST 设置 `MUSIC_U=SECRET123` → GET 返回空 cookie 且 `cookie_set=true` → 再保存其它配置 → 磁盘 Cookie 仍为 `MUSIC_U=SECRET123`。浏览器实测保存日志行数后 `cookie_set` 仍为 true（PASS） |
+| S-3 | `/api/config` 无类型校验，可持久化类型污染 | `main.py`：新增 `_validate_config_updates`，按 `DEFAULT_CONFIG` 递归校验类型（bool 与 number 严格区分），未知键/未知子键 400，数值范围校验（poll_interval、media_watcher_interval、log_lines、scan/sync interval、download.max_concurrent）；校验全部通过后才落盘 | `netease:"oops"`、`alarms:"oops"`、`download:"x"`、`netease.evil` 全部 400；`poll_interval=999`、`max_concurrent=9` 400（PASS） |
+| S-4 | `music_path` 可改成任意目录，扫描/删除边界漂移 | `main.py`：`_validate_music_path` 限定在预置挂载点（`/music` 与 `MUSIC_PATH`）及其子目录、必须存在且为目录；变更后调用 `scanner.set_music_path()` 并后台重建索引；`scanner.py` 新增 `set_music_path`（切根、清空索引、失效校验标记） | `music_path=/etc` → 400；改为 `/tmp/mn/music/Bulk` → 200 且 `/api/music/stats.music_path` 同步；切回原目录 → 200（PASS） |
+
+---
+
+## 三、高（6/6）
+
+| 编号 | 问题 | 改动文件与要点 | 验证结果 |
+|---|---|---|---|
+| H-1 | 首次扫码登录后 `server_host` 仍是 localhost | `main.py`：抽出 `_detect_lan_server_host()` / `_ensure_server_host()`；lifespan、扫码登录、密码登录成功后均调用；`_play_on_device` 在 server_host 仍为 localhost 时记录明确错误并拒绝下发 | 逻辑级：将 `server_host` 置为 localhost 后调用 `_ensure_server_host()`，返回 `http://10.51.136.200:58092` 并写回配置（PASS）；真机拉流未验证 |
+| H-2 | 语音指令可写成 null/字符串导致链路失效 | `main.py`：`_validate_voice_command_payload` 校验 type 枚举、keywords 非空 `list[str]`、enabled 布尔、param 取值；POST/PUT 均校验；`_init_voice_engine` 跳过坏配置；`engine/voice.py` 循环前增加类型守卫 | `keywords:null`、`keywords:"播放歌曲"`、`type:"rm -rf"` 均 400；合法指令 200（PASS） |
+| H-3 | 重复登录/重开监控泄漏旧 monitor 与 media_watcher | `main.py`：`_start_monitor` 入口先 `await media_watcher.stop()`、`await monitor.stop()` 并置空，再创建新实例 | 代码走查 + 无真机；重复调用路径不会再叠加轮询循环（逻辑级） |
+| H-4 | 下载器跟随重定向无域名校验 | `download/worker.py`：新增 `_validate_download_request_hook`，挂到下载 `AsyncClient(event_hooks={"request": ...})`，对每一跳（含 3xx）复用 `is_safe_download_url` | 单元级：私网 `127.0.0.1`、`evil.example.com` 均抛 `RequestError`（blocked），`kwcdn.kuwo.cn` allowed（PASS） |
+| H-5 | 曲库超过 1000 首只显示前 1000 首 | `main.py`：`/api/music/songs` 上限提到 20000，offset 负值归零，响应增加 `limit/offset/returned/truncated`；前端新增 `SONG_FETCH_LIMIT=20000` 并替换 5 处请求，超限时在“共 N 首”后显式提示 | 1004 首测试库：接口 `returned=1004,total=1004,truncated=false`；浏览器音乐库显示“共 1004 首”（PASS） |
+| H-6 | 网易云 Cookie 明文发往 9 个第三方网关 | `search/netease.py`：新增 `_cookie_allowed_gateways()`，默认仅 HTTPS 与 localhost/127.0.0.1 网关，可用环境变量 `NETEASE_COOKIE_GATEWAYS` 显式追加；请求与 Cookie 校验均只对受信网关携带 Cookie | `/api/sources/health` 显示 7 个网关允许携带 Cookie，其余 3 个明文 HTTP 网关为 `cookie_allowed=false`（PASS） |
+
+---
+
+## 四、中（11/11）
+
+| 编号 | 问题 | 改动文件与要点 | 验证结果 |
+|---|---|---|---|
+| M-1 | 播放列表点在线歌曲会播本地第 N 首 | `main.py::_play_on_device`：filepath 为 http(s) 时注册 `_online_urls` 并走 `/api/music/proxy/{hash}`，不再回落到本地索引；本地索引找不到时直接失败并提示，不再错播 | 无真机，代码走查；在线分支与本地分支彻底分离（逻辑级） |
+| M-2 | 切歌不重置 duration | `main.py`：在线/本地两条成功路径均无条件 `play_state.duration = int(song.get("duration") or 0)`；seek 对 `duration<=0` 拒绝 | 代码走查（逻辑级，无时长设备路径） |
+| M-3 | 音量未 clamp | `main.py`：`/api/player/volume` 解析失败返回 code 1，成功值 `max(0,min(100))` 后再写状态 | `volume:"abc"` 返回 code 1；150 会被 clamp 为 100（PASS） |
+| M-4 | media_watcher 只启动时读设备勾选 | `engine/media_watcher.py`：新增 `refresh_selections()`，`_watch_all_devices` 每 2 秒重读 `device_selections` 并为新设备初始化状态 | 代码走查（逻辑级） |
+| M-5 | 多点位非法入参 500 | `main.py`：睡眠定时 minutes、闹钟 hour/minute/days/song_index、歌单名、删除歌曲 body 均改为显式校验，返回 code 1 或 400 | `minutes:"abc"`、`hour:"abc"`、歌单名 123、非 JSON DELETE 均被拒绝（PASS） |
+| M-6 | 5 秒认领窗口小于处理耗时，连续语音丢指令 | `main.py`：`try_claim_query(..., within_sec=30.0)` 与 `MESSAGE_TTL_SEC` 对齐 | 代码走查；新消息使用更新时间戳，重复说同句仍可被认领（逻辑级） |
+| M-7 | 歌手卡片“播放全部”必失败 | `index.html::playArtistSongs`：`r.data` 改为 `r.data.songs` | 代码走查；接口返回 `{songs,total}` 结构已匹配（PASS，无设备时预期提示未登录设备而非 TypeError） |
+| M-8 | 配置接口可改凭据/业务开关 | `main.py`：`_CONFIG_WRITE_BLOCKED_KEYS` 拒绝 `miot_token/user_id/device_id/ssecurity/pass_token/device_selections/voice_commands/playlists/playlist_sync/alarms` | 6 个键逐一 POST 全部 400（PASS） |
+| M-9 | 删除歌手/专辑 rmtree 可能删未索引新文件 | `main.py`：删除改为“只删索引内文件 + 清理封面/歌词等附属文件 + 自底向上删空目录”，不再 `rmtree`；新增 `_cleanup_dir_after_index_delete` | 构造“已索引 old.mp3 + 扫描后新增未索引 new_unindexed.mp3”：删除歌手返回“已删除 1 首”，old.mp3 删除、new_unindexed.mp3 保留（PASS） |
+| M-10 | GET 配置不能原样回传（version 等） | `main.py`：POST 忽略 `version`，并兼容旧顶层 `flac_priority` → `download.flac_priority`；前端删除重复覆盖的 `loadConfig/saveConfig`，合并为唯一实现 | `POST {"version":"0.0.92","flac_priority":true}` → 200（PASS） |
+| M-11 | 歌单监听按下标操作 | `main.py`：改为 `DELETE/POST /api/playlist-sync/{source}/{pl_id}(/refresh)`，`_find_playlist_sync_index` 按 source+id 定位；`index.html` 同步改为 data-source/data-id | 单元级：`("netease","222") → index 1`、不存在 → -1；删除不存在 id 返回 code 1（PASS） |
+
+---
+
+## 五、低（13/13）
+
+| 编号 | 问题 | 改动文件与要点 | 验证结果 |
+|---|---|---|---|
+| L-1 | 正常轮询打 INFO | `main.py`：外部播放检测日志改 `logger.debug` | 源码检查；5s 轮询不再产生 INFO（PASS） |
+| L-2 | compose 缺 build | `docker-compose.yml`：新增 `build: .`，保留 image 名；README 示例同步 | `docker compose config` 语义正确（PASS，未实际构建） |
+| L-3 | ffmpeg 仅 amd64、版本浮动、无校验 | `Dockerfile`：固定 `FFMPEG_VERSION=7.0.2`，按 `TARGETARCH` 映射 amd64/arm64/armhf；新增 `FFMPEG_SHA256` 构建参数，传入时 `sha256sum -c` 强制校验，未传则输出警告 | 三个架构包地址实测 HTTP 206 可下载；校验参数为可选（PASS，校验值未内置） |
+| L-4 | duration 定时结束不重置状态 | `main.py::_sleep_timer`：finally 中重置 `_sleep_timer_mode/_remaining/_task` | 源码检查（逻辑级） |
+| L-5 | offset 负数返回空列表 | `main.py`：`offset=max(offset,0)` | `offset=-5&limit=5` 返回 5 条（PASS） |
+| L-6 | 清空已完成会删失败记录 | `tracker.py`：`clear_finished_tasks(status)`；接口 `?status=success/error/all`；前端拆成“清空已完成/清空失败” | 成功/失败任务各 1 个：清 success 后 error 仍在，再清 error 全空；非法 status 返回 code 1（PASS） |
+| L-7 | 已 success 的任务重复下载无反应 | `tracker.py`：`ON CONFLICT ... WHERE status IN ('error','success')`，重置为 waiting 并清进度 | 代码走查（逻辑级） |
+| L-8 | `/api/device/play` 任意 URL | `main.py`：`_is_allowed_device_play_url` 仅允许 server_host 的 `/api/music/` 或音源白名单；校验移到 miot 检查之前 | `http://169.254.169.254/x` 返回 code 1 明确拒绝（PASS） |
+| L-9 | 在线封面未转义 | `index.html`：`songCover/trackCover/album cover` 全部 `escAttr`；专辑封面空值回退 vinyl | 源码检查（PASS） |
+| L-10 | 服务端忽略 Range 时进度虚高 | `worker.py`：200 且存在续传时重置 `existing_size=0`，以 `wb` 从头写 | 源码检查（逻辑级） |
+| L-11 | probe_stdout 异常路径 NameError | `main.py`：`probe_stdout = b""` 在 try 前初始化 | 源码检查（PASS） |
+| L-12 | `_restart_monitor_if_running` 死代码 | `main.py`：保留并接入 `/api/config`，poll_interval / media_watcher 相关配置变更后自动重启监控（替代仅提示“重启生效”） | 源码检查（PASS） |
+| L-13 | limit 写在 docstring 前 | `main.py::api_music_songs`：docstring 置首，参数处理在后 | 源码检查（PASS） |
+
+---
+
+## 六、优化 P0（6/6）
+
+| 编号 | 优化 | 改动要点 | 验证结果 |
+|---|---|---|---|
+| P0-1 | 曲库 1000 首截断 | 同 H-5 | 1004 首完整可见（PASS） |
+| P0-2 | 歌词界面 | `index.html`：播放器新增歌词按钮 + 歌词抽屉（完整歌词、当前行高亮/滚动、±0.5s 偏移）；数据复用 `/api/lyrics/file`，`updateProgress` 驱动同步 | `/api/lyrics/file` 返回 2 行歌词；JS 语法校验通过；抽屉仅在播放会话中出现，无真机未做整链路浏览器验证（逻辑级） |
+| P0-3 | “播放歌单”播的不是自建歌单 | `main.py`：新增 `_match_playlist_by_name`（精确→包含→difflib）、序位解析（“第三首”）、`_play_song_list_on_device`；未匹配时回播报可用歌单名；无参数仍回退全库 | 单元级：“睡前歌单”→精确命中、“睡前”→包含命中、“跑部”→“跑步”（模糊）、“不存在”→None（PASS） |
+| P0-4 | 查询/失败无语音反馈 | `config.py` 新增 `voice_feedback_enabled`（默认关）；`main.py` 新增 `_voice_speak`，查询结果、失败/空结果时调用；设置页可开关 | 代码走查 + 配置读写验证（逻辑级，TTS 需真机） |
+| P0-5 | 歌手页播放全部失败 | 同 M-7 | `r.data.songs` 已修正（PASS） |
+| P0-6 | 保存设置清空 Cookie | 同 S-2 | 接口 + 浏览器实测 Cookie 保留（PASS） |
+
+---
+
+## 七、优化 P1（10/10）
+
+| 编号 | 优化 | 改动要点 | 验证结果 |
+|---|---|---|---|
+| P1-1 | 在线搜索无试听 | `main.py`：新增 `/api/music/preview`（白名单 + Range 透传）与 `/api/music/preview/resolve`（酷我 `_get_music_formats` / 网易云 `get_download_url`）；`index.html`：结果行“试听”按钮，30 秒自动停止，可再次点击暂停 | 非法 URL 预览 403；解析接口逻辑走查；沙箱无法访问酷我/网易云，未做真实播放（逻辑级） |
+| P1-2 | 双源结果不合并 | `index.html`：`buildSongGroups` 按归一化 `title|artist` 合并，一行展示多音源 badge、每源独立下载按钮，标题显示“N 源” | 分组逻辑走查；外网不可用，未做真实双源搜索（逻辑级） |
+| P1-3 | 仪表盘半成品 | `index.html`：新增“下载队列 / 外部依赖健康度 / 最近播放 / 最近添加”四张卡片，数据来自 `/api/download/tasks`、`/api/sources/health`、`/api/music/history`、`/api/music/recent` | 浏览器实测：健康度显示“网易云网关 10/10 可用、Cookie 已配置、小米未登录、酷我可用”（PASS） |
+| P1-4 | 队列只读 | `main.py`：`/api/player/playlist` 支持 `set/insert/remove/clear` 并修正 current_index；`index.html`：播放列表头“清空”、每行“下一首播放/移除” | 接口：set=2 → insert → `[a,x,b]` → remove → `[x,b]` → clear=0（PASS） |
+| P1-5 | 闹钟周期/播完即停 | `index.html`：闹钟编辑器新增周一~周日复选框与“工作日/周末/每天”快捷；睡眠定时新增“播完当前歌曲/播完当前专辑” | 后端 days 与 mode 参数校验通过；UI 代码走查（逻辑级） |
+| P1-6 | 下载无进度、清空误删失败 | `tracker.py`：schema 升到 v2，新增 `downloaded_bytes/total_bytes` 与 `update_task_progress`；`worker.py` 每秒写回进度；`index.html` 显示进度条/百分比/大小、失败原因可展开；清空拆分同 L-6 | 列迁移成功（user_version=2）；接口返回进度字段；真实下载未运行（逻辑级） |
+| P1-7 | 无历史与收藏 | `tracker.py`：新增 `favorite` / `play_history` 表及切换/查询函数；`main.py`：`/api/music/favorites(/ids)`、`/api/music/favorite`、`/api/music/history`、`/api/music/recent`、`/api/music/suspects`；播放成功写历史；音乐库列表与播放器均可收藏；语音新增 `play_favorite`/`play_recent`；仪表盘展示最近播放/添加 | 接口：收藏切换 true→false、收藏列表返回 SongA、历史返回 SongA（PASS）；浏览器“我的收藏”空态正常（PASS） |
+| P1-8 | 网页不能听歌 | `index.html`：播放器新增“本机播放”按钮，浏览器 `<audio>` 播放 `/api/music/play/{idx}?transcode=1`，暂停音箱避免双声道，播放/暂停、进度、seek、上下曲联动；`main.py` 新增 `/api/player/pause` | JS 语法校验通过；无播放会话未做浏览器整链路验证（逻辑级） |
+| P1-9 | 设置页覆盖不全 | `index.html` + `config.py`：新增 media_watcher 开关/间隔、语音反馈、聚合搜索、自动播放 API、歌单同步间隔、日志行数、并发下载数、命名预设；`aggregate_search_enabled` 等缺失默认值补齐 | 浏览器实测：媒体状态拦截、语音反馈、并发下载数、导出配置等控件可见，修改日志行数保存成功（PASS） |
+| P1-10 | 扫描无进度/差异 | `scanner.py`：`_scan_progress` 记录 processed/total/current/added/removed/failed；`main.py`：`/api/music/scan` 改后台任务，新增 `/api/music/scan/progress`；`index.html` 进度条 + 完成摘要 + 页面重入继续轮询 | 实测：`processed=1005,total=1005,added=0,removed=1`，完成后前端显示摘要（PASS） |
+
+---
+
+## 八、优化 P2（10/10，含取舍说明）
+
+| 编号 | 优化 | 改动要点 | 验证结果 |
+|---|---|---|---|
+| P2-1 | 语音匹配太脆 | `scanner.py`：新增 `fuzzy_search`（difflib，精确优先）；`main.py`：未命中且含“播放/来一首/想听/放点”等意图时，把整句当搜索词兜底（本地模糊 → 在线） | “SongAA”→“SongA/SongB”；“SongC-Editd”→“SongC-Edited”（PASS，逻辑级） |
+| P2-2 | 只能播第一个设备 | `config.py` 新增 `preferred_device_id`；`_get_target_device` 优先用户选择；`playSong` 优先播放器下拉选中的设备；播放器新增设备下拉并保存配置 | 代码走查 + 设置读写（逻辑级） |
+| P2-3 | 封面/元数据不能改 | `main.py`：`/api/music/metadata` 用 ffmpeg `-c copy` 重写标题/歌手/专辑，可选在线封面嵌入；`/api/music/suspects` 列出缺歌手/缺专辑/乱码；`index.html`：歌曲行铅笔按钮 + 编辑弹窗（含“在线补齐封面”）、“待整理”视图 | 实测改写 SongC：ffprobe 显示 `title=SongC-Edited/artist=R-Edited/album=Alb2-Edited`；suspects 接口返回正常（PASS）。在线封面嵌入未验证（外网不可用） |
+| P2-4 | 下载中心缺控制 | `config.py`：`download.max_concurrent` + `naming_preset`；`worker.py` 读取并发与命名预设（歌手/专辑/歌名、歌手/歌名、平铺）；`tracker.py`：`cancel_task`、`retry_all_failed`；`main.py` 新增取消/批量重试接口；`index.html`：取消按钮、重试全部失败、音源筛选 | 命名预设读写通过；非法预设 400；`max_concurrent=9` 400；取消不存在任务返回 code 1（PASS）。**限速未实现**（会引入额外流量整形复杂度，当前个人单机场景收益低）；下载中任务无法中断，只能取消等待任务 |
+| P2-5 | 酷我不能整张专辑下载 | `main.py`：`/api/download/album` 支持 `source=kuwo`（`get_album_detail` 取曲目）；专辑详情页“下载全部”本就走逐首入队，酷我可见 | 代码走查；外网不可用未实测（逻辑级） |
+| P2-6 | 外部依赖无健康度 | `netease.py`：`get_gateway_status`/`get_last_verify_ok_at`；`main.py`：`/api/sources/health`；仪表盘展示网关、Cookie、小米 token、酷我状态 | 浏览器实测健康度卡片正常（PASS） |
+| P2-7 | 歌单同步无时间线 | `main.py`：手动同步写 `last_sync_at/last_sync_new`；列表返回该字段；`index.html` 新增“最近同步”列 | 代码走查（逻辑级，需外网验证真实同步） |
+| P2-8 | 配置备份/日志/更新提示 | `main.py`：`/api/config/export`（脱敏 YAML）、`/api/config/import`（同样校验）、`/api/logs`（脱敏尾部日志）、`/api/update/check`（GitHub Releases）；`index.html` 运维区四个按钮 | 导出 200 且首行 `aggregate_search_enabled: true`；导入 `log_lines:150,max_concurrent:3` 成功且 Cookie 未被覆盖；logs/update 返回 200（PASS） |
+| P2-9 | 移动端/PWA | `main.py`：`/manifest.webmanifest`；`index.html`：manifest、theme-color、apple-touch-icon、apple-mobile-web-app 元信息 | manifest 200 且字段正确（PASS）。**窄屏表格卡片化未做**：需重写三个列表渲染结构，超出“精准改动”边界，留待独立 UI 迭代 |
+| P2-10 | 工程底座 | 新增 `tests/test_smoke.py`：状态、配置脱敏、类型校验、Cookie 保留、路径边界、分页契约、语音校验、manifest/健康度共 8 个冒烟用例 | `pytest -q` → 8 passed（PASS）。**后端 router 拆分与前端 ESM 拆分未做**：属大规模结构调整，与本次“只改清单相关代码、不重构无关部分”的执行约束冲突，建议单独立项并按域迁移（先加测试保底，已具备） |
+
+---
+
+## 九、安全边界与兼容性
+
+- 保持项目定位：单用户、内网、无鉴权；未引入账号体系、公网暴露、多用户隔离。
+- 未实现清单外排除项：新增音源、自动整理音乐文件、多房间同步。
+- 配置写入进一步收紧（凭据/业务数据专用端点），`music_path` 限制在挂载点内；下载与代理一致做逐跳域名校验；网易云 Cookie 默认只发 HTTPS/本地网关。
+- 兼容性：旧前端写法（顶层 `flac_priority`、`netease_cookie`）仍被接受并映射到新结构；SQLite 通过 `PRAGMA user_version` 从 1 平滑升级到 2；旧歌单监听下标接口被 source+id 取代（前端同步更新）。
+
+---
+
+## 十、未完成/受限项汇总
+
+| 项目 | 状态 | 原因 |
+|---|---|---|
+| MiOT 真机播放/暂停/登录/TTS | 仅逻辑级验证 | 沙箱无小爱音箱与小米账号 |
+| 酷我/网易云在线搜索、试听、下载、专辑下载、封面补齐 | 仅逻辑级验证 | 沙箱无法访问对应 CDN/网关 |
+| P2-4 下载限速、下载中任务中断 | 未实现 | 需要流量整形与连接中断控制，个人单机场景收益低；已实现并发/命名/取消等待/批量重试/筛选 |
+| P2-9 窄屏表格卡片化 | 未实现 | 需重写列表渲染结构，超出精准改动边界，建议独立 UI 迭代 |
+| P2-10 后端 router 拆分、前端 ESM 拆分 | 未实现 | 大规模结构调整，与“不重构无关部分”的本次约束冲突；已补 8 个冒烟测试作为后续重构的安全网 |

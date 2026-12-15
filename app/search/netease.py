@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import re
 import time
 from typing import Optional, List
@@ -53,6 +54,41 @@ def _get_sorted_gateways() -> list[str]:
     return healthy + degraded
 
 
+# P2-6: Cookie 最近一次校验成功时间（供健康度展示）
+_last_verify_ok_at: float = 0.0
+
+
+def get_gateway_status() -> list[dict]:
+    """P2-6: 暴露网易云网关健康度（供仪表盘/设置页展示）"""
+    now = time.time()
+    cookie_gateways = _cookie_allowed_gateways()
+    result = []
+    for gw in NETEASE_API_BASE_URLS:
+        health = _gateway_health.get(gw, {"fail_count": 0, "last_fail_ts": 0})
+        fail_count = health["fail_count"]
+        if fail_count and now - health["last_fail_ts"] > _GATEWAY_RECOVERY_SEC:
+            fail_count = 0
+        result.append({
+            "url": gw,
+            "healthy": fail_count < 3,
+            "fail_count": fail_count,
+            "cookie_allowed": gw.rstrip("/") in cookie_gateways,
+            "last_fail_at": health["last_fail_ts"] or None,
+        })
+    result.sort(key=lambda x: (not x["healthy"], x["fail_count"]))
+    return result
+
+
+def get_last_verify_ok_at() -> float:
+    return _last_verify_ok_at
+
+
+def mark_verify_ok() -> None:
+    """记录 Cookie 校验成功时间"""
+    global _last_verify_ok_at
+    _last_verify_ok_at = time.time()
+
+
 async def _get_client(timeout: float = 10.0) -> httpx.AsyncClient:
     """获取共享 httpx 客户端，复用连接池
 
@@ -91,6 +127,24 @@ NETEASE_API_BASE_URLS = [
 ]
 
 
+def _cookie_allowed_gateways() -> set[str]:
+    """H-6: 允许接收网易云 Cookie 的网关白名单。
+
+    默认只信任 HTTPS 网关与本地自建网关（http://localhost / 127.0.0.1），
+    明文 HTTP 第三方网关不再接收 MUSIC_U（可被中间人截获）。
+    需要额外信任时可通过环境变量 NETEASE_COOKIE_GATEWAYS 显式配置（逗号分隔）。
+    """
+    env = os.environ.get("NETEASE_COOKIE_GATEWAYS", "").strip()
+    if env:
+        return {u.strip().rstrip("/") for u in env.split(",") if u.strip()}
+    allowed = set()
+    for url in NETEASE_API_BASE_URLS:
+        u = url.rstrip("/")
+        if u.startswith("https://") or u.startswith("http://localhost") or u.startswith("http://127.0.0.1"):
+            allowed.add(u)
+    return allowed
+
+
 async def _netease_request(
     endpoint: str,
     params: dict = None,
@@ -109,8 +163,8 @@ async def _netease_request(
     headers = {
         "Content-Type": "application/json; charset=utf-8",
     }
-    if cookie:
-        headers["Cookie"] = cookie
+    # H-6: Cookie 只发送给受信任网关，避免凭据广播到明文 HTTP 第三方
+    cookie_gateways = _cookie_allowed_gateways() if cookie else set()
 
     urls_to_try = [base_url_override] if base_url_override else _get_sorted_gateways()
 
@@ -121,8 +175,14 @@ async def _netease_request(
         url = f"{base_url}{endpoint}"
         # 加时间戳到 URL 防网关缓存（Post JSON body 不会影响缓存 key）
         url += ('?' if '?' not in endpoint else '&') + '_t=' + str(int(time.time() * 1000))
+        req_headers = headers
+        if cookie:
+            if base_url.rstrip("/") in cookie_gateways:
+                req_headers = {**headers, "Cookie": cookie}
+            else:
+                logger.debug("[Netease] 网关 %s 不在 Cookie 信任列表，跳过 Cookie", base_url)
         try:
-            resp = await client.post(url, json=params, headers=headers, timeout=req_timeout)
+            resp = await client.post(url, json=params, headers=req_headers, timeout=req_timeout)
             resp.raise_for_status()
             data = resp.json()
             # 应用层错误（code != 200）也切换网关，避免单网关限流导致全面失败
@@ -665,6 +725,9 @@ async def verify_cookie(cookie: str, timeout: float = 10.0) -> bool:
 
     async def _try_verify(base_url: str, endpoint: str, key_path: str) -> bool:
         """单个端点+网关的验证"""
+        # H-6: 不把 Cookie 发给未受信任（明文 HTTP 第三方）网关
+        if base_url.rstrip("/") not in _cookie_allowed_gateways():
+            return False
         params = {"uid": 1} if endpoint == "/user/detail" else {}
         try:
             url = f"{base_url}{endpoint}"
@@ -678,6 +741,7 @@ async def verify_cookie(cookie: str, timeout: float = 10.0) -> bool:
                     nickname = (profile or {}).get("nickname") or (account or {}).get("userName", "未知")
                     logger.info("[Netease] Cookie 有效 (via %s %s), 用户: %s",
                                 base_url, endpoint, nickname)
+                    mark_verify_ok()
                     return True
                 logger.debug("[Netease] %s %s 返回 200 但无 account/profile: keys=%s",
                              base_url, endpoint, list(data.keys()))
@@ -699,6 +763,7 @@ async def verify_cookie(cookie: str, timeout: float = 10.0) -> bool:
             for t in done:
                 try:
                     if t.result():
+                        mark_verify_ok()
                         return True
                 except Exception:
                     pass

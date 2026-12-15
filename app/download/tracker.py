@@ -84,6 +84,8 @@ def init_db():
                     status TEXT NOT NULL DEFAULT 'waiting',
                     error_msg TEXT DEFAULT '',
                     file_path TEXT DEFAULT '',
+                    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    total_bytes INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 )
@@ -121,15 +123,42 @@ def init_db():
                 )
             """)
 
+            # P1-7: 收藏与播放历史（个人化能力的数据底座）
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS favorite (
+                    filepath TEXT PRIMARY KEY,
+                    created_at REAL NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS play_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    filepath TEXT NOT NULL,
+                    played_at REAL NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_ph_played_at ON play_history(played_at DESC)
+            """)
+
             # ==== 数据库迁移：基于 PRAGMA user_version 的递进式升级 ====
-            # 当前 schema 版本：1。未来新增列时递增并在此追加 ALTER TABLE。
+            # 当前 schema 版本：2。未来新增列时递增并在此追加 ALTER TABLE。
             current_version = conn.execute("PRAGMA user_version").fetchone()[0]
             if current_version < 1:
                 # 版本 1：初始迁移点（表结构已由上方 CREATE TABLE IF NOT EXISTS 建立）
-                # 示例（未来加列时）：
-                #   if current_version < 2:
-                #       conn.execute("ALTER TABLE download_queue ADD COLUMN new_col TEXT DEFAULT ''")
                 conn.execute("PRAGMA user_version = 1")
+            if current_version < 2:
+                # 版本 2：下载进度（已下载/总字节），供前端显示百分比与速度
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(download_queue)").fetchall()}
+                if "downloaded_bytes" not in cols:
+                    conn.execute(
+                        "ALTER TABLE download_queue ADD COLUMN downloaded_bytes INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "total_bytes" not in cols:
+                    conn.execute(
+                        "ALTER TABLE download_queue ADD COLUMN total_bytes INTEGER NOT NULL DEFAULT 0"
+                    )
+                conn.execute("PRAGMA user_version = 2")
 
             conn.commit()
         finally:
@@ -150,6 +179,8 @@ class DownloadTask:
     status: str = "waiting"
     error_msg: str = ""
     file_path: str = ""
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
     created_at: float = 0.0
     updated_at: float = 0.0
 
@@ -167,6 +198,8 @@ class DownloadTask:
             "status": self.status,
             "error_msg": self.error_msg,
             "file_path": self.file_path,
+            "downloaded_bytes": self.downloaded_bytes,
+            "total_bytes": self.total_bytes,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -193,8 +226,9 @@ def add_task(
                    (task_id, source, music_id, title, artist, album, cover_url, format_type, status, created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)
                    ON CONFLICT(task_id) DO UPDATE SET
-                   status='waiting', error_msg='', file_path='', updated_at=excluded.updated_at
-                   WHERE download_queue.status = 'error'""",
+                   status='waiting', error_msg='', file_path='', updated_at=excluded.updated_at,
+                   downloaded_bytes=0, total_bytes=0
+                   WHERE download_queue.status IN ('error', 'success')""",
                 (task_id, source, music_id, title, artist, album, cover_url, format_type, now, now),
             )
             conn.commit()
@@ -240,6 +274,22 @@ def update_task_status(task_id: str, status: str, error_msg: str = "", file_path
             conn.commit()
         finally:
             pass  # 线程局部连接复用，不主动关闭
+
+
+@_async_wrap
+def update_task_progress(task_id: str, downloaded_bytes: int, total_bytes: int):
+    """P1-6: 写回下载进度（字节数），前端据此显示百分比与速度
+
+    仅更新进度字段，不改变 status/updated_at 之外的语义。
+    """
+    now = time.time()
+    with _lock:
+        conn = _get_conn()
+        conn.execute(
+            "UPDATE download_queue SET downloaded_bytes=?, total_bytes=?, updated_at=? WHERE task_id=?",
+            (int(downloaded_bytes), int(total_bytes), now, task_id),
+        )
+        conn.commit()
 
 
 @_async_wrap
@@ -337,12 +387,48 @@ def delete_task(task_id: str):
 
 
 @_async_wrap
-def clear_finished_tasks():
-    """清空已完成的任务"""
+def cancel_task(task_id: str) -> bool:
+    """P2-4: 取消等待中的任务（下载中的任务无法中断，仅标记取消）"""
+    now = time.time()
+    with _lock:
+        conn = _get_conn()
+        cur = conn.execute(
+            "UPDATE download_queue SET status='canceled', error_msg='用户取消', updated_at=? "
+            "WHERE task_id=? AND status IN ('waiting','loading')",
+            (now, task_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+@_async_wrap
+def retry_all_failed() -> int:
+    """P2-4: 批量重试所有失败任务，返回重置数量"""
+    now = time.time()
+    with _lock:
+        conn = _get_conn()
+        cur = conn.execute(
+            "UPDATE download_queue SET status='waiting', error_msg='', downloaded_bytes=0, "
+            "total_bytes=0, updated_at=? WHERE status='error'",
+            (now,),
+        )
+        conn.commit()
+        return cur.rowcount
+
+
+@_async_wrap
+def clear_finished_tasks(status: str = "success"):
+    """清空指定终态的任务（L-6: 默认只清 success，失败记录需显式指定 status=error）"""
+    targets = ("success", "error") if status == "all" else (status,)
+    if any(t not in ("success", "error") for t in targets):
+        return
+    placeholders = ",".join("?" for _ in targets)
     with _lock:
         conn = _get_conn()
         try:
-            conn.execute("DELETE FROM download_queue WHERE status IN ('success', 'error')")
+            conn.execute(
+                f"DELETE FROM download_queue WHERE status IN ({placeholders})", targets
+            )
             conn.commit()
         finally:
             pass  # 线程局部连接复用，不主动关闭
@@ -375,6 +461,73 @@ def reset_stale_loading_tasks(timeout_minutes: int = 30) -> int:
             return count
         finally:
             pass  # 线程局部连接复用，不主动关闭
+
+
+# ===== 收藏 / 播放历史（P1-7）=====
+
+@_async_wrap
+def toggle_favorite(filepath: str) -> bool:
+    """切换收藏状态，返回切换后是否为收藏"""
+    now = time.time()
+    with _lock:
+        conn = _get_conn()
+        row = conn.execute("SELECT 1 FROM favorite WHERE filepath = ?", (filepath,)).fetchone()
+        if row:
+            conn.execute("DELETE FROM favorite WHERE filepath = ?", (filepath,))
+            conn.commit()
+            return False
+        conn.execute(
+            "INSERT INTO favorite (filepath, created_at) VALUES (?, ?)", (filepath, now)
+        )
+        conn.commit()
+        return True
+
+
+@_async_wrap
+def get_favorite_filepaths() -> List[str]:
+    """获取收藏的文件路径（最近收藏在前）"""
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT filepath FROM favorite ORDER BY created_at DESC"
+    ).fetchall()
+    return [r["filepath"] for r in rows]
+
+
+@_async_wrap
+def is_favorite(filepath: str) -> bool:
+    conn = _get_conn()
+    row = conn.execute("SELECT 1 FROM favorite WHERE filepath = ?", (filepath,)).fetchone()
+    return row is not None
+
+
+@_async_wrap
+def record_play_history(filepath: str, max_rows: int = 2000) -> None:
+    """记录一次播放，并裁剪历史表避免无限增长"""
+    now = time.time()
+    with _lock:
+        conn = _get_conn()
+        conn.execute(
+            "INSERT INTO play_history (filepath, played_at) VALUES (?, ?)", (filepath, now)
+        )
+        # 只保留最近 max_rows 条
+        conn.execute(
+            "DELETE FROM play_history WHERE id NOT IN "
+            "(SELECT id FROM play_history ORDER BY played_at DESC LIMIT ?)",
+            (max_rows,),
+        )
+        conn.commit()
+
+
+@_async_wrap
+def get_history_filepaths(limit: int = 100) -> List[str]:
+    """获取最近播放的文件路径（去重，保持最近顺序）"""
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT filepath, MAX(played_at) AS last_at FROM play_history "
+        "GROUP BY filepath ORDER BY last_at DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [r["filepath"] for r in rows]
 
 
 # ===== 同步历史 =====

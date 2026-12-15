@@ -3,9 +3,25 @@
 # ── Stage 1: 下载静态编译 ffmpeg ──
 FROM alpine:3.19 AS ffmpeg-builder
 # 使用 johnvansickle 静态编译版（~70MB），远小于 apt 的 ffmpeg（461MB 含依赖库）
-ARG FFMPEG_VERSION=release
+# L-3: 固定版本 + 按 TARGETARCH 选择架构包，支持 ARM NAS（arm64/armhf）
+ARG FFMPEG_VERSION=7.0.2
+ARG TARGETARCH=amd64
+# 校验用 sha256（可选）：维护者可从官方 md5/发布页换算后传入，构建时会强制校验
+ARG FFMPEG_SHA256=""
 RUN apk add --no-cache curl xz \
-    && curl -sSL "https://johnvansickle.com/ffmpeg/releases/ffmpeg-${FFMPEG_VERSION}-amd64-static.tar.xz" -o /tmp/ffmpeg.tar.xz \
+    && case "${TARGETARCH}" in \
+         amd64) FF_ARCH=amd64 ;; \
+         arm64) FF_ARCH=arm64 ;; \
+         arm)   FF_ARCH=armhf ;; \
+         *) echo "不支持的架构: ${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+    && ASSET="ffmpeg-${FFMPEG_VERSION}-${FF_ARCH}-static.tar.xz" \
+    && curl -sSL "https://johnvansickle.com/ffmpeg/releases/${ASSET}" -o /tmp/ffmpeg.tar.xz \
+    && if [ -n "${FFMPEG_SHA256}" ]; then \
+         echo "${FFMPEG_SHA256}  /tmp/ffmpeg.tar.xz" | sha256sum -c - ; \
+       else \
+         echo "WARN: 未提供 FFMPEG_SHA256，跳过校验（可用 --build-arg 传入）" ; \
+       fi \
     && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp \
     && mv /tmp/ffmpeg-*-static/ffmpeg /tmp/ffmpeg \
     && mv /tmp/ffmpeg-*-static/ffprobe /tmp/ffprobe \

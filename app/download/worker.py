@@ -19,6 +19,7 @@ from app.download.tracker import (
     get_waiting_tasks,
     update_task_status,
     update_task_format,
+    update_task_progress,
     add_task,
     reset_stale_loading_tasks,
     record_sync,
@@ -205,6 +206,12 @@ def is_safe_download_url(url: str) -> bool:
     return any(host == h or host.endswith("." + h) for h in _ALLOWED_DOWNLOAD_HOSTS)
 
 
+async def _validate_download_request_hook(request: httpx.Request) -> None:
+    """H-4: 下载客户端逐跳域名校验（含 3xx 重定向），与 /api/music/proxy 保持一致"""
+    if not is_safe_download_url(str(request.url)):
+        raise httpx.RequestError(f"下载目标域名不在白名单: {request.url.host}")
+
+
 async def _download_file(url: str, dest: Path, task_id: str = "", timeout: float = 120.0) -> bool:
     """下载文件到目标路径，含进度日志
 
@@ -213,6 +220,8 @@ async def _download_file(url: str, dest: Path, task_id: str = "", timeout: float
 
     B6: 分阶段超时（connect=10s, read=60s），避免大文件总超时失败。
     O5: 支持 HTTP Range 断点续传，大文件失败后可从已下载位置继续。
+    H-4: 逐跳校验重定向目标域名，防止白名单 CDN 上的开放重定向变成 SSRF。
+    P1-6: 每秒写回 downloaded_bytes/total_bytes，供前端显示进度。
     """
     dest_part = dest.with_suffix(dest.suffix + ".part")
     if not is_safe_download_url(url):
@@ -236,7 +245,12 @@ async def _download_file(url: str, dest: Path, task_id: str = "", timeout: float
 
         # B6: 分阶段超时，connect 短但 read 长以支持大文件
         req_timeout = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
-        async with httpx.AsyncClient(timeout=req_timeout, follow_redirects=True, headers=headers) as client:
+        async with httpx.AsyncClient(
+            timeout=req_timeout,
+            follow_redirects=True,
+            headers=headers,
+            event_hooks={"request": [_validate_download_request_hook]},
+        ) as client:
             async with client.stream("GET", url) as resp:
                 # 206 Partial Content 表示服务器支持续传，200 表示从头开始
                 if resp.status_code not in (200, 206):
@@ -246,8 +260,13 @@ async def _download_file(url: str, dest: Path, task_id: str = "", timeout: float
                 if resp.status_code == 206:
                     # 续传：total 是剩余大小，实际总量需加上已下载的
                     total += existing_size
+                elif existing_size > 0:
+                    # L-10: 服务端忽略 Range 返回 200，必须从头覆盖写，进度也不能叠加旧字节
+                    logger.info("[Download] 服务端忽略 Range，重新完整下载: %s", task_id[:8] if task_id else "?")
+                    existing_size = 0
                 downloaded = existing_size
                 last_log_pct = -1
+                last_progress_at = 0.0
                 # 批量缓冲写入：累积到 256KB 后通过 asyncio.to_thread 写入，
                 # 避免每个 chunk 同步 write 阻塞事件循环（FLAC 30MB×470次 write 累积阻塞明显）
                 write_buffer = bytearray()
@@ -272,6 +291,13 @@ async def _download_file(url: str, dest: Path, task_id: str = "", timeout: float
                                 await update_task_status(task_id, "loading")
                             except Exception:
                                 pass
+                        # P1-6: 每秒写回进度（限频，避免每个 chunk 都写 SQLite）
+                        if task_id and now_mono - last_progress_at >= 1.0:
+                            last_progress_at = now_mono
+                            try:
+                                await update_task_progress(task_id, downloaded, total)
+                            except Exception:
+                                pass
                         if total > 0:
                             pct = int(downloaded * 100 / total)
                             if pct >= last_log_pct + 10:
@@ -282,6 +308,11 @@ async def _download_file(url: str, dest: Path, task_id: str = "", timeout: float
                         await asyncio.to_thread(f.write, bytes(write_buffer))
                 # 下载完成，原子重命名到目标路径
                 os.replace(dest_part, dest)
+                if task_id:
+                    try:
+                        await update_task_progress(task_id, downloaded, total or downloaded)
+                    except Exception:
+                        pass
                 return True
     except Exception as e:
         logger.warning(f"[Download] 下载文件失败: {url[:80]}... err={e}")
@@ -568,8 +599,17 @@ async def _process_task(task) -> bool:
         safe_artist = _sanitize_filename(resolved_artist)
         safe_album = _sanitize_filename(resolved_album)
         safe_title = _sanitize_filename(title)
-        artist_dir = Path(music_path) / safe_artist
-        album_dir = artist_dir / safe_album
+        # P2-4: 命名预设（artist_album_title / artist_title / title）
+        naming = (config.get("download", {}) or {}).get("naming_preset", "artist_album_title")
+        if naming == "artist_title":
+            artist_dir = Path(music_path) / safe_artist
+            album_dir = artist_dir
+        elif naming == "title":
+            artist_dir = Path(music_path)
+            album_dir = Path(music_path)
+        else:
+            artist_dir = Path(music_path) / safe_artist
+            album_dir = artist_dir / safe_album
         album_dir.mkdir(parents=True, exist_ok=True)
 
         # 确定文件扩展名
@@ -671,7 +711,13 @@ async def download_worker(poll_interval: float = 5.0):
     await asyncio.to_thread(_cleanup_orphaned_part_files, _music_path)
 
     # 并发限制：由 semaphore 真正限流，DB 查询 limit 放大以充分填充并发槽
-    sem = asyncio.Semaphore(MAX_CONCURRENT)
+    # P2-4: 并发数可配置（1-6），默认 MAX_CONCURRENT
+    try:
+        _max_concurrent = int(config.get("download", {}).get("max_concurrent", MAX_CONCURRENT) or MAX_CONCURRENT)
+    except (TypeError, ValueError):
+        _max_concurrent = MAX_CONCURRENT
+    _max_concurrent = max(1, min(6, _max_concurrent))
+    sem = asyncio.Semaphore(_max_concurrent)
     # 周期性重置 stale loading 任务（每 5 分钟一次）
     stale_reset_interval = 300
     last_reset_time = time.time()

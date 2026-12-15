@@ -1,5 +1,7 @@
 services:
   musicnest:
+    # L-2: 保留 image 作为本地镜像名，同时声明 build，使 `docker compose up -d --build` 真正重新构建
+    build: .
     image: musicnest:latest
     container_name: musicnest
     restart: unless-stopped

@@ -137,6 +137,12 @@ class MusicScanner:
         self._cache_validated: bool = True  # 文件存在性是否已校验（B13: 启动时惰性）
         self._validation_task: Optional["asyncio.Task"] = None  # B13: 后台惰性校验 task
         self._validation_backoff_until: float = 0.0  # 校验失败后的退避截止时间
+        # P1-10: 扫描进度（供前端进度条与差异摘要）
+        self._scan_progress: dict = {
+            "running": False, "processed": 0, "total": 0, "current": "",
+            "started_at": 0.0, "finished_at": 0.0,
+            "added": 0, "removed": 0, "failed": 0,
+        }
         self._load_cache()  # 启动时立即加载缓存
 
     def _get_async_lock(self) -> asyncio.Lock:
@@ -320,6 +326,22 @@ class MusicScanner:
         with self._thread_lock:
             self._load_cache()
 
+    def set_music_path(self, new_path: str) -> None:
+        """切换音乐库根目录，并清空内存索引等待重新扫描。
+
+        S-4：配置面修改 music_path 后，扫描器必须同步新的根目录，
+        否则「扫描仍遍历旧目录、删除却按新根校验」会导致边界漂移。
+        """
+        new_path = str(new_path or "").strip() or "/music"
+        with self._thread_lock:
+            if new_path == self._music_path:
+                return
+            self._music_path = new_path
+            self._songs = []
+            self._scan_time = None
+            self._cache_validated = False
+        logger.info(f"[Scanner] 音乐库根目录已切换: {new_path}（等待重新扫描）")
+
     async def _build_song_metadata(self, filepath: Path, root: Path) -> dict:
         """构建歌曲元数据字典（scan 和 scan_new 共用，确保路径解析逻辑一致）
 
@@ -400,9 +422,12 @@ class MusicScanner:
             album_path = str(root / parts[0])
 
         try:
-            file_size = filepath.stat().st_size if filepath.exists() else 0
+            st = filepath.stat() if filepath.exists() else None
+            file_size = st.st_size if st else 0
+            mtime = st.st_mtime if st else 0
         except (FileNotFoundError, PermissionError):
             file_size = 0
+            mtime = 0
 
         return {
             "title": title,
@@ -413,6 +438,7 @@ class MusicScanner:
             "filepath": str(filepath),
             "lyrics_path": lyrics_path,
             "size": file_size,
+            "mtime": mtime,
             "artist_path": artist_path,
             "album_path": album_path,
         }
@@ -428,17 +454,36 @@ class MusicScanner:
                 self._scan_time = time.time()
                 return []
 
+            # P1-10: 记录旧索引用于差异统计
+            with self._thread_lock:
+                old_paths = {s.get("filepath", "") for s in self._songs}
+            failed_count = 0
+
             # 第一步：收集所有音乐文件
             # rglob + 每文件多次 stat 是同步 IO（NAS 上每次 stat 都是一次网络往返），
             # 放入线程执行避免阻塞事件循环（万首库同步遍历会卡住 0.2s 轮询数秒）
             audio_files = await asyncio.to_thread(self._collect_audio_files, root)
+            self._scan_progress.update({
+                "running": True, "processed": 0, "total": len(audio_files),
+                "current": "", "started_at": time.time(),
+                "finished_at": 0.0, "added": 0, "removed": 0, "failed": 0,
+            })
 
             # 第二步：并发解析歌曲信息
             sem = asyncio.Semaphore(10)  # 最多 10 个并发 ffprobe
 
             async def process_file(filepath):
                 async with sem:
-                    return await self._build_song_metadata(filepath, root)
+                    self._scan_progress["current"] = str(filepath)
+                    try:
+                        result = await self._build_song_metadata(filepath, root)
+                        return result
+                    except Exception:
+                        nonlocal failed_count
+                        failed_count += 1
+                        raise
+                    finally:
+                        self._scan_progress["processed"] = self._scan_progress.get("processed", 0) + 1
 
             tasks = [process_file(fp) for fp in audio_files]
             results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -454,9 +499,24 @@ class MusicScanner:
                 self._scan_time = time.time()
                 self._cache_validated = True  # scan 已全量校验文件存在性
                 snapshot = list(self._songs)
+            new_paths = {s.get("filepath", "") for s in snapshot}
+            self._scan_progress.update({
+                "running": False,
+                "processed": len(audio_files),
+                "current": "",
+                "finished_at": time.time(),
+                "added": len(new_paths - old_paths),
+                "removed": len(old_paths - new_paths),
+                "failed": failed_count,
+            })
             # 锁外写文件，snapshot 已固定；json 序列化大库可达数 MB，放入线程避免阻塞事件循环
             await asyncio.to_thread(self._write_cache_with_snapshot, snapshot)
             return songs
+
+    def get_scan_progress(self) -> dict:
+        """P1-10: 返回当前/最近一次扫描进度与差异摘要"""
+        with self._thread_lock:
+            return dict(self._scan_progress)
 
     async def scan_new(self, filepaths: list[str]) -> int:
         """增量扫描指定路径，将新文件合并到现有缓存"""
@@ -643,6 +703,35 @@ class MusicScanner:
                 # M1: 浅拷贝即可隔离外部修改（值均为 str/int）
                 results.append(dict(song))
         return results
+
+    def fuzzy_search(self, keyword: str, limit: int = 10, cutoff: float = 0.5) -> list[dict]:
+        """P2-1: 近似搜索（difflib），用于语音 ASR 多字/少字/同音字的兜底"""
+        keyword = (keyword or "").strip()
+        if not keyword:
+            return []
+        # 先走精确包含匹配
+        exact = self.search(keyword)
+        if exact:
+            return exact
+        import difflib
+        self._ensure_validated()
+        with self._thread_lock:
+            songs_snapshot = list(self._songs)
+        kw = keyword.lower()
+        scored = []
+        for song in songs_snapshot:
+            title = (song.get("title") or "").lower()
+            artist = (song.get("artist") or "").lower()
+            if not title:
+                continue
+            ratio = max(
+                difflib.SequenceMatcher(None, kw, title).ratio(),
+                difflib.SequenceMatcher(None, kw, artist).ratio() * 0.8,
+            )
+            if ratio >= cutoff:
+                scored.append((ratio, song))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [dict(s) for _, s in scored[:limit]]
 
     # ===== 定时扫描 =====
 

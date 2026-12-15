@@ -139,6 +139,7 @@ MusicNest 是一个运行在 NAS / 服务器上的 Docker 化音乐管理服务�
 ```yaml
 services:
   musicnest:
+    build: .                    # 首次构建/更新代码后重新构建镜像
     image: musicnest:latest
     container_name: musicnest
     restart: unless-stopped

@@ -24,11 +24,14 @@ DEFAULT_CONFIG = {
     "media_watcher_enabled": True,              # 轨道2：播放状态高频轮询兜底
     "media_watcher_interval": 0.2,              # 轨道2 轮询间隔（秒）
     "log_lines": 200,
-    "auto_scan_interval": 0,
+    "auto_scan_interval": 0,                    # 自动扫描间隔（分钟）
     "voice_engine_enabled": True,
+    "voice_feedback_enabled": False,            # 语音反馈（查询/失败类指令用 TTS 播报，默认关）
     "auto_music_api": True,         # 自动根据设备型号选择播放 API（play_music_url vs play_url）
     "online_only_voice": False,     # 语音指令只走在线播放（不播NAS，避免转码耗时）；web页面点播不受影响
     "debug_logging": True,          # 启用调试日志（输出到 /data/debug.log）
+    "aggregate_search_enabled": True,  # 语音搜索聚合酷我+网易云双源
+    "preferred_device_id": "",      # 播放器优先使用的设备（空=第一个在线且勾选的设备）
     "device_selections": {},  # deviceID -> bool: 勾选的设备才参与拦截和播放
     "voice_commands": [
         {"type": "play_playlist", "keywords": ["播放歌单", "放歌单", "播放列表"], "enabled": True},
@@ -56,6 +59,8 @@ DEFAULT_CONFIG = {
         {"type": "seek_backward", "keywords": ["后退", "倒退"], "enabled": True},
         {"type": "seek_start", "keywords": ["回到开头", "从头开始", "重新开始"], "enabled": True},
         {"type": "play_artist", "keywords": ["播放的歌"], "enabled": True},
+        {"type": "play_favorite", "keywords": ["播放我喜欢的", "播放收藏", "我的收藏", "我喜欢的歌"], "enabled": True},
+        {"type": "play_recent", "keywords": ["播放最近播放", "最近听的歌", "播放最近添加"], "enabled": True},
     ],
     "alarms": [],
     "playlists": [],  # [{"id", "name", "songs": [索引列表], "created_at"}]
@@ -63,6 +68,10 @@ DEFAULT_CONFIG = {
     "playlist_sync_interval": 1800,  # 歌单同步间隔（秒）
     "download": {
         "flac_priority": True,  # 优先下载 FLAC 格式
+        "max_concurrent": 2,    # 并发下载数（1-6）
+        # P2-4: 落盘命名预设
+        # artist_album_title=歌手/专辑/歌名（默认）; artist_title=歌手/歌名; title=平铺歌名
+        "naming_preset": "artist_album_title",
     },
     "netease": {
         "cookie": "",  # 网易云 Cookie

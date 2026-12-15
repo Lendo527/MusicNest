@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -21,6 +22,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import jinja2
+import yaml
 from jinja2 import Environment, FileSystemLoader
 
 import httpx
@@ -59,9 +61,16 @@ from app.download.tracker import (
     update_task_status,
     delete_task,
     clear_finished_tasks,
+    cancel_task,
+    retry_all_failed,
     is_synced,
     get_synced_ids,
     record_sync,
+    toggle_favorite,
+    get_favorite_filepaths,
+    is_favorite,
+    record_play_history,
+    get_history_filepaths,
 )
 from app.download.worker import download_worker, playlist_sync_worker, RUNNING as _DOWNLOAD_WORKER_RUNNING, stop_worker, set_scanner_ref
 
@@ -347,6 +356,32 @@ async def _validate_proxy_request_hook(request: httpx.Request) -> None:
         raise httpx.RequestError(f"代理目标域名不在白名单: {request.url.host}")
 
 
+def _is_allowed_device_play_url(url: str) -> bool:
+    """L-8: /api/device/play 下发给音箱的 URL 白名单。
+
+    仅允许两类：本服务自身的 /api/music/ 流地址（服务地址由 server_host 决定），
+    或已知音源 CDN 的公网地址；防止把音箱当跳板去拉内网/任意地址。
+    """
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        from urllib.parse import urlsplit
+        target = urlsplit(url.strip())
+    except Exception:
+        return False
+    if target.scheme not in ("http", "https") or not target.hostname:
+        return False
+    server_host = config.get("server_host", "") or ""
+    try:
+        from urllib.parse import urlsplit as _split
+        srv = _split(server_host)
+        if srv.hostname and target.hostname == srv.hostname:
+            return target.path.startswith("/api/music/")
+    except Exception:
+        pass
+    return _is_allowed_proxy_host(url)
+
+
 # 共享 httpx 客户端（复用连接池，避免每次代理请求都新建 TCP 连接）
 _proxy_client: Optional[httpx.AsyncClient] = None
 
@@ -386,21 +421,27 @@ _sleep_timer_start_song: str = ""  # 记录启动时的歌曲名（避免立即�
 
 async def _sleep_timer(minutes: int):
     """倒计时后停止播放（duration 模式，兼容原有接口）"""
-    global _sleep_timer_remaining
-    total_seconds = minutes * 60
-    for remaining in range(total_seconds, 0, -1):
-        _sleep_timer_remaining = remaining
-        await asyncio.sleep(1)
-    _sleep_timer_remaining = 0
+    global _sleep_timer_remaining, _sleep_timer_mode, _sleep_timer_task
     try:
-        client = await _check_miot()
-        if client and play_state.device_id:
-            await client.stop_all_media(play_state.device_id)
-            async with _play_lock:
-                play_state.stop_playing()
-            logger.info(f"[Timer] 睡眠定时结束，已停止所有媒体播放")
-    except Exception as e:
-        logger.error(f"[Timer] 停止播放失败: {e}", exc_info=True)
+        total_seconds = minutes * 60
+        for remaining in range(total_seconds, 0, -1):
+            _sleep_timer_remaining = remaining
+            await asyncio.sleep(1)
+        _sleep_timer_remaining = 0
+        try:
+            client = await _check_miot()
+            if client and play_state.device_id:
+                await client.stop_all_media(play_state.device_id)
+                async with _play_lock:
+                    play_state.stop_playing()
+                logger.info(f"[Timer] 睡眠定时结束，已停止所有媒体播放")
+        except Exception as e:
+            logger.error(f"[Timer] 停止播放失败: {e}", exc_info=True)
+    finally:
+        # L-4: 倒计时结束后重置模式与任务引用，避免状态里残留 mode=duration
+        _sleep_timer_mode = ""
+        _sleep_timer_remaining = 0
+        _sleep_timer_task = None
 
 
 async def _sleep_timer_smart(mode: str):
@@ -715,9 +756,14 @@ def _init_voice_engine() -> None:
         for item in saved:
             try:
                 cmd_type = item.get("type", "play_song")
+                keywords = item.get("keywords", [])
+                # H-2: 跳过坏配置（null/字符串 keywords 会让语音链路整体失效）
+                if not isinstance(keywords, list) or not keywords \
+                        or not all(isinstance(k, str) and k.strip() for k in keywords):
+                    raise ValueError("keywords 非法")
                 cmd = VoiceCommand(
                     type=cmd_type,
-                    keywords=item.get("keywords", []),
+                    keywords=keywords,
                     param=item.get("param"),
                     enabled=item.get("enabled", True),
                 )
@@ -929,6 +975,73 @@ async def _play_online_song(
     return ok, song_dict, song_data
 
 
+async def _voice_speak(device_id: str, text: str) -> None:
+    """P0-4: 语音反馈（默认关闭）。仅用于查询类/失败类结果，播报不打断音乐由压制流程处理"""
+    if not text or not config.get("voice_feedback_enabled", False):
+        return
+    client = miot_client
+    if not client or not device_id:
+        return
+    try:
+        await client.text_to_speech(device_id, text[:40])
+    except Exception as e:
+        logger.debug(f"[VoiceCmd] TTS 反馈失败: {e}")
+
+
+def _match_playlist_by_name(name: str) -> Optional[dict]:
+    """P0-3: 按名称匹配 Web 歌单（精确 → 包含 → difflib 近似）"""
+    name = (name or "").strip()
+    playlists = config.get("playlists", []) or []
+    if not name or not playlists:
+        return None
+
+    def _norm(s: str) -> str:
+        return re.sub(r"[\s\"'“”‘’]+", "", s or "").lower()
+
+    target = _norm(name)
+    if not target:
+        return None
+    for pl in playlists:
+        if _norm(pl.get("name", "")) == target:
+            return pl
+    for pl in playlists:
+        pn = _norm(pl.get("name", ""))
+        if pn and (pn in target or target in pn):
+            return pl
+    import difflib
+    by_norm = {_norm(pl.get("name", "")): pl for pl in playlists}
+    close = difflib.get_close_matches(target, list(by_norm.keys()), n=1, cutoff=0.5)
+    if close:
+        return by_norm[close[0]]
+    return None
+
+
+def _playlist_songs_from_config(pl: dict) -> list[dict]:
+    """把歌单里的 filepath 列表还原为歌曲字典（丢弃已不存在的文件）"""
+    songs = []
+    for fp in (pl.get("songs") or []):
+        song = scanner.get_song_by_filepath(fp)
+        if song:
+            songs.append(song)
+    return songs
+
+
+async def _play_song_list_on_device(device_id: str, songs: list[dict], start_index: int = 0) -> bool:
+    """把给定歌曲列表设为当前播放队列并在设备上起播"""
+    if not songs:
+        return False
+    start_index = max(0, min(start_index, len(songs) - 1))
+    async with _play_lock:
+        play_state.playlist = list(songs)
+        play_state.current_index = start_index
+        play_state.device_id = device_id
+        ok = await _play_on_device(device_id, start_index)
+        if ok:
+            play_state.is_playing = True
+            play_state._play_start_time = time.monotonic()
+    return ok
+
+
 async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -> None:
     """语音消息回调：VoiceEngine 匹配 → 执行播放控制 + 睡眠定时/闹钟
 
@@ -947,8 +1060,9 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
     # 去重：原子认领。双轨道（对话监控/媒体拦截）并发到达同一 query 时
     # 只有先到者认领成功，消除"检查→数秒处理→标记"窗口内另一轨道重复执行
     # （重复执行曾导致重复创建闹钟/孤儿睡眠定时器/播放互相打断）
-    # 时间窗口 5 秒，避免用户连续说两次相同指令被漏处理
-    if not _claimed and monitor and not monitor.try_claim_query(device_id, query, within_sec=5.0):
+    # M-6: 认领窗口与 MESSAGE_TTL_SEC(30s) 对齐。窗口过小时，上一条指令处理耗时
+    # 较长（在线搜索 10s+）会让紧随其后的新指令因时间戳超窗被静默丢弃。
+    if not _claimed and monitor and not monitor.try_claim_query(device_id, query, within_sec=30.0):
         logger.debug(f"[VoiceCmd] query 已被处理，跳过: device={device_id[:12]}... query={query[:40]!r}")
         return
 
@@ -1041,12 +1155,15 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
             if album:
                 info += f" (专辑: {album})"
             logger.info(f"[VoiceCmd] 歌曲信息查询: {info}")
+            # P0-4: 开启语音反馈时播报歌手+歌名
+            await _voice_speak(device_id, f"{artist} 的 {title}" if artist else title)
             # 通过日志反馈（TTS 已移除，用户在 Web UI 可见）
             if monitor:
                 monitor.mark_query_handled(device_id, query)
             return
         else:
             logger.info(f"[VoiceCmd] 歌曲信息查询: 当前无播放")
+            await _voice_speak(device_id, "当前没有播放中的歌曲")
             if monitor:
                 monitor.mark_query_handled(device_id, query)
             return
@@ -1157,6 +1274,42 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
     # === 通用语音引擎 ===
     result = voice_engine.handle_message(query)
     if not result:
+        # P2-1: 未命中任何指令，但含明确播放意图时，把整句当搜索词兜底一次
+        if miot_client and device_id and re.search(r'播放|放一首|放首|来一首|来首|想听|放点|放个', query):
+            fuzzy_kw = re.sub(
+                r'^(请|帮我|麻烦)?\s*(播放|放一首|放首|来一首|来首|想听|放点|放个)\s*', '', query
+            ).strip() or query
+            logger.info(f"[VoiceCmd] 未命中指令，按播放意图兜底搜索: {fuzzy_kw!r}")
+            stop_task = _create_background_task(miot_client.stop_all_media(device_id), "stop_all_media")
+            async with _suppress_native(device_id):
+                local_results = []
+                if not config.get("online_only_voice", False):
+                    local_results = await asyncio.to_thread(scanner.fuzzy_search, fuzzy_kw)
+                if local_results:
+                    try:
+                        await asyncio.wait_for(stop_task, timeout=3.5)
+                    except Exception:
+                        pass
+                    if monitor:
+                        monitor.mark_query_handled(device_id, query)
+                    ok = await _play_song_list_on_device(device_id, local_results, 0)
+                    logger.info(f"[VoiceCmd] 兜底本地播放: {fuzzy_kw} ok={ok}")
+                    return
+                ok, song, song_data = await _play_online_song(
+                    device_id, fuzzy_kw, stop_task=stop_task,
+                    mark_query_handled=True, original_query=query,
+                )
+                if song and ok:
+                    async with _play_lock:
+                        play_state.playlist = [song]
+                        play_state.current_index = 0
+                        play_state.device_id = device_id
+                        play_state.duration = int(song_data.get("duration", 0) or 0)
+                        play_state.is_playing = True
+                        play_state._play_start_time = time.monotonic()
+                    logger.info(f"[VoiceCmd] 兜底在线播放: {song.get('artist')} - {song.get('title')}")
+                    return
+
         # 未匹配任何指令：用户与小爱聊天（如问天气）打断了音乐
         # 触发 smart_resume：等待 TTS 结束后自动恢复播放
         if play_state.is_playing and play_state.current_song() and miot_client:
@@ -1326,22 +1479,69 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
             result_text = "已停止播放"
 
         elif result.command.type == "play_playlist":
-            if miot_client and device_id:
-                await miot_client.stop_all_media(device_id)
-            songs = scanner.get_songs(limit=500)
-            async with _play_lock:
+            # P0-3: 支持"播放歌单 睡前"点名 Web 歌单（含模糊匹配与序位）
+            arg = (result.argument or "").strip()
+            start_index = 0
+            # 解析序位："第三首" / "第3首"
+            ordinal_match = re.search(r'第?\s*([零一二两三四五六七八九十百\d]+)\s*首', arg or "")
+            if ordinal_match:
+                ordinal = _parse_cn_number(ordinal_match.group(1))
+                if ordinal and ordinal > 0:
+                    start_index = ordinal - 1
+                arg = (arg[:ordinal_match.start()] + arg[ordinal_match.end():]).strip()
+            arg = re.sub(r'^(的|歌单)', '', arg).strip()
+
+            target_playlist = _match_playlist_by_name(arg) if arg else None
+            if arg and target_playlist is None:
+                names = [pl.get("name", "") for pl in config.get("playlists", [])]
+                if names:
+                    result_text = f"没有找到歌单「{arg}」，现有歌单：{'、'.join(names[:5])}"
+                else:
+                    result_text = "还没有创建歌单，请先在网页的歌单管理中创建"
+            else:
+                if target_playlist is not None:
+                    songs = await asyncio.to_thread(_playlist_songs_from_config, target_playlist)
+                    playlist_label = target_playlist.get("name", arg)
+                    if not songs:
+                        result_text = f"歌单「{playlist_label}」为空或歌曲已移除"
+                        songs = []
+                else:
+                    songs = scanner.get_songs(limit=500)
+                    playlist_label = ""
                 if songs:
-                    play_state.playlist = songs
-                    play_state.current_index = 0
-                    play_state.device_id = device_id
-                    ok = await _play_on_device(device_id, 0)
+                    if miot_client and device_id:
+                        await miot_client.stop_all_media(device_id)
+                    ok = await _play_song_list_on_device(device_id, songs, start_index)
                     if ok:
-                        play_state.is_playing = True
-                        result_text = "正在播放歌单"
+                        result_text = (
+                            f"正在播放歌单「{playlist_label}」" if playlist_label else "正在播放歌单"
+                        )
                     else:
                         result_text = "播放失败"
-                else:
-                    result_text = "歌单为空，请先扫描音乐库"
+
+        elif result.command.type == "play_favorite":
+            # P1-7: "播放我喜欢的" → 收藏列表
+            paths = await get_favorite_filepaths()
+            songs = await asyncio.to_thread(_songs_with_index, paths) if paths else []
+            if not songs:
+                result_text = "还没有收藏歌曲，可以在网页音乐库里点小心心收藏"
+            else:
+                if miot_client and device_id:
+                    await miot_client.stop_all_media(device_id)
+                ok = await _play_song_list_on_device(device_id, songs, 0)
+                result_text = "正在播放我的收藏" if ok else "播放失败"
+
+        elif result.command.type == "play_recent":
+            # P1-7: "播放最近播放" → 播放历史
+            paths = await get_history_filepaths(50)
+            songs = await asyncio.to_thread(_songs_with_index, paths) if paths else []
+            if not songs:
+                result_text = "还没有播放记录"
+            else:
+                if miot_client and device_id:
+                    await miot_client.stop_all_media(device_id)
+                ok = await _play_song_list_on_device(device_id, songs, 0)
+                result_text = "正在播放最近播放" if ok else "播放失败"
 
         elif result.command.type == "set_play_mode":
             param = result.command.param
@@ -1533,6 +1733,9 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
     # O6: 搜索无结果/URL 无效时记录明确提示，便于用户在 Web UI 日志中定位问题
     if result_text:
         logger.info(f"[VoiceCmd] 结果: {result_text}")
+        # P0-4: 失败/无结果类提示开启语音反馈时播报一句，避免"小爱没反应"的误解
+        if any(k in result_text for k in ("失败", "没有", "未找到", "无法", "不存在", "为空")):
+            await _voice_speak(device_id, result_text)
     elif not play_state.is_playing:
         # 搜索无结果且未播放时，记录提示
         logger.warning(f"[VoiceCmd] 语音指令 '{query}' 未能触发播放（可能搜索无结果或 URL 无效）")
@@ -1757,6 +1960,40 @@ def _parse_alarm_from_query(query: str) -> Optional[tuple[int, int, Optional[str
 
 # ===== 生命周期 =====
 
+def _detect_lan_server_host() -> str:
+    """探测本机 LAN IP 并拼成服务地址，失败返回空串"""
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            lan_ip = s.getsockname()[0]
+        finally:
+            s.close()
+        if not lan_ip or lan_ip.startswith("127."):
+            return ""
+        return f"http://{lan_ip}:58092"
+    except Exception:
+        return ""
+
+
+def _ensure_server_host() -> str:
+    """H-1: 保证 server_host 不是 localhost。
+
+    容器部署下 localhost 指向容器自身，音箱拉流必然失败。
+    首次扫码/密码登录后立即探测一次 LAN IP，避免"重启后才出声"。
+    """
+    server_host = config.get("server_host", "") or ""
+    if (not server_host) or ("localhost" in server_host) or ("127.0.0.1" in server_host):
+        detected = _detect_lan_server_host()
+        if detected:
+            config.set("server_host", detected)
+            logger.info(f"[Network] 自动检测 LAN IP: {detected} → server_host 已更新")
+            return detected
+        logger.warning("[Network] 无法检测 LAN IP，请手动配置「服务地址」(server_host)")
+    return config.get("server_host", "") or server_host
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用启动/关闭"""
@@ -1833,19 +2070,7 @@ async def lifespan(app: FastAPI):
         logger.info(f"小米客户端已初始化 (userId={user_id})")
 
         # 自动检测 LAN IP 作为 server_host 默认值
-        server_host = config.get("server_host", "")
-        if not server_host or "localhost" in server_host:
-            try:
-                import socket
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.connect(("8.8.8.8", 80))
-                lan_ip = s.getsockname()[0]
-                s.close()
-                default_host = f"http://{lan_ip}:58092"
-                config.set("server_host", default_host)
-                logger.info(f"[Network] 自动检测 LAN IP: {lan_ip} → server_host={default_host}")
-            except Exception:
-                logger.warning("[Network] 无法检测 LAN IP, 请手动配置 server_host")
+        _ensure_server_host()
 
         # 自动启动对话监控
         if config.get("conversation_monitor_enabled", True):
@@ -1944,6 +2169,20 @@ async def _start_monitor() -> None:
     if not miot_client:
         return
 
+    # H-3: 重复登录/重开监控时先停掉旧实例，避免旧循环继续以 0.2s 轮询已关闭的 client
+    if media_watcher is not None:
+        try:
+            await media_watcher.stop()
+        except Exception as e:
+            logger.warning(f"[MediaWatcher] 停止旧实例失败: {e}")
+        media_watcher = None
+    if monitor is not None:
+        try:
+            await monitor.stop()
+        except Exception as e:
+            logger.warning(f"[Monitor] 停止旧实例失败: {e}")
+        monitor = None
+
     poll_interval = config.get("poll_interval", 0.2)
     monitor = ConversationMonitor(miot_client, poll_interval)
 
@@ -2023,12 +2262,13 @@ async def _get_device_list(use_cache: bool = True) -> list[dict]:
 
 
 def _restart_monitor_if_running() -> None:
-    """如果监控在运行，重启它以应用新配置"""
-    global monitor
+    """如果监控在运行，重启它以应用新配置。
+
+    L-12: 保留为配置热更新入口（/api/config 变更监控相关配置时调用），
+    不再是无调用点的死代码。
+    """
     if monitor is not None and monitor.is_running:
-        # 标记停止，下次生命周期会重新启动
-        logger.info("监控配置已更新，需要重启服务生效")
-        # 简单方案：停止再启动
+        logger.info("监控配置已更新，正在重启监控")
         asyncio.ensure_future(_do_restart_monitor())
 
 
@@ -2079,6 +2319,139 @@ async def api_status() -> dict:
         "voice_commands_count": len(voice_engine.commands),
         "version": __version__,
     }
+
+
+@app.get("/api/sources/health")
+async def api_sources_health() -> dict:
+    """P2-6: 外部依赖健康度（网易云网关 / Cookie / 小米账号）"""
+    from app.search.netease import get_gateway_status, get_last_verify_ok_at
+    netease_cfg = config.get("netease", {}) or {}
+    return {
+        "code": 0,
+        "data": {
+            "netease": {
+                "enabled": bool(netease_cfg.get("enabled", True)),
+                "cookie_set": bool(netease_cfg.get("cookie")),
+                "last_verify_ok_at": get_last_verify_ok_at() or None,
+                "gateways": get_gateway_status(),
+            },
+            "miot": {
+                "configured": config.is_miot_configured(),
+                "token_invalid": _is_token_invalid_cached(),
+            },
+            "kuwo": {"enabled": True, "note": "酷我 CDN 直连，无 Cookie 依赖"},
+        },
+    }
+
+
+# ===== P2-8: 配置导出/导入、日志查看、更新检查 =====
+
+def _redact_log_text(text: str) -> str:
+    """日志脱敏：屏蔽 Cookie / token / ssecurity 等凭据值"""
+    text = re.sub(r'(?i)(cookie["\']?\s*[:=]\s*)([^\s,;]{6,})', r'\1******', text)
+    text = re.sub(r'(?i)((?:serviceToken|passToken|ssecurity|access_token)["\']?\s*[:=]\s*)([^\s,;&]{6,})', r'\1******', text)
+    return text
+
+
+@app.get("/api/config/export")
+async def api_config_export() -> Response:
+    """导出配置（凭据脱敏）"""
+    redacted = _redact_config(config.get_all())
+    redacted.pop("netease_cookie_set", None)
+    body = yaml.safe_dump(redacted, allow_unicode=True, default_flow_style=False)
+    return Response(
+        content=body, media_type="application/x-yaml",
+        headers={"Content-Disposition": "attachment; filename=musicnest-config.yaml"},
+    )
+
+
+@app.post("/api/config/import")
+async def api_config_import(body: dict) -> dict:
+    """导入配置（仅接受 YAML 文本，走与 /api/config 相同的校验）"""
+    raw = body.get("yaml", "") if isinstance(body, dict) else ""
+    if not isinstance(raw, str) or not raw.strip():
+        raise HTTPException(status_code=400, detail="缺少 yaml 内容")
+    try:
+        loaded = yaml.safe_load(raw) or {}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"YAML 解析失败: {e}")
+    if not isinstance(loaded, dict):
+        raise HTTPException(status_code=400, detail="配置必须是 YAML 对象")
+    updates = {}
+    for key, value in loaded.items():
+        if key in _CONFIG_WRITE_BLOCKED_KEYS or key in _CONFIG_IGNORED_KEYS or key == "netease_cookie_set":
+            continue
+        if key not in DEFAULT_CONFIG:
+            continue
+        updates[key] = value
+    if isinstance(updates.get("netease"), dict):
+        # 导入的脱敏文件 cookie 为空 → 不覆盖现有 Cookie
+        if not str(updates["netease"].get("cookie", "") or "").strip():
+            updates["netease"].pop("cookie", None)
+    _validate_config_updates(updates)
+    if "music_path" in updates:
+        updates["music_path"] = _validate_music_path(updates["music_path"])
+    config.update(_merge_config_updates(config.get_all(), updates))
+    if "music_path" in updates:
+        scanner.set_music_path(updates["music_path"])
+    return {"code": 0, "msg": "配置已导入", "data": _redact_config(config.get_all())}
+
+
+@app.get("/api/logs")
+async def api_logs(lines: int = 200) -> dict:
+    """查看最近日志（脱敏后展示，用于网页排障）"""
+    lines = min(max(lines, 10), 1000)
+    path = Path(_DEBUG_LOG_PATH)
+    if not path.exists():
+        return {"code": 0, "data": {"lines": [], "path": _DEBUG_LOG_PATH}}
+    def _tail() -> list[str]:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return [ln.rstrip("\n") for ln in f.readlines()[-lines:]]
+    try:
+        content = await asyncio.to_thread(_tail)
+    except Exception as e:
+        return {"code": 1, "msg": f"读取日志失败: {e}", "data": {"lines": []}}
+    return {"code": 0, "data": {"lines": [_redact_log_text(x) for x in content], "path": _DEBUG_LOG_PATH}}
+
+
+@app.get("/api/update/check")
+async def api_update_check() -> dict:
+    """检查更新（GitHub Releases，可选；失败静默返回当前版本）"""
+    repo = os.environ.get("UPDATE_CHECK_REPO", "lendo/MusicNest")
+    result = {"current": __version__, "latest": "", "update_available": False, "url": ""}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=8.0)) as client:
+            resp = await client.get(
+                f"https://api.github.com/repos/{repo}/releases/latest",
+                headers={"Accept": "application/vnd.github+json"},
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                latest = str(data.get("tag_name", "")).lstrip("v")
+                result["latest"] = latest
+                result["url"] = data.get("html_url", "")
+                result["update_available"] = bool(latest and latest != __version__)
+    except Exception as e:
+        logger.debug(f"[Update] 检查更新失败: {e}")
+    return {"code": 0, "data": result}
+
+
+@app.get("/manifest.webmanifest")
+async def manifest_webmanifest() -> Response:
+    """P2-9: PWA manifest（可添加到主屏）"""
+    manifest = {
+        "name": "MusicNest",
+        "short_name": "MusicNest",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#121212",
+        "theme_color": "#121212",
+        "icons": [
+            {"src": "/static/musicnest-logo.png", "sizes": "192x192", "type": "image/png"},
+            {"src": "/static/musicnest-logo.png", "sizes": "512x512", "type": "image/png"},
+        ],
+    }
+    return JSONResponse(manifest, media_type="application/manifest+json")
 
 
 @app.get("/api/devices")
@@ -2150,6 +2523,8 @@ async def api_devices_auth(body: dict) -> dict:
                 # 重置 token 失效标志，恢复 monitor/media_watcher 轮询
                 from app.miot.token_refresh import reset_token_invalid
                 reset_token_invalid()
+                # H-1: 首次登录后立即探测 LAN IP，避免容器内 localhost 导致音箱拉流失败
+                _ensure_server_host()
                 # 启动对话监控和媒体状态轮询
                 if config.get("conversation_monitor_enabled", True):
                     await _start_monitor()
@@ -2198,6 +2573,8 @@ async def api_devices_auth(body: dict) -> dict:
                 # 重置 token 失效标志，恢复 monitor/media_watcher 轮询
                 from app.miot.token_refresh import reset_token_invalid
                 reset_token_invalid()
+                # H-1: 首次登录后立即探测 LAN IP，避免容器内 localhost 导致音箱拉流失败
+                _ensure_server_host()
                 # 启动对话监控和媒体状态轮询
                 if config.get("conversation_monitor_enabled", True):
                     await _start_monitor()
@@ -2270,11 +2647,28 @@ async def api_search(body: dict) -> dict:
 
 @app.get("/api/music/scan")
 async def api_music_scan() -> dict:
-    """手动扫描 NAS 音乐库"""
-    songs = await scanner.scan()
-    stats = scanner.get_stats()
-    logger.info(f"音乐库扫描完成: {stats['total_songs']} 首歌曲")
-    return {"code": 0, "data": {"songs_count": len(songs), "stats": stats}}
+    """手动扫描 NAS 音乐库（P1-10: 改为后台任务，立即返回，前端轮询进度）"""
+    if scanner.get_scan_progress().get("running"):
+        return {"code": 0, "data": {"started": False, "running": True,
+                                    "progress": scanner.get_scan_progress()}}
+
+    async def _do_scan():
+        try:
+            songs = await scanner.scan()
+            stats = scanner.get_stats()
+            logger.info(f"音乐库扫描完成: {stats['total_songs']} 首歌曲 (本次索引 {len(songs)})")
+        except Exception as e:
+            logger.error(f"音乐库扫描失败: {e}", exc_info=True)
+
+    _create_background_task(_do_scan(), "manual_scan")
+    return {"code": 0, "data": {"started": True, "running": True,
+                                "progress": scanner.get_scan_progress()}}
+
+
+@app.get("/api/music/scan/progress")
+async def api_music_scan_progress() -> dict:
+    """P1-10: 扫描进度与差异摘要（已处理/总数/当前文件/新增/移除/失败）"""
+    return {"code": 0, "data": scanner.get_scan_progress()}
 
 
 @app.get("/api/music/stats")
@@ -2371,15 +2765,133 @@ def _is_token_invalid_cached() -> bool:
 
 @app.get("/api/music/songs")
 async def api_music_songs(limit: int = 500, offset: int = 0) -> dict:
-    limit = min(max(limit, 1), 1000)
-    """获取歌曲列表"""
+    """获取歌曲列表（服务端分页）
+
+    H-5: 上限从 1000 放宽到 20000，并在响应中回传 limit/offset/returned/truncated，
+    前端可据此判断是否还有未加载的歌曲；L-5: offset 为负时归零而不是返回空列表。
+    """
+    limit = min(max(limit, 1), 20000)
+    offset = max(offset, 0)
     songs = scanner.get_songs(limit=limit, offset=offset)
     stats = scanner.get_stats()
-    return {"code": 0, "data": {"songs": songs, "total": stats["total_songs"]}}
+    total = stats["total_songs"]
+    return {
+        "code": 0,
+        "data": {
+            "songs": songs,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "returned": len(songs),
+            "truncated": offset + len(songs) < total,
+        },
+    }
 
 
-TRANSCODE_CACHE_DIR = Path("/data/musicnest_transcode")  # 持久化路径，避免容器重启丢失缓存
-TRANSCODE_CACHE_MAX_BYTES = 1024 * 1024 * 1024  # 1GB
+# ===== 收藏 / 播放历史 / 最近添加（P1-7）=====
+
+def _songs_with_index(filepaths: list[str]) -> list[dict]:
+    """把 filepath 列表映射为带 `_idx`（音乐库全量索引）的歌曲字典列表"""
+    by_path: dict[str, tuple[int, dict]] = {}
+    for i, s in enumerate(scanner.iter_songs()):
+        by_path[s.get("filepath", "")] = (i, s)
+    out = []
+    for fp in filepaths:
+        item = by_path.get(fp)
+        if not item:
+            continue
+        idx, song = item
+        song = dict(song)
+        song["_idx"] = idx
+        song["favorite"] = True
+        out.append(song)
+    return out
+
+
+@app.get("/api/music/favorites/ids")
+async def api_music_favorites_ids() -> dict:
+    """P1-7: 仅返回收藏文件路径，供列表页标记爱心（比返回完整歌曲轻量）"""
+    paths = await get_favorite_filepaths()
+    return {"code": 0, "data": {"paths": paths}}
+
+
+@app.get("/api/music/favorites")
+async def api_music_favorites() -> dict:
+    """获取收藏列表"""
+    paths = await get_favorite_filepaths()
+    songs = await asyncio.to_thread(_songs_with_index, paths)
+    return {"code": 0, "data": {"songs": songs, "total": len(songs)}}
+
+
+@app.post("/api/music/favorite")
+async def api_music_favorite(body: dict) -> dict:
+    """切换歌曲收藏状态 {filepath, favorite?}"""
+    filepath = body.get("filepath", "")
+    if not filepath or not isinstance(filepath, str):
+        return {"code": 1, "msg": "缺少 filepath"}
+    if not _is_safe_path(filepath):
+        return {"code": 1, "msg": "非法路径"}
+    new_state = await toggle_favorite(filepath)
+    return {"code": 0, "data": {"favorite": new_state}}
+
+
+@app.get("/api/music/history")
+async def api_music_history(limit: int = 100) -> dict:
+    """获取最近播放（按最近一次播放时间倒序、去重）"""
+    limit = min(max(limit, 1), 500)
+    paths = await get_history_filepaths(limit)
+    songs = await asyncio.to_thread(_songs_with_index, paths)
+    for s in songs:
+        s["favorite"] = False
+    return {"code": 0, "data": {"songs": songs, "total": len(songs)}}
+
+
+@app.get("/api/music/suspects")
+async def api_music_suspects(limit: int = 200) -> dict:
+    """P2-3: 列出疑似脏 tag（缺歌手/缺专辑/乱码），供用户逐条修正
+
+    判定规则保守：仅标记明显异常的条目，避免把正常中文当乱码。
+    """
+    limit = min(max(limit, 1), 2000)
+    snapshot = await asyncio.to_thread(scanner.iter_songs)
+    suspects = []
+    for idx, s in enumerate(snapshot):
+        artist = str(s.get("artist") or "")
+        album = str(s.get("album") or "")
+        title = str(s.get("title") or "")
+        reasons = []
+        if not artist or artist in ("未知歌手", "Unknown Artist"):
+            reasons.append("缺歌手")
+        if not album or album in ("未知专辑", "Unknown Album"):
+            reasons.append("缺专辑")
+        if "\ufffd" in (artist + album + title):
+            reasons.append("乱码")
+        if reasons:
+            item = dict(s)
+            item["_idx"] = idx
+            item["suspect_reason"] = "、".join(reasons)
+            suspects.append(item)
+            if len(suspects) >= limit:
+                break
+    return {"code": 0, "data": {"songs": suspects, "total": len(suspects)}}
+
+
+@app.get("/api/music/recent")
+async def api_music_recent(limit: int = 100) -> dict:
+    """获取最近添加（按文件 mtime 倒序）"""
+    limit = min(max(limit, 1), 1000)
+    snapshot = await asyncio.to_thread(scanner.iter_songs)
+    indexed = list(enumerate(snapshot))
+    indexed.sort(key=lambda x: x[1].get("mtime", 0) or 0, reverse=True)
+    songs = []
+    for idx, s in indexed[:limit]:
+        s = dict(s)
+        s["_idx"] = idx
+        songs.append(s)
+    return {"code": 0, "data": {"songs": songs, "total": len(songs)}}
+
+
+TRANSCODE_CACHE_DIR = Path("/data/musicnest_transcode")  # 持久化路径，避免容器重启丢失缓存TRANSCODE_CACHE_MAX_BYTES = 1024 * 1024 * 1024  # 1GB
 _transcode_locks: dict[str, asyncio.Lock] = {}  # per-file 转码锁，防止并发转码同一文件
 # 转码状态追踪: file_hash -> {"status": "transcoding"|"done"|"failed", "started_at": float, "completed_at": float, "filepath": str}
 _transcode_status: dict[str, dict] = {}
@@ -2490,6 +3002,7 @@ async def _ensure_transcode_cached(filepath: str) -> None:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        probe_stdout = b""
         try:
             probe_stdout, _ = await probe_proc.communicate()
         finally:
@@ -2667,8 +3180,81 @@ async def api_music_proxy(url_hash: str) -> Response:
         return JSONResponse({"code": 1, "msg": str(e)}, status_code=502)
 
 
-# 封面缓存大小上限（200MB），超过时按 mtime 升序清理最老的文件
-_COVER_CACHE_MAX_BYTES = 200 * 1024 * 1024
+@app.get("/api/music/preview")
+async def api_music_preview(request: Request, url: str = "") -> Response:
+    """P1-1: 在线歌曲试听（浏览器直接播放，不占用音箱）
+
+    与 /api/music/proxy 相同的域名白名单 + 逐跳校验，支持 Range 以便拖动进度。
+    """
+    if not url or not _is_allowed_proxy_host(url):
+        return JSONResponse({"code": 1, "msg": "试听 URL 不在白名单"}, status_code=403)
+    headers = dict(KUWO_HEADERS)
+    range_header = request.headers.get("range")
+    if range_header:
+        headers["Range"] = range_header
+    client = await _get_proxy_client()
+    resp = None
+    try:
+        req = client.build_request("GET", url, headers=headers)
+        resp = await client.send(req, stream=True)
+        if resp.status_code not in (200, 206):
+            await resp.aclose()
+            return JSONResponse({"code": 1, "msg": f"音源返回{resp.status_code}"}, status_code=502)
+
+        media_type = resp.headers.get("content-type", "audio/mpeg")
+        passthrough = {}
+        for h in ("content-range", "accept-ranges", "content-length"):
+            if h in resp.headers:
+                passthrough[h] = resp.headers[h]
+
+        async def _stream_and_close():
+            try:
+                async for chunk in resp.aiter_bytes():
+                    yield chunk
+            finally:
+                await resp.aclose()
+
+        return StreamingResponse(
+            _stream_and_close(), status_code=resp.status_code,
+            media_type=media_type, headers=passthrough,
+        )
+    except Exception as e:
+        if resp is not None:
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
+        logger.error(f"[API] /api/music/preview 试听失败: {e}", exc_info=True)
+        return JSONResponse({"code": 1, "msg": str(e)}, status_code=502)
+
+
+@app.get("/api/music/preview/resolve")
+async def api_music_preview_resolve(source: str = "", music_id: str = "") -> dict:
+    """P1-1: 解析在线歌曲的试听地址（返回后由 /api/music/preview 代理播放）"""
+    if not source or not music_id:
+        return {"code": 1, "msg": "缺少 source 或 music_id"}
+    try:
+        if source == "kuwo":
+            from app.search.kuwo import _get_music_formats
+            formats = await _get_music_formats(music_id)
+            for fmt in formats:
+                if fmt.url:
+                    return {"code": 0, "data": {"url": fmt.url, "format": fmt.type}}
+            return {"code": 1, "msg": "未获取到试听地址"}
+        elif source == "netease":
+            from app.search.netease import get_download_url
+            cookie = (config.get("netease", {}) or {}).get("cookie", "")
+            url = await get_download_url(music_id, br=320000, cookie=cookie)
+            if url:
+                return {"code": 0, "data": {"url": url, "format": "mp3"}}
+            return {"code": 1, "msg": "未获取到试听地址（可能需要配置 Cookie）"}
+        return {"code": 1, "msg": f"不支持的音源: {source}"}
+    except Exception as e:
+        logger.warning(f"[Preview] 解析试听地址失败: {e}")
+        return {"code": 1, "msg": f"解析失败: {e}"}
+
+
+# 封面缓存大小上限（200MB），超过时按 mtime 升序清理最老的文件_COVER_CACHE_MAX_BYTES = 200 * 1024 * 1024
 
 
 # 封面缓存清理节流时间戳（清理需 glob+stat 全部缓存文件，放线程执行并限频）
@@ -3006,10 +3592,130 @@ def _rmdir_if_empty_sync(dirpath: str) -> None:
         pass
 
 
+_ANCILLARY_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".lrc", ".txt", ".id3done"}
+
+
+def _cleanup_dir_after_index_delete(dirpath: str) -> None:
+    """M-9: 删除索引内歌曲后清理目录，但不 rmtree 整个目录。
+
+    只删除封面/歌词/ID3 标记等附属文件，并自底向上删除空目录；
+    目录里未入索引的新文件（例如刚下载完成、尚未 scan_new 的歌）会被保留，
+    避免"删旧歌连带删掉新下载"的数据丢失。
+    """
+    if not dirpath or not os.path.isdir(dirpath):
+        return
+    if _has_audio_files(dirpath):
+        return
+    for root, dirs, files in os.walk(dirpath, topdown=False):
+        for fname in files:
+            if os.path.splitext(fname)[1].lower() in _ANCILLARY_EXTS:
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(root, fname))
+        for dname in dirs:
+            _rmdir_if_empty_sync(os.path.join(root, dname))
+        _rmdir_if_empty_sync(root)
+
+
+# ===== P2-3: 元数据 / 封面维护 =====
+
+_ALLOWED_AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".wav", ".ogg", ".ape", ".wma", ".aac"}
+
+
+def _apply_metadata_sync(src: str, metadata: dict, cover_path: str = "") -> bool:
+    """用 ffmpeg 重写标签（-c copy 不重编码），成功后原子替换原文件"""
+    import subprocess
+    src_path = Path(src)
+    tmp_path = src_path.with_name(f"{src_path.stem}.__meta_tmp{src_path.suffix}")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src_path)]
+    if cover_path:
+        cmd += ["-i", cover_path]
+    for key, value in metadata.items():
+        if value:
+            cmd += ["-metadata", f"{key}={value}"]
+    cmd += ["-map", "0:a"]
+    if cover_path:
+        cmd += ["-map", "1:v", "-c:v", "mjpeg", "-disposition:v", "attached_pic"]
+    cmd += ["-c:a", "copy", str(tmp_path)]
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=180)
+        if result.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0:
+            logger.warning("[Metadata] ffmpeg 写入标签失败: %s", result.stderr[-300:])
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            return False
+        os.replace(tmp_path, src_path)
+        return True
+    except Exception as e:
+        logger.warning(f"[Metadata] 写入标签异常: {e}")
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        return False
+
+
+@app.post("/api/music/metadata")
+async def api_music_metadata(body: dict) -> dict:
+    """P2-3: 手动修正歌曲元数据，可选从在线源补齐封面"""
+    filepath = str(body.get("filepath", "") or "")
+    if not filepath or not _is_safe_path(filepath):
+        return {"code": 1, "msg": "非法文件路径"}
+    src = Path(filepath)
+    if not src.is_file() or src.suffix.lower() not in _ALLOWED_AUDIO_EXTS:
+        return {"code": 1, "msg": "文件不存在或不是支持的音频格式"}
+
+    title = str(body.get("title", "") or "").strip()
+    artist = str(body.get("artist", "") or "").strip()
+    album = str(body.get("album", "") or "").strip()
+    if not (title or artist or album):
+        return {"code": 1, "msg": "标题/歌手/专辑至少填写一项"}
+    if any(len(x) > 200 for x in (title, artist, album)):
+        return {"code": 1, "msg": "标签长度不能超过 200 字符"}
+
+    metadata = {"title": title, "artist": artist, "album": album}
+
+    # 封面补齐：从酷我搜索取封面并嵌入（可选）
+    cover_tmp = ""
+    if body.get("fetch_cover"):
+        try:
+            from app.search.kuwo import search as kuwo_search
+            kw = f"{artist} {title}".strip()
+            results = await kuwo_search(kw, limit=1, search_type="song", skip_formats=True)
+            cover_url = results[0].cover if results else ""
+            if cover_url and _is_allowed_proxy_host(cover_url):
+                client = await _get_proxy_client()
+                resp = await client.get(cover_url, timeout=httpx.Timeout(10.0))
+                if resp.status_code == 200 and resp.content:
+                    tmp_dir = Path("/data/tmp_covers")
+                    tmp_dir.mkdir(parents=True, exist_ok=True)
+                    cover_tmp = str(tmp_dir / f"{src.stem[:40]}.jpg")
+                    with open(cover_tmp, "wb") as f:
+                        f.write(resp.content)
+        except Exception as e:
+            logger.warning(f"[Metadata] 在线封面获取失败（继续只改标签）: {e}")
+            cover_tmp = ""
+
+    ok = await asyncio.to_thread(_apply_metadata_sync, str(src), metadata, cover_tmp)
+    if cover_tmp:
+        with contextlib.suppress(OSError):
+            os.remove(cover_tmp)
+    if not ok:
+        return {"code": 1, "msg": "写入标签失败（文件可能损坏或被占用）"}
+
+    # 重新扫描以刷新索引与展示
+    await scanner.scan()
+    song = scanner.get_song_by_filepath(str(src))
+    return {"code": 0, "msg": "已保存", "data": {"song": song} if song else {}}
+
+
 @app.delete("/api/music/song")
 async def api_music_song_delete(request: Request) -> dict:
     """删除单首歌曲（按 filepath 定位，删文件+歌词），如果歌手目录无音频则删歌手目录"""
-    body = await request.json()
+    # M-5: body 非 JSON 时给出明确错误而不是 500
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"code": 1, "msg": "请求体必须是 JSON"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"code": 1, "msg": "请求体必须是 JSON 对象"}, status_code=400)
     filepath = body.get("filepath", "")
     # 兼容旧接口：如果没传 filepath 但传了 index，按 index 查找 filepath
     if not filepath and "index" in body:
@@ -3033,8 +3739,7 @@ async def api_music_song_delete_by_index(index: int) -> dict:
 
 @app.post("/api/music/artist/{artist_name}/delete")
 async def api_music_artist_delete(artist_name: str) -> dict:
-    """删除整个歌手文件夹及其所有歌曲"""
-    import shutil
+    """删除整个歌手文件夹下的已入索引歌曲（M-9: 不 rmtree 未索引文件）"""
     from urllib.parse import unquote
     name = unquote(artist_name)
     # 校验路径安全性
@@ -3048,12 +3753,12 @@ async def api_music_artist_delete(artist_name: str) -> dict:
         if s.get("artist") == name and s.get("filepath")
     ]
     deleted = await asyncio.to_thread(_batch_remove_files, files_to_delete)
-    # 删歌手根目录
+    # 清理空目录与附属文件（保留未入索引的新文件，避免误删）
     for s in songs:
         ap = s.get("artist_path", "")
         if ap and s.get("artist") == name and os.path.isdir(ap):
             if _is_safe_path(ap):
-                await asyncio.to_thread(shutil.rmtree, ap, ignore_errors=True)
+                await asyncio.to_thread(_cleanup_dir_after_index_delete, ap)
             else:
                 logger.error(f"[API] unsafe artist path: {ap}")
             break
@@ -3065,8 +3770,7 @@ async def api_music_artist_delete(artist_name: str) -> dict:
 
 @app.post("/api/music/album/{album_name}/{artist_name}/delete")
 async def api_music_album_delete(album_name: str, artist_name: str) -> dict:
-    """删除整个专辑文件夹"""
-    import shutil
+    """删除整个专辑文件夹下的已入索引歌曲（M-9: 不 rmtree 未索引文件）"""
     from urllib.parse import unquote
     aname = unquote(album_name)
     artname = unquote(artist_name)
@@ -3089,18 +3793,18 @@ async def api_music_album_delete(album_name: str, artist_name: str) -> dict:
     deleted = await asyncio.to_thread(_batch_remove_files, files_to_delete)
     if album_dir and os.path.isdir(album_dir):
         if _is_safe_path(album_dir):
-            await asyncio.to_thread(shutil.rmtree, album_dir, ignore_errors=True)
+            await asyncio.to_thread(_cleanup_dir_after_index_delete, album_dir)
         else:
             logger.error(f"[API] unsafe album path: {album_dir}")
-    # 检查歌手目录是否还有音频（os.walk 递归遍历放入线程）
+    # 检查歌手目录是否还有音频（仅清理附属文件与空目录，不整目录删除）
     artist_path = ""
     for s in songs:
         if s.get("artist") == artname:
             artist_path = s.get("artist_path", "")
             break
-    if artist_path and not await asyncio.to_thread(_has_audio_files, artist_path):
+    if artist_path and os.path.isdir(artist_path):
         if _is_safe_path(artist_path):
-            await asyncio.to_thread(shutil.rmtree, artist_path, ignore_errors=True)
+            await asyncio.to_thread(_cleanup_dir_after_index_delete, artist_path)
         else:
             logger.error(f"[API] unsafe artist path: {artist_path}")
     if deleted > 0:
@@ -3130,11 +3834,14 @@ async def api_monitor_messages(limit: int = 50) -> dict:
 async def api_device_play(body: dict) -> dict:
     """播放 URL（仅限已勾选设备，自动根据设备型号选择 API 和转码）"""
     try:
-        client = await _check_miot()
         device_id = body.get("device_id", "")
         url = body.get("url", "")
         if not device_id or not url:
             return {"code": 1, "msg": "缺少 device_id 或 url"}
+        # L-8: 先做 URL 白名单校验（未登录也拒绝任意地址），只允许本服务流地址或已知音源 CDN
+        if not _is_allowed_device_play_url(url):
+            return {"code": 1, "msg": "URL 不在允许播放的范围（仅本服务 /api/music/ 或已知音源）"}
+        client = await _check_miot()
         # 检查设备是否已勾选
         selections: dict = config.get("device_selections", {})
         if not selections.get(device_id, False):
@@ -3194,10 +3901,16 @@ async def api_device_control(body: dict) -> dict:
 # ===== 播放器 API =====
 
 async def _get_target_device() -> Optional[str]:
-    """获取第一个在线且已勾选的设备"""
+    """获取播放目标设备（P2-2: 优先使用用户选择的设备，否则第一个在线且已勾选的设备）"""
     try:
         devices = await _get_device_list()
         selections: dict = config.get("device_selections", {})
+        preferred = config.get("preferred_device_id", "")
+        if preferred:
+            for d in devices:
+                did = d.get("deviceID", "")
+                if did == preferred and d.get("presence") == "online" and selections.get(did, False):
+                    return did
         for d in devices:
             did = d.get("deviceID", "")
             if d.get("presence") == "online" and selections.get(did, False):
@@ -3232,7 +3945,14 @@ async def _play_on_device(device_id: str, song_index: int) -> bool:
         if not selections.get(device_id, False):
             logger.warning(f"[Player] 设备未勾选: {device_id[:12]}...")
             return False
-        server_host = config.get("server_host", "http://localhost:58092")
+        # H-1: localhost 在容器内指向容器自身，音箱无法拉流，直接给出明确错误
+        server_host = _ensure_server_host()
+        if not server_host or "localhost" in server_host or "127.0.0.1" in server_host:
+            logger.error(
+                "[Player] server_host 仍为 localhost，音箱无法拉取音频；"
+                "请在「系统设置 → 服务地址」填写 NAS 的局域网地址"
+            )
+            return False
 
         # 通过 filepath 找到正确的 scanner 索引（解决子集播放索引错位）
         # 优先用传入的 song_index 从 playlist 取歌（current_index 可能已被并发修改）
@@ -3244,13 +3964,39 @@ async def _play_on_device(device_id: str, song_index: int) -> bool:
             logger.warning("[Player] 当前无歌曲")
             return False
         filepath = song.get("filepath", "")
+        hardware = await _get_device_hardware(device_id)
+        auto_api = config.get("auto_music_api", True)
+        use_music_api = auto_api and needs_music_api(hardware)
+
+        # M-1: 在线歌曲（http URL）走代理播放，不能回落到本地数字索引
+        if filepath.startswith(("http://", "https://")):
+            url_hash = hashlib.md5(filepath.encode()).hexdigest()[:16]
+            _online_urls[url_hash] = (filepath, time.time())
+            _online_urls.move_to_end(url_hash)
+            if len(_online_urls) > 5000:
+                _online_urls.popitem(last=False)
+            url = f"{server_host}/api/music/proxy/{url_hash}"
+            logger.info(f"[Player] 在线歌曲经代理播放: index={song_index} url={url}")
+            client.mark_own_play(device_id)
+            if use_music_api:
+                ok = await client.play_music_url(device_id, url)
+            else:
+                ok = await client.play_url(device_id, url)
+            if ok:
+                play_state._play_start_time = time.monotonic()
+                play_state._pause_elapsed = 0.0
+                # M-2: 切歌后无条件重置时长（取不到时置 0，进度/seek 走"未知时长"分支）
+                play_state.duration = int(song.get("duration") or 0)
+                _create_background_task(record_play_history(filepath), "play_history")
+            return ok
+
         real_index = scanner.get_index_by_filepath(filepath)
         if real_index is None:
             logger.warning(f"[Player] 歌曲 filepath 不在扫描器中: {filepath[-60:]}")
-            real_index = song_index  # fallback：用传入的索引
+            # 不再回落到 song_index（会播放错误歌曲），直接失败并提示
+            return False
 
         # 根据型号决定是否转码
-        hardware = await _get_device_hardware(device_id)
         needs_mp3_flag = needs_mp3(hardware)
         transcode_suffix = "?transcode=1" if needs_mp3_flag else ""
         url = f"{server_host}/api/music/play/{real_index}{transcode_suffix}"
@@ -3267,8 +4013,6 @@ async def _play_on_device(device_id: str, song_index: int) -> bool:
             _create_background_task(_ensure_transcode_cached(filepath), "pretranscode")
 
         # 自动选择播放 API：auto_music_api 开关 + 型号能力（needs_music_api 当前恒 True，保留作扩展点）
-        auto_api = config.get("auto_music_api", True)
-        use_music_api = auto_api and needs_music_api(hardware)
         logger.info(f"[Player] device={device_id[:12]}... hardware={hardware!r} "
                     f"transcode={'yes' if transcode_suffix else 'no'} "
                     f"api={'play_music_url' if use_music_api else 'play_url'}")
@@ -3285,12 +4029,9 @@ async def _play_on_device(device_id: str, song_index: int) -> bool:
             logger.info(f"[Player] UBus 播放命令发送成功: index={song_index} device={device_id[:12]}...")
             play_state._play_start_time = time.monotonic()
             play_state._pause_elapsed = 0.0  # 切歌后重置暂停偏移，避免恢复时回退到旧位置
-            # 从歌曲元数据获取时长，供本地进度估算使用（设备不回报进度时必要）
-            song = play_state.current_song()
-            if song:
-                song_duration = song.get("duration", 0)
-                if isinstance(song_duration, (int, float)) and song_duration > 0:
-                    play_state.duration = int(song_duration)
+            # M-2: 切歌时无条件重置时长；取不到时长置 0（前端显示 --:--，seek 拒绝）
+            play_state.duration = int(song.get("duration") or 0)
+            _create_background_task(record_play_history(filepath), "play_history")
         else:
             logger.error(f"[Player] UBus 播放命令返回失败: index={song_index} device={device_id[:12]}...")
         return ok
@@ -3382,7 +4123,7 @@ async def api_player_state() -> dict:
         state["playlist_length"] = 0  # 表示非 MusicNest 歌单
         state["source"] = "external"  # 标识音箱独立播放，非 MusicNest 歌单
         
-        logger.info(f"[Player] 检测到音箱独立播放: name={song_name} duration={duration}s matched={matched_song is not None}")
+        logger.debug(f"[Player] 检测到音箱独立播放: name={song_name} duration={duration}s matched={matched_song is not None}")
         return {"code": 0, "data": state}
     except Exception as e:
         logger.debug(f"[Player] 检测音箱播放状态失败: {e}")
@@ -3483,6 +4224,25 @@ async def api_player_toggle_play(body: dict) -> dict:
         return {"code": 1, "msg": str(e)}
 
 
+@app.post("/api/player/pause")
+async def api_player_pause(body: dict = None) -> dict:
+    """暂停播放（P1-8: 本机播放接管时用于静音音箱）"""
+    device_id = ((body or {}).get("device_id") or play_state.device_id)
+    try:
+        client = await _check_miot()
+        if not device_id:
+            return {"code": 1, "msg": "未指定播放设备"}
+        async with _play_lock:
+            ok = await client.player_pause(device_id)
+            if ok and play_state.is_playing:
+                play_state._pause_elapsed = time.monotonic() - play_state._play_start_time
+                play_state.is_playing = False
+        return {"code": 0, "data": {"success": ok}}
+    except Exception as e:
+        logger.error(f"[API] /api/player/pause 暂停失败: {e}", exc_info=True)
+        return {"code": 1, "msg": str(e)}
+
+
 @app.post("/api/player/next")
 async def api_player_next() -> dict:
     """下一曲"""
@@ -3566,16 +4326,54 @@ async def api_player_mode(body: dict) -> dict:
 
 @app.post("/api/player/playlist")
 async def api_player_playlist(body: dict) -> dict:
-    """设置播放列表"""
-    songs = body.get("songs", [])
-    if not isinstance(songs, list):
-        return {"code": 1, "msg": "songs 必须是数组"}
+    """编辑播放列表（P1-4: set / insert / remove / clear）"""
+    action = body.get("action", "set")
     async with _play_lock:
-        play_state.playlist = songs
-        if play_state.current_index is not None and play_state.current_index >= len(songs):
+        if action == "set":
+            songs = body.get("songs", [])
+            if not isinstance(songs, list):
+                return {"code": 1, "msg": "songs 必须是数组"}
+            play_state.playlist = songs
+            if play_state.current_index is not None and play_state.current_index >= len(songs):
+                play_state.current_index = None
+                play_state.stop_playing()
+        elif action == "insert":
+            # 插入到指定位置（默认插到当前歌曲之后，即"下一首播放"）
+            songs = body.get("songs", [])
+            if not isinstance(songs, list) or not songs:
+                return {"code": 1, "msg": "songs 必须是非空数组"}
+            try:
+                index = int(body.get("index", (play_state.current_index or 0) + 1))
+            except (TypeError, ValueError):
+                return {"code": 1, "msg": "index 必须是整数"}
+            index = max(0, min(index, len(play_state.playlist)))
+            play_state.playlist[index:index] = songs
+            if play_state.current_index is not None and index <= play_state.current_index:
+                play_state.current_index += len(songs)
+        elif action == "remove":
+            try:
+                index = int(body.get("index", -1))
+            except (TypeError, ValueError):
+                return {"code": 1, "msg": "index 必须是整数"}
+            if index < 0 or index >= len(play_state.playlist):
+                return {"code": 1, "msg": "index 越界"}
+            play_state.playlist.pop(index)
+            if play_state.current_index is not None:
+                if index < play_state.current_index:
+                    play_state.current_index -= 1
+                elif index == play_state.current_index:
+                    play_state.current_index = min(
+                        play_state.current_index, len(play_state.playlist) - 1
+                    ) if play_state.playlist else None
+                    if play_state.current_index is None:
+                        play_state.stop_playing()
+        elif action == "clear":
+            play_state.playlist = []
             play_state.current_index = None
             play_state.stop_playing()
-    logger.info(f"[Player] 歌单已更新: {len(songs)} 首")
+        else:
+            return {"code": 1, "msg": f"未知操作: {action}"}
+    logger.info(f"[Player] 播放列表操作: {action}，当前 {len(play_state.playlist)} 首")
     return {"code": 0, "data": play_state.get_state_dict()}
 
 
@@ -3639,26 +4437,11 @@ async def api_player_progress() -> dict:
 
 # F3: 歌词同步 API
 @app.get("/api/lyrics/current")
-async def api_lyrics_current() -> dict:
+async def api_lyrics_current(full: bool = False) -> dict:
     """获取当前播放歌曲的歌词同步信息
 
     根据 play_state 估算当前播放进度，解析 LRC 歌词文件，
-    返回当前行+前后3行上下文。
-
-    Returns:
-        {
-            "code": 0,
-            "data": {
-                "has_lyrics": bool,
-                "current_index": int,
-                "current_line": str,
-                "next_line": str,
-                "context": [{"index", "time", "text", "is_current"}],
-                "total_lines": int,
-                "current_position": float,  # 当前播放秒数
-                "duration": int,            # 歌曲总时长
-            }
-        }
+    返回当前行+前后3行上下文；full=true 时附带完整歌词行（P0-2 歌词面板）。
     """
     from app.music.lyrics import load_lyrics_file, get_current_lyric, estimate_play_position
 
@@ -3771,8 +4554,13 @@ async def api_player_seek(body: dict) -> dict:
 
 @app.post("/api/player/volume")
 async def api_player_volume(body: dict) -> dict:
-    """设置音量"""
-    volume = body.get("volume", 50)
+    """设置音量（M-3: 统一 clamp 到 0-100，非法值返回错误）"""
+    raw_volume = body.get("volume", 50)
+    try:
+        volume = int(raw_volume)
+    except (TypeError, ValueError):
+        return {"code": 1, "msg": "volume 必须是 0-100 的整数"}
+    volume = max(0, min(100, volume))
     try:
         client = await _check_miot()
         if not client:
@@ -3784,7 +4572,7 @@ async def api_player_volume(body: dict) -> dict:
         if ok:
             async with _play_lock:
                 play_state.volume = volume
-        return {"code": 0, "data": {"success": ok}}
+        return {"code": 0, "data": {"success": ok, "volume": volume}}
     except Exception as e:
         logger.error(f"[API] /api/player/volume 设置音量失败: {e}", exc_info=True)
         return {"code": 1, "msg": str(e)}
@@ -3814,8 +4602,12 @@ async def api_timer_sleep(body: dict) -> dict:
         logger.info(f"[Timer] 智能定时设置: mode={mode}")
         return {"code": 0, "data": {"mode": mode}}
 
-    # 默认倒计时模式
-    minutes = int(body.get("minutes", 30))
+    # 默认倒计时模式（M-5: 非法 minutes 不再 500）
+    raw_minutes = body.get("minutes", 30)
+    try:
+        minutes = int(raw_minutes)
+    except (TypeError, ValueError):
+        return {"code": 1, "msg": "minutes 必须是 1-1440 的整数"}
     if minutes < 1 or minutes > 1440:
         return {"code": 1, "msg": "分钟数需在 1-1440 之间"}
     if _sleep_timer_task:
@@ -3858,14 +4650,22 @@ async def api_timer_sleep_cancel() -> dict:
 async def api_alarm_create(body: dict) -> dict:
     """创建闹钟"""
     alarm_id = str(uuid.uuid4())[:8]
-    hour = int(body.get("hour", 8))
-    minute = int(body.get("minute", 0))
+    # M-5: 非法 hour/minute 不再 500
+    try:
+        hour = int(body.get("hour", 8))
+        minute = int(body.get("minute", 0))
+    except (TypeError, ValueError):
+        return {"code": 1, "msg": "hour/minute 必须是整数"}
     days = body.get("days", [])  # 0=Mon ... 6=Sun
     song_index = body.get("song_index")
     song_hint = body.get("song_hint", "")
 
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return {"code": 1, "msg": "时间格式错误"}
+    if not isinstance(days, list) or any((not isinstance(d, int)) or d < 0 or d > 6 for d in days):
+        return {"code": 1, "msg": "days 必须是 0-6 的整数数组"}
+    if song_index is not None and not isinstance(song_index, int):
+        return {"code": 1, "msg": "song_index 必须是整数"}
 
     task = asyncio.create_task(_alarm_loop(alarm_id, hour, minute, days, song_index))
     _alarm_tasks[alarm_id] = task
@@ -3912,7 +4712,10 @@ async def api_playlist_list() -> dict:
 @app.post("/api/playlist")
 async def api_playlist_create(body: dict) -> dict:
     """创建歌单 {name}"""
-    name = body.get("name", "").strip()
+    raw_name = body.get("name", "")
+    if not isinstance(raw_name, str):
+        return {"code": 1, "msg": "歌单名称必须是字符串"}
+    name = raw_name.strip()
     if not name:
         return {"code": 1, "msg": "歌单名称不能为空"}
     playlists = config.get("playlists", [])
@@ -4017,63 +4820,206 @@ _REDACTED_CONFIG_KEYS = (
     "_auth_lp_url", "_auth_device_id", "netease_cookie",
 )
 
+# M-8: 凭据与"业务结构化数据"不允许走通用 /api/config 写入——
+# 凭据只走 /api/devices/auth 受控流程，歌单/闹钟/设备勾选各有专用端点。
+_CONFIG_WRITE_BLOCKED_KEYS = (
+    "miot_token", "miot_user_id", "miot_device_id", "miot_ssecurity",
+    "miot_pass_token", "device_selections", "voice_commands",
+    "playlists", "playlist_sync", "alarms",
+)
+
+# 允许 POST 但实际忽略的键（GET 返回体原样回传时用于对齐契约，M-10）
+_CONFIG_IGNORED_KEYS = ("version", "netease_cookie")
+
+# Cookie 脱敏哨兵：GET 不回显明文，POST 收到哨兵/空值视为"不修改"
+_COOKIE_SENTINEL = "******"
+
+# 数值型配置的取值范围（S-3：拒绝类型正确但语义离谱的值）
+_CONFIG_NUM_RANGES = {
+    "poll_interval": (0.1, 10.0),
+    "media_watcher_interval": (0.1, 10.0),
+    "log_lines": (10, 5000),
+    "auto_scan_interval": (0, 10080),
+    "playlist_sync_interval": (60, 86400),
+    "download.max_concurrent": (1, 6),
+}
+
 
 def _redact_config(data: dict) -> dict:
-    """脱敏配置：凭据类字段置空，防止未授权 GET 一次性拿到全部账号凭据"""
+    """脱敏配置：凭据类字段置空，防止未授权 GET 一次性拿到全部账号凭据
+
+    S-2：附带 netease_cookie_set 标志，前端据此显示"已配置"而不是把空值当真实值回写。
+    """
     out = dict(data)
     for k in _REDACTED_CONFIG_KEYS:
         if k in out:
             out[k] = ""
     netease = out.get("netease")
+    cookie_set = False
     if isinstance(netease, dict):
+        cookie_set = bool(netease.get("cookie"))
         out["netease"] = {**netease, "cookie": ""}
+    out["netease_cookie_set"] = cookie_set
     return out
+
+
+def _config_type_ok(default_val, value) -> bool:
+    """按默认配置的类型判断写入值是否合法（bool 与 int 严格区分）"""
+    if isinstance(default_val, bool):
+        return isinstance(value, bool)
+    if isinstance(default_val, (int, float)):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(default_val, str):
+        return isinstance(value, str)
+    if isinstance(default_val, list):
+        return isinstance(value, list)
+    if isinstance(default_val, dict):
+        return isinstance(value, dict)
+    return True
+
+
+def _validate_config_updates(body: dict) -> None:
+    """S-3：按 DEFAULT_CONFIG 递归校验类型，不合法直接 400（副作用前完成）"""
+    for key, value in body.items():
+        if key in _CONFIG_IGNORED_KEYS:
+            continue
+        default_val = DEFAULT_CONFIG.get(key, None)
+        if key not in DEFAULT_CONFIG:
+            raise HTTPException(status_code=400, detail=f"未知配置键: {key}")
+        if not _config_type_ok(default_val, value):
+            raise HTTPException(status_code=400, detail=f"配置键 {key} 类型错误")
+        if isinstance(default_val, dict) and isinstance(value, dict):
+            for sub_key, sub_val in value.items():
+                sub_default = default_val.get(sub_key, None)
+                if sub_key not in default_val:
+                    raise HTTPException(
+                        status_code=400, detail=f"未知配置键: {key}.{sub_key}"
+                    )
+                if not _config_type_ok(sub_default, sub_val):
+                    raise HTTPException(
+                        status_code=400, detail=f"配置键 {key}.{sub_key} 类型错误"
+                    )
+                rng = _CONFIG_NUM_RANGES.get(f"{key}.{sub_key}")
+                if rng and isinstance(sub_val, (int, float)):
+                    if not (rng[0] <= sub_val <= rng[1]):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"{key}.{sub_key} 取值需在 {rng[0]}-{rng[1]} 之间",
+                        )
+        rng = _CONFIG_NUM_RANGES.get(key)
+        if rng and isinstance(value, (int, float)):
+            if not (rng[0] <= value <= rng[1]):
+                raise HTTPException(
+                    status_code=400, detail=f"{key} 取值需在 {rng[0]}-{rng[1]} 之间"
+                )
+        # P2-4: 命名预设只允许内置选项，避免用户手写模板出错
+        if key == "download" and isinstance(value, dict) and "naming_preset" in value:
+            if value["naming_preset"] not in ("artist_album_title", "artist_title", "title"):
+                raise HTTPException(status_code=400, detail="download.naming_preset 取值非法")
+
+
+def _merge_config_updates(current: dict, updates: dict) -> dict:
+    """递归合并配置（dict 子键合并而非整体覆盖），避免遗漏字段被清空"""
+    merged = copy.deepcopy(current)
+    for key, value in updates.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _merge_config_updates(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _validate_music_path(raw) -> str:
+    """S-4：music_path 只允许落在预置挂载点（/music 或 MUSIC_MOUNT）内"""
+    mp = str(raw or "").strip()
+    if not mp:
+        raise HTTPException(status_code=400, detail="music_path 不能为空")
+    real = Path(os.path.realpath(mp))
+    allowed_roots = []
+    for r in (os.environ.get("MUSIC_PATH", "/music"), "/music"):
+        try:
+            allowed_roots.append(Path(os.path.realpath(r)))
+        except Exception:
+            continue
+    if not allowed_roots:
+        raise HTTPException(status_code=400, detail="music_path 挂载点不可用")
+    if not any(real == root or real.is_relative_to(root) for root in allowed_roots):
+        raise HTTPException(
+            status_code=400,
+            detail="music_path 必须位于预置挂载点内（/music 或 MUSIC_PATH 指定的目录）",
+        )
+    if not real.is_dir():
+        raise HTTPException(status_code=400, detail=f"music_path 不存在或不是目录: {mp}")
+    return str(real)
 
 
 @app.post("/api/config")
 async def api_config(body: dict) -> dict:
     """更新配置"""
-    # B11: 合并 netease_cookie 到 netease 嵌套结构后一次性 update，避免双重保存
-    cookie_val = body.get("netease_cookie", "")
-    if cookie_val:
-        logger.info("[Config] 网易云 Cookie 已更新: %d 字符", len(cookie_val))
-        # 将 netease_cookie 合并到 netease 嵌套结构
-        netease_config = config.get("netease", {})
-        if isinstance(netease_config, dict):
-            netease_config["cookie"] = cookie_val
-            body["netease"] = netease_config
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
 
-    # 键白名单：只接受 DEFAULT_CONFIG 里声明过的键，防止任意键写入
-    # （典型攻击：把 music_path 改成 "/" 后，_is_safe_path 以 "/" 为根，
-    #   扫描/删除端点等于放开全盘）
-    unknown = [k for k in body if k not in DEFAULT_CONFIG and k != "netease_cookie"]
-    if unknown:
-        raise HTTPException(status_code=400, detail=f"未知配置键: {', '.join(sorted(unknown)[:5])}")
+    # M-8：凭据/结构化业务数据不允许走通用配置写入
+    blocked = [k for k in body if k in _CONFIG_WRITE_BLOCKED_KEYS]
+    if blocked:
+        raise HTTPException(
+            status_code=400,
+            detail=f"配置键不允许通过该接口写入: {', '.join(sorted(blocked)[:5])}",
+        )
 
-    # music_path 校验：必须是绝对路径、存在、是目录，且不能是文件系统根
-    if "music_path" in body:
-        mp = str(body["music_path"] or "").strip()
-        if not mp:
-            raise HTTPException(status_code=400, detail="music_path 不能为空")
-        real = os.path.realpath(mp)
-        if real == os.path.sep:
-            raise HTTPException(status_code=400, detail="music_path 不允许为文件系统根目录")
-        if not os.path.isdir(real):
-            raise HTTPException(status_code=400, detail=f"music_path 不存在或不是目录: {mp}")
+    # S-2：嵌套 netease.cookie 的空值/哨兵值视为"不修改"，避免静默清空已存凭据
+    updates = copy.deepcopy(body)
+    netease_patch = updates.get("netease")
+    if isinstance(netease_patch, dict):
+        cookie = netease_patch.get("cookie", None)
+        if cookie is None or not str(cookie).strip() or str(cookie).strip() == _COOKIE_SENTINEL:
+            netease_patch.pop("cookie", None)
+        if not netease_patch:
+            updates.pop("netease", None)
 
-    config.update(body)
+    # 兼容旧写法 netease_cookie（顶层字符串），空值同样忽略
+    cookie_val = updates.pop("netease_cookie", "")
+    if cookie_val and str(cookie_val).strip() not in ("", _COOKIE_SENTINEL):
+        updates.setdefault("netease", {})
+        if isinstance(updates["netease"], dict):
+            updates["netease"]["cookie"] = str(cookie_val).strip()
+            logger.info("[Config] 网易云 Cookie 已更新: %d 字符", len(str(cookie_val).strip()))
+
+    # M-10: 兼容旧前端顶层 flac_priority 写法，映射到 download.flac_priority
+    legacy_flac = updates.pop("flac_priority", None)
+    if legacy_flac is not None:
+        updates.setdefault("download", {})
+        if isinstance(updates["download"], dict):
+            updates["download"]["flac_priority"] = bool(legacy_flac)
+
+    updates.pop("version", None)
+
+    # S-3：先完成全部校验，再落盘（避免"500 但配置已改"的半生效状态）
+    _validate_config_updates(updates)
+
+    if "music_path" in updates:
+        updates["music_path"] = _validate_music_path(updates["music_path"])
+
+    old_music_path = config.get("music_path", "/music")
+    merged = _merge_config_updates(config.get_all(), updates)
+    config.update(merged)
+
+    # S-4：music_path 变更后同步扫描器根目录并重建索引
+    if "music_path" in updates and updates["music_path"] != old_music_path:
+        scanner.set_music_path(updates["music_path"])
+        _create_background_task(scanner.scan(), "rescan_after_music_path")
 
     # 如果更新了定时扫描间隔，实时生效
-    if "auto_scan_interval" in body:
-        scanner.set_auto_scan(int(body["auto_scan_interval"]))
+    if "auto_scan_interval" in updates:
+        scanner.set_auto_scan(int(updates["auto_scan_interval"]))
 
     # 如果更新了语音引擎开关，实时生效
-    if "voice_engine_enabled" in body:
-        voice_engine.enabled = bool(body["voice_engine_enabled"])
+    if "voice_engine_enabled" in updates:
+        voice_engine.enabled = bool(updates["voice_engine_enabled"])
 
     # 如果更新了对话监控开关，实时生效
-    if "conversation_monitor_enabled" in body:
-        enabled = bool(body["conversation_monitor_enabled"])
+    if "conversation_monitor_enabled" in updates:
+        enabled = bool(updates["conversation_monitor_enabled"])
         if enabled and miot_client:
             if monitor is None or not monitor.is_running:
                 await _start_monitor()
@@ -4083,13 +5029,13 @@ async def api_config(body: dict) -> dict:
                 await monitor.stop()
                 logger.info("[Config] 对话监控已实时停止")
 
-    # 如果更新了 poll_interval，通知日志
-    if "poll_interval" in body and monitor and monitor.is_running:
-        logger.info("轮询间隔已更新，需重启服务后生效")
-
     # 如果更新了 debug_logging，重新设置调试日志
-    if "debug_logging" in body:
+    if "debug_logging" in updates:
         _setup_debug_logging()
+
+    # 轮询间隔 / 轨道2 开关变更后重启监控使其立即生效
+    if any(k in updates for k in ("poll_interval", "media_watcher_interval", "media_watcher_enabled")):
+        _restart_monitor_if_running()
 
     return {"code": 0, "data": _redact_config(config.get_all())}
 
@@ -4102,6 +5048,49 @@ async def api_get_config() -> dict:
 
 # ===== 语音指令 CRUD API =====
 
+# H-2: 允许的指令类型（来自 VoiceEngine 优先级表）与参数取值
+_KNOWN_VOICE_TYPES = {
+    "play_song", "play_playlist", "set_play_mode", "set_volume", "next", "previous",
+    "stop", "download_current", "download", "create_alarm", "sleep_timer",
+    "sleep_timer_end_song", "sleep_timer_end_album", "cancel_timer",
+    "query_current_song", "seek_forward", "seek_backward", "seek_start",
+    "play_artist", "play_favorite", "play_recent",
+}
+_VOICE_MODE_PARAMS = {"random", "single", "loop", "order"}
+_VOICE_VOLUME_PARAMS = {"absolute", "up", "down"}
+
+
+def _validate_voice_command_payload(body: dict, *, partial: bool = False) -> None:
+    """H-2：校验语音指令配置，非法直接 400，避免 null/字符串 keywords 打挂整条链路"""
+    cmd_type = body.get("type", None)
+    if cmd_type is not None or not partial:
+        if cmd_type not in _KNOWN_VOICE_TYPES:
+            raise HTTPException(status_code=400, detail=f"未知的指令类型: {cmd_type}")
+
+    if "keywords" in body or not partial:
+        keywords = body.get("keywords", None)
+        if not isinstance(keywords, list):
+            raise HTTPException(status_code=400, detail="keywords 必须是字符串数组")
+        if not keywords:
+            raise HTTPException(status_code=400, detail="keywords 不能为空")
+        if not all(isinstance(k, str) and k.strip() for k in keywords):
+            raise HTTPException(status_code=400, detail="keywords 必须是非空字符串数组")
+
+    if "enabled" in body or not partial:
+        if not isinstance(body.get("enabled", True), bool):
+            raise HTTPException(status_code=400, detail="enabled 必须是布尔值")
+
+    param = body.get("param", None)
+    effective_type = cmd_type
+    if param is not None:
+        if not isinstance(param, str):
+            raise HTTPException(status_code=400, detail="param 必须是字符串")
+        if effective_type == "set_play_mode" and param not in _VOICE_MODE_PARAMS:
+            raise HTTPException(status_code=400, detail=f"set_play_mode 的 param 非法: {param}")
+        if effective_type == "set_volume" and param not in _VOICE_VOLUME_PARAMS:
+            raise HTTPException(status_code=400, detail=f"set_volume 的 param 非法: {param}")
+
+
 @app.get("/api/voice/commands")
 async def api_voice_commands() -> dict:
     """获取所有语音指令"""
@@ -4111,13 +5100,11 @@ async def api_voice_commands() -> dict:
 @app.post("/api/voice/commands")
 async def api_voice_add_command(body: dict) -> dict:
     """添加语音指令"""
-    cmd_type = body.get("type", "play_song")
+    _validate_voice_command_payload(body)
+    cmd_type = body.get("type")
     keywords = body.get("keywords", [])
     param = body.get("param")
     enabled = body.get("enabled", True)
-
-    if not keywords:
-        return {"code": 1, "msg": "关键词列表不能为空"}
 
     cmd = VoiceCommand(type=cmd_type, keywords=keywords, param=param, enabled=enabled)
     voice_engine.add_command(cmd)
@@ -4134,12 +5121,15 @@ async def api_voice_update_command(index: int, body: dict) -> dict:
         return {"code": 1, "msg": "索引越界"}
 
     old = commands[index]
-    updated = VoiceCommand(
-        type=body.get("type", old.type),
-        keywords=body.get("keywords", old.keywords),
-        param=body.get("param", old.param),
-        enabled=body.get("enabled", old.enabled),
-    )
+    merged = {
+        "type": body.get("type", old.type),
+        "keywords": body.get("keywords", old.keywords),
+        "param": body.get("param", old.param),
+        "enabled": body.get("enabled", old.enabled),
+    }
+    _validate_voice_command_payload(merged)
+
+    updated = VoiceCommand(**merged)
 
     all_cmds = voice_engine.commands
     all_cmds[index] = updated
@@ -4308,13 +5298,20 @@ async def api_download_album(body: dict) -> dict:
     if not source or not album_id:
         return {"code": 1, "msg": "缺少 source 或 album_id"}
 
+    tracks = []
     if source == "netease":
         from app.search.netease import get_album_tracks
         cookie = config.get("netease", {}).get("cookie", "")
         tracks = await get_album_tracks(album_id, cookie=cookie)
+    elif source == "kuwo":
+        # P2-5: 酷我整张专辑下载（复用 get_album_detail 的曲目列表）
+        from app.search.kuwo import get_album_detail as kuwo_album_detail
+        detail = await kuwo_album_detail(album_id)
+        tracks = detail.get("tracks", []) if isinstance(detail, dict) else []
+        if not album_name:
+            album_name = detail.get("name", "") if isinstance(detail, dict) else ""
     else:
-        # 酷我不支持专辑下载
-        return {"code": 1, "msg": "酷我暂不支持专辑下载"}
+        return {"code": 1, "msg": f"暂不支持该音源的专辑下载: {source}"}
 
     if not tracks:
         return {"code": 1, "msg": "未获取到专辑歌曲"}
@@ -4374,6 +5371,23 @@ async def api_download_retry(task_id: str) -> dict:
     return {"code": 0, "msg": "已重新加入队列"}
 
 
+@app.post("/api/download/tasks/retry_failed")
+async def api_download_retry_failed() -> dict:
+    """P2-4: 批量重试所有失败任务"""
+    count = await retry_all_failed()
+    logger.info(f"[Download] 批量重试失败任务: {count} 个")
+    return {"code": 0, "data": {"count": count}}
+
+
+@app.post("/api/download/tasks/{task_id}/cancel")
+async def api_download_cancel(task_id: str) -> dict:
+    """P2-4: 取消等待中的下载任务（下载中的任务不可中断）"""
+    ok = await cancel_task(task_id)
+    if not ok:
+        return {"code": 1, "msg": "任务不存在或已在下载中，无法取消"}
+    return {"code": 0, "msg": "已取消"}
+
+
 @app.delete("/api/download/tasks/{task_id}")
 async def api_download_delete_task(task_id: str) -> dict:
     """删除下载任务"""
@@ -4382,9 +5396,11 @@ async def api_download_delete_task(task_id: str) -> dict:
 
 
 @app.post("/api/download/tasks/clear")
-async def api_download_clear_tasks() -> dict:
-    """清空已完成的任务"""
-    await clear_finished_tasks()
+async def api_download_clear_tasks(status: str = "success") -> dict:
+    """清空下载任务（L-6: 默认只清成功，失败记录需显式 status=error/all）"""
+    if status not in ("success", "error", "all"):
+        return {"code": 1, "msg": "status 仅支持 success/error/all"}
+    await clear_finished_tasks(status)
     return {"code": 0, "msg": "已清空"}
 
 
@@ -4468,28 +5484,36 @@ async def api_playlist_sync_add(body: dict) -> dict:
         return {"code": 1, "msg": f"添加歌单失败: {e}"}
 
 
-@app.delete("/api/playlist-sync/{pl_index}")
-async def api_playlist_sync_remove(pl_index: int) -> dict:
-    """移除歌单监听"""
+def _find_playlist_sync_index(source: str, pl_id: str) -> int:
+    """M-11: 用 source+id 定位监听歌单，避免数组下标在列表变动后偏移"""
     playlists = config.get("playlist_sync", [])
-    if pl_index < 0 or pl_index >= len(playlists):
+    for i, pl in enumerate(playlists):
+        if str(pl.get("source", "")) == source and str(pl.get("id", "")) == str(pl_id):
+            return i
+    return -1
+
+
+@app.delete("/api/playlist-sync/{source}/{pl_id}")
+async def api_playlist_sync_remove(source: str, pl_id: str) -> dict:
+    """移除歌单监听（按 source + 歌单 ID 定位）"""
+    playlists = config.get("playlist_sync", [])
+    idx = _find_playlist_sync_index(source, pl_id)
+    if idx < 0:
         return {"code": 1, "msg": "歌单不存在"}
-    removed = playlists.pop(pl_index)
+    removed = playlists.pop(idx)
     config.set("playlist_sync", playlists)
     logger.info(f"[PlaylistSync] 移除歌单: {removed.get('name', '')}")
     return {"code": 0, "msg": "已移除"}
 
 
-@app.post("/api/playlist-sync/{pl_index}/refresh")
-async def api_playlist_sync_refresh(pl_index: int) -> dict:
-    """立即刷新指定歌单（触发同步）"""
-    playlists = config.get("playlist_sync", [])
-    if pl_index < 0 or pl_index >= len(playlists):
+@app.post("/api/playlist-sync/{source}/{pl_id}/refresh")
+async def api_playlist_sync_refresh(source: str, pl_id: str) -> dict:
+    """立即刷新指定歌单（按 source + 歌单 ID 定位，触发同步）"""
+    idx = _find_playlist_sync_index(source, pl_id)
+    if idx < 0:
         return {"code": 1, "msg": "歌单不存在"}
-
-    pl = playlists[pl_index]
-    source = pl.get("source", "")
-    pl_id = pl.get("id", "")
+    playlists = config.get("playlist_sync", [])
+    pl = playlists[idx]
     pl_name = pl.get("name", "")
 
     if source == "netease":
@@ -4502,23 +5526,33 @@ async def api_playlist_sync_refresh(pl_index: int) -> dict:
     new_tracks = [t for t in tracks if t.id not in synced]
 
     count = 0
+    failed = 0
     flac_priority = config.get("download", {}).get("flac_priority", True)
     fmt = "flac" if flac_priority else "mp3"
 
     for track in new_tracks:
         task_id = f"{source}_sync_{pl_id}_{track.id}"
-        await add_task(
-            task_id=task_id,
-            source=source,
-            music_id=track.id.replace(f"{source}_", ""),
-            title=track.title,
-            artist=track.artist,
-            album=track.album,
-            cover_url=track.cover or "",
-            format_type=fmt,
-        )
-        await record_sync(source, pl_id, track.id)
-        count += 1
+        try:
+            await add_task(
+                task_id=task_id,
+                source=source,
+                music_id=track.id.replace(f"{source}_", ""),
+                title=track.title,
+                artist=track.artist,
+                album=track.album,
+                cover_url=track.cover or "",
+                format_type=fmt,
+            )
+            await record_sync(source, pl_id, track.id)
+            count += 1
+        except Exception as e:
+            failed += 1
+            logger.warning(f"[PlaylistSync] 单曲入队失败: {track.id} err={e}")
+
+    # P2-7: 记录最近一次同步时间，供前端展示同步时间线
+    pl["last_sync_at"] = time.time()
+    pl["last_sync_new"] = count
+    config.set("playlist_sync", playlists)
 
     logger.info(f"[PlaylistSync] 手动同步歌单 [{pl_name}]: 新增 {count} 首待下载")
     return {
@@ -4527,6 +5561,8 @@ async def api_playlist_sync_refresh(pl_index: int) -> dict:
             "total_tracks": len(tracks),
             "new_tracks": count,
             "synced_tracks": len(synced),
+            "failed_tracks": failed,
+            "last_sync_at": pl["last_sync_at"],
         },
     }
 
@@ -4535,8 +5571,10 @@ async def api_playlist_sync_refresh(pl_index: int) -> dict:
 
 @app.post("/api/netease/verify-cookie")
 async def api_netease_verify_cookie(body: dict) -> dict:
-    """验证网易云 Cookie"""
-    cookie = body.get("cookie", "")
+    """验证网易云 Cookie（S-2: 未传 cookie 时验证已保存的 Cookie）"""
+    cookie = str(body.get("cookie", "") or "").strip()
+    if not cookie:
+        cookie = (config.get("netease", {}) or {}).get("cookie", "") or ""
     if not cookie:
         return {"code": 1, "msg": "请输入 Cookie"}
     valid = await netease_verify_cookie(cookie)
