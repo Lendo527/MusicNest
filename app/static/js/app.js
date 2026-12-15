@@ -1836,6 +1836,9 @@ async function loadConfig() {
         document.getElementById('cfgMediaWatcher').checked = r.data.media_watcher_enabled !== false;
         document.getElementById('cfgMediaWatcherInterval').value = r.data.media_watcher_interval ?? 1.5;
         document.getElementById('cfgVoiceFeedback').checked = !!r.data.voice_feedback_enabled;
+        document.getElementById('cfgNativeGuardMode').value = r.data.native_guard_mode || 'enforce';
+        document.getElementById('cfgTtsDuck').checked = !!r.data.tts_duck_enabled;
+        document.getElementById('cfgTtsDuckVolume').value = r.data.tts_duck_volume ?? 15;
         document.getElementById('cfgAggregateSearch').checked = r.data.aggregate_search_enabled !== false;
         document.getElementById('cfgAutoMusicApi').checked = r.data.auto_music_api !== false;
         document.getElementById('cfgPlaylistSyncInterval').value = r.data.playlist_sync_interval ?? 600;
@@ -1860,6 +1863,9 @@ async function saveConfig() {
         media_watcher_enabled: document.getElementById('cfgMediaWatcher').checked,
         media_watcher_interval: parseFloat(document.getElementById('cfgMediaWatcherInterval').value) || 1.5,
         voice_feedback_enabled: document.getElementById('cfgVoiceFeedback').checked,
+        native_guard_mode: document.getElementById('cfgNativeGuardMode').value,
+        tts_duck_enabled: document.getElementById('cfgTtsDuck').checked,
+        tts_duck_volume: parseInt(document.getElementById('cfgTtsDuckVolume').value) || 0,
         aggregate_search_enabled: document.getElementById('cfgAggregateSearch').checked,
         auto_music_api: document.getElementById('cfgAutoMusicApi').checked,
         playlist_sync_interval: parseInt(document.getElementById('cfgPlaylistSyncInterval').value) || 600,
@@ -1900,6 +1906,7 @@ function _configFields() {
         'cfgNeteaseCookie', 'cfgFlacPriority', 'cfgMaxConcurrent', 'cfgNamingPreset', 'cfgMediaWatcher',
         'cfgMediaWatcherInterval', 'cfgVoiceFeedback', 'cfgAggregateSearch',
         'cfgAutoMusicApi', 'cfgPlaylistSyncInterval', 'cfgLogLines',
+        'cfgNativeGuardMode', 'cfgTtsDuck', 'cfgTtsDuckVolume',
     ];
     const out = {};
     for (const id of ids) {
@@ -2302,7 +2309,10 @@ async function saveVoiceCmd(index) {
         enabled: document.getElementById('vcEnabled_' + cmdId).checked,
     };
 
-    const res = await api('/api/voice/commands/' + index, {
+    // N-7: 有稳定 id 时按 id 更新，避免数组下标在并发编辑时漂移
+    const url = c.id ? '/api/voice/commands/by-id/' + encodeURIComponent(c.id)
+                     : '/api/voice/commands/' + index;
+    const res = await api(url, {
         method: 'PUT',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(body)
@@ -2344,7 +2354,14 @@ async function saveNewVoiceCmd() {
 
 async function deleteVoiceCmd(index) {
     if (!confirm('确定要删除第 ' + index + ' 条指令吗？')) return;
-    const r = await api('/api/voice/commands/' + index, { method: 'DELETE' });
+    // N-7: 优先按稳定 id 删除
+    let url = '/api/voice/commands/' + index;
+    try {
+        const list = await api('/api/voice/commands');
+        const cmd = (list.data || [])[index];
+        if (cmd && cmd.id) url = '/api/voice/commands/by-id/' + encodeURIComponent(cmd.id);
+    } catch (e) { /* 回退到索引删除 */ }
+    const r = await api(url, { method: 'DELETE' });
     if (r.code === 0) {
         loadVoiceCommands();
     } else {

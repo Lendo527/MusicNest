@@ -169,3 +169,112 @@
 | `app/routers/voice.py` | `/api/voice/*`、`/api/monitor/*`、`/api/alarm*`、`/api/playlist*` |
 | `app/routers/config.py` | `/api/status`、`/api/sources/health`、`/api/config*`、`/api/devices*`、`/api/logs`、`/api/update/check`、`/api/netease/verify-cookie` |
 | `app/static/js/app.js` | 原 `index.html` 内联脚本（ESM），末尾 `window.MN` 桥接供内联事件调用 |
+
+---
+
+# 第二轮：拦截链路与周边缺陷（REVIEW-2026-12-15-round2）
+
+依据 `REVIEW-2026-12-15-round2-interception.html` 全量实施。报告使用拆分前的 `main.py` 行号，本轮按当前结构对应：
+`main.py` 的拦截/语音逻辑现在位于 `app/core.py`，端点位于 `app/routers/*`，轨道1/轨道2 分别位于
+`app/engine/monitor.py`、`app/engine/media_watcher.py`。
+
+## 与首轮重叠项核对（不重复修改）
+
+| 报告引用 | 首轮状态 | 本轮处理 |
+|---|---|---|
+| M-6（5s 认领窗口） | 已修（认领窗口对齐 30s） | 沿用，未改 |
+| H-3（monitor 泄漏） | 已修（重启前停旧实例） | 本轮 `_start_monitor/_stop_monitor` 复用 |
+| M-4（设备勾选快照） | 已修（每轮重读 selections） | 沿用 |
+| H-2（语音配置校验） | 已修 | 新增 `id` 字段不影响校验 |
+| P0-3（歌单播放）/ P0-4（语音反馈）/ P2-1（匹配脆）/ L-1（轮询 INFO） | 已修 | 沿用；P0-4 作为 D 档可选开关保留 |
+| 首轮记录的 `TRANSCODE_CACHE_MAX_BYTES` / `_COVER_CACHE_MAX_BYTES` NameError | 上一轮仅记录未修 | 本轮修复（见下） |
+
+## V-1 ~ V-12
+
+| 编号 | 改动要点 | 文件 | 验证 |
+|---|---|---|---|
+| V-1 | 拦截不再用 `handled` 过滤：只要内容不是我们下发的就 `stop_all_media`；`handled` 只用于避免同一 query 被双轨重复执行 | `media_watcher.py:_on_playback_started` | C4（无 query 仍 stop）/C7（handled 仍 stop、不重复执行）PASS |
+| V-2 | 起播判定 = status 0→1 **或** status 恒为 1 但曲目指纹变化 | `media_watcher.py:_watch_device` | C2 PASS（旧实现为 0 次） |
+| V-3 | 15s 自播窗口升级为"窗口 + 曲目指纹（标题归一化+时长±3s）"，指纹不一致立即按原生处理；指纹缺失保守回退并记 WARNING | `media_watcher.py:_matches_own_track`、`miot/client.py:set_own_track/get_own_track` | C8/C8b PASS |
+| V-4 | 冷却按 `(设备, query/指纹)` 维度，5s；不同指令不共享 | `media_watcher.py` | C3（同 query 只拦 1 次）/C9（不同 query 各拦 1 次，共 2）PASS |
+| V-5 | 首拉只跳过 `age > 15s` 的历史，窗口内消息照常处理 | `monitor.py` `FIRST_PULL_SKIP_SEC` | C1 PASS（1s 前消息被处理且不重复） |
+| V-6 | `_start_media_watcher` / `_stop_media_watcher` 独立；配置项成对启停；默认 `conversation_monitor_enabled=true` | `core.py`、`routers/config.py`、`config.py` | C10 PASS；`/api/config` 读写验证 |
+| V-7 | 本地播放/上下首/歌单：压制块内只做 stop+状态，`play_music_url` 移到压制结束后；播后 0.6s 校验 status，未起播补发一次 | `core.py`、`routers/player.py`、`_play_with_verify` | 代码路径复核 + C⑤；无真机，播放侧仅逻辑级验证 |
+| V-8 | `get_latest_ask` 请求级 3s 超时、轨道2 状态请求 3s、轨道1 单设备 3.5s；回调用队列 worker 串行消费，轮询不再被搜索阻塞 | `miot/client.py`、`monitor.py`、`media_watcher.py` | C1/C6 队列路径 PASS；超时分支为代码走查 |
+| V-9 | 3s 内同一 query 已在其它设备处理则跳过（多设备回声去重） | `core.py:_is_cross_device_duplicate` | 逻辑级验证（无多设备） |
+| V-10 | status 兼容 `"1"` / `{"value":1}` / `true`；detail 同时解析 name/duration/position（毫秒自动换算） | `media_watcher.py:_parse_status_detail` | C5 PASS（4 种形态均为 1） |
+| V-11 | 运行期设备增补 `update_devices`；60s 设备刷新任务，失败按 30→300s 退避；`/api/monitor/status` 暴露 `last_error` 与各设备失败数 | `monitor.py`、`media_watcher.py`、`core.py:_device_refresh_loop`、`routers/voice.py` | 接口 200 结构校验；退避为代码走查 |
+| V-12 | `_play_lock` 内不再做设备 IO：播放/切歌/暂停/恢复/音量/智能恢复/媒体拦截全部改为"锁内算状态 → 锁外 IO → 回锁写状态" | `core.py`、`routers/player.py` | 冒烟 + 浏览器回归；并发时序为代码走查 |
+
+## A ~ E 档
+
+| 档 | 落地内容 | 验证 |
+|---|---|---|
+| A① | 独立 `_start_media_watcher` / `_stop_media_watcher`，可与轨道1 分开启停 | C10 + 配置接口 |
+| A② | `conversation_monitor_enabled` 默认 `true` | C10 PASS |
+| A③ | 开关成对启停（关对话监控同时停轨道2；关轨道2 立即停实例） | `routers/config.py` 实时生效分支 |
+| A④ | 设备列表失败退避重试（30s 起、上限 300s），成功恢复基础间隔 | `_device_refresh_loop` 代码走查 |
+| A⑤ | `last_error` + 各设备 `failures` 状态 | `/api/monitor/status` 200 且含 `media_watcher` |
+| B①-④ | `_parse_status` 增补曲目信息；指纹随 `mark_own_play` 下发；指纹不一致按原生处理；冷却按指纹/query | C2/C8/C8b/C9 PASS |
+| B⑤ | 空闲降频仅在近 30s 无语音事件时启用（`seconds_since_last_voice`） | 代码走查 + 观测日志 |
+| B（模式） | `native_guard_mode = off/shadow/enforce`，默认 `enforce`；非法值 400；shadow 只记 WARNING 不拦截 | 配置接口：`oops`→400、`shadow`→200；C 档全部在 enforce 下通过 |
+| C① | 首拉只跳过 age>15s | C1 PASS |
+| C② | 对话/状态请求 3~3.5s 超时 | 代码走查 |
+| C③ | 回调队列 worker，轮询与执行解耦 | C1/C6 PASS |
+| C④ | 锁内无网络 IO | 代码走查 + 冒烟 |
+| C⑤ | play 移到压制之后 + 播后 0.6s 校验并按需补发 | `_play_with_verify` |
+| C⑥ | `play_playlist/next/prev` 复用压制块 | 代码走查（无真机） |
+| D① | README 新增「固定前缀」用法（私人电台/音乐盒），并给出 shadow 观察建议 | README「语音指令」章节 |
+| D② | 语音反馈 `voice_feedback_enabled` 默认关闭（首轮已有，本轮保留并文档化） | 配置默认值 |
+| D③ | 新增 `tts_duck_enabled`（默认关）与 `tts_duck_volume`（默认 15），拦截后 2s 恢复 | 设置页 + 配置接口 |
+| E① | 每次 0→1 起播记录完整 INFO：device/reason/status/name/duration/position/指纹/own_recent/own_track/mode/raw_keys | debug.log 观测点 |
+
+## N-1 ~ N-9
+
+| 编号 | 改动要点 | 验证 |
+|---|---|---|
+| N-1 | `_parse_timer_minutes` 支持中文数字、"半小时"、"X 个小时"；"三十分钟后停止播放"可正确设置 30 分钟 | C11（30/30）PASS |
+| N-2 | 分支链末尾新增统一兜底：命中但无实现的 type 记 WARNING 并回提示，不再静默 | 代码走查（C11 覆盖正则型） |
+| N-3 | "关机/关闭设备"移出 stop 关键词；play_song 本地无结果时对新闻/广播/天气等非音乐名词直接跳过在线搜索并记日志 | C11（关机→None、播放新闻→play_song）PASS |
+| N-4 | 播放 URL 改用 `filepath` 的 md5 稳定 key：新增 `/api/music/play/key/{key}`（先于索引路由注册），旧 `/api/music/play/{index}` 保留 | curl：有效 key 200、无效 key 404 |
+| N-5 | 播放队列/索引/设备/模式/音量持久化到 `DB_PATH 同目录/play_state.json`（去抖 0.5s + 20s 定时 + 退出落盘），启动恢复但不自动开播 | 单元往返：2 首/index=1/list_loop/volume=33 全部恢复 |
+| N-6 | `_smart_resume_task` 单例；恢复前校验 `current_index` 未被切换、设备仍空闲 | 代码走查 |
+| N-7 | 语音指令新增稳定 `id`（旧配置启动时补发）；前端按 id 编辑/删除，新增 `/api/voice/commands/by-id/{id}` 两条路由，索引接口保留兼容 | 浏览器：指令页 52 行、编辑行正常展开；接口 200 |
+| N-8 | 默认指令补充改为按 `(type, param)` 去重；加载时按 `(type, param, keywords)` 清理历史重复项 | 代码走查 + 启动无异常 |
+| N-9 | 仪表盘磁盘统计改用 `config.music_path`；外部播放匹配按曲名缓存 8s（曲名变化才重新全库搜索） | 接口 200；缓存逻辑代码走查 |
+
+## 遗留隐患
+
+| 项 | 处理 |
+|---|---|
+| `TRANSCODE_CACHE_MAX_BYTES` 被行尾注释吞掉导致 NameError | 拆成独立赋值（1GB） |
+| `_COVER_CACHE_MAX_BYTES` 只有引用没有定义 | 新增常量（512MB） |
+
+## 验证证据
+
+- `pytest -q tests/test_smoke.py` → **8 passed**
+- 离线假 client 复跑报告第六节：**C1–C11 共 16 个断言全部 PASS**（脚本 `/tmp/probe_round2.py`，未入库）
+  - C1 首拉窗口内回调 1 次且不重复；C2 指纹变化拦截 1 次；C3 同 query 冷却只拦 1 次；
+    C4 无 query 仍 stop；C5 四种 status 形态均解析为 1；C6 TTL 29s/31s = 1/0；
+    C7 handled 仍 stop 不重复执行；C8/C8b 指纹一致/缺失均不误拦；C9 不同 query 各拦 1 次；
+    C10 默认 `conversation_monitor_enabled=true / media_watcher_enabled=true / enforce / 降音量关`；
+    C11 中文定时 30、半小时 30、播放新闻→play_song、关机→不触发 stop
+- 接口冒烟（当前结构）：`/api/status`、`/api/config`、`/api/monitor/status`、`/api/voice/commands`、
+  `/api/player/state`、`/api/player/progress`、`/api/music/stats`、`/api/music/songs`、`/api/timer/sleep`、
+  `/api/alarm`、`/api/playlist`、`/api/download/tasks`、`/api/stats/dashboard`、`/` 全部 **200**
+- 配置校验：`native_guard_mode=oops` → **400**；`shadow` → 200 且 GET 回读一致；再恢复 `enforce`
+- 稳定播放键：有效 key → **200**，无效 key → **404**
+- 浏览器实测（Chrome）：设置页显示「原生播放识别模式=enforce」「拦截前临时降音量=关」；
+  语音指令页 52 行、点击编辑可展开编辑行；控制台 **0 报错**
+- 限制：沙箱无小米音箱与外网，设备侧（真实 stop/play/指纹回报）仅逻辑级验证；
+  TTS 实际响度、云端是否先起播等残差需真机按 E 档日志观察。
+
+## 新增/变更配置项
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `conversation_monitor_enabled` | `true`（原 false） | 默认开启拦截链路 |
+| `native_guard_mode` | `enforce` | off/shadow/enforce |
+| `monitor_device_refresh_interval` | `60` | 设备列表刷新间隔（20-600s，失败自动退避） |
+| `tts_duck_enabled` | `false` | 拦截前临时降音量 |
+| `tts_duck_volume` | `15` | 临时音量（0-100） |

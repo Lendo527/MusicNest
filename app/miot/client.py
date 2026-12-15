@@ -54,6 +54,8 @@ class MinaHTTPClient:
         # 最近一次 musicnest 自己触发的播放时间戳（per-device，供轨道2区分"自己触发"vs"小爱原生播放"）
         # 在 play_url / play_music_url 成功后立即写入
         self._last_own_play_at: dict[str, float] = {}  # device_id -> timestamp
+        # 我们下发的曲目指纹（device_id -> {"title","duration","at"}），供轨道2内容校验
+        self._own_track: dict[str, dict] = {}
         # userprofile API 连续失败计数与冷却：0.2s 高频轮询下持续失败时（风控/token问题），
         # 每个 poll 都会先发一次注定失败的 GET 再走 UBus 回退，请求量翻倍且日志刷屏
         self._userprofile_fail_count: int = 0
@@ -62,13 +64,46 @@ class MinaHTTPClient:
         from app.miot import token_refresh
         token_refresh.register_client_callback(self._on_token_refreshed)
 
-    def mark_own_play(self, device_id: str = "") -> None:
-        """标记最近一次播放是 musicnest 自己触发的（供 media_watcher 判断）"""
+    def mark_own_play(self, device_id: str = "", title: Optional[str] = None,
+                      duration: Optional[float] = None) -> None:
+        """标记最近一次播放是 musicnest 自己触发的（供 media_watcher 判断）
+
+        title/duration 同时作为"下发曲目指纹"缓存，轨道2 用它区分
+        "自己下发的同一首"与"小爱原生起播的另一首"（V-2/V-3）。
+        """
         if device_id:
             now = time.time()
             # 清理过期项（超过 300 秒），避免 dict 无限增长
             self._last_own_play_at = {k: v for k, v in self._last_own_play_at.items() if now - v < 300}
             self._last_own_play_at[device_id] = now
+            if title is not None or duration is not None:
+                self._own_track[device_id] = {
+                    "title": (title or "").strip(),
+                    "duration": float(duration or 0),
+                    "at": now,
+                }
+                self._own_track = {k: v for k, v in self._own_track.items() if now - v.get("at", 0) < 300}
+
+    def set_own_track(self, device_id: str, title: Optional[str], duration: Optional[float]) -> None:
+        """记录我们本次下发的曲目指纹（不刷新 own-play 时间戳）"""
+        if not device_id:
+            return
+        self._own_track[device_id] = {
+            "title": (title or "").strip(),
+            "duration": float(duration or 0),
+            "at": time.time(),
+        }
+
+    def get_own_track(self, device_id: str = "", within_sec: float = 15.0) -> Optional[dict]:
+        """返回 within_sec 秒内下发的曲目指纹，过期/不存在返回 None"""
+        if not device_id:
+            return None
+        info = self._own_track.get(device_id)
+        if not info:
+            return None
+        if (time.time() - info.get("at", 0.0)) >= within_sec:
+            return None
+        return info
 
     def is_own_play_recent(self, device_id: str = "", within_sec: float = 3.0) -> bool:
         """检查指定设备最近 within_sec 秒内是否自己触发过播放"""
@@ -277,16 +312,31 @@ class MinaHTTPClient:
 
     # ===== 对话记录 =====
 
-    async def get_latest_ask(self, device_id: str, hardware: str, limit: int = 2) -> list[dict]:
-        """获取最新对话记录（userprofile API → UBus 回退）"""
+    async def get_latest_ask(self, device_id: str, hardware: str, limit: int = 2,
+                             timeout: float = 3.0) -> list[dict]:
+        """获取最新对话记录（userprofile API → UBus 回退）
+
+        V-8: 0.2s 轮询链路对每次请求加请求级短超时（默认 3s），
+        避免单个接口抖动把整个轮询（以及后续指令）阻塞 15~30s。
+        """
         # 方法一：userprofile API
-        messages = await self._get_latest_ask_via_userprofile(device_id, hardware, limit)
+        try:
+            messages = await asyncio.wait_for(
+                self._get_latest_ask_via_userprofile(device_id, hardware, limit), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            logger.debug("[MIoT] userprofile API 超时(%.1fs)，回退 UBus", timeout)
+            messages = []
         if messages:
             return messages
 
         # 方法二：UBus nlp_result_get（userprofile 无结果是常态，不打 INFO 避免 0.2s 轮询刷屏）
         logger.debug("[MIoT] userprofile API 无结果，尝试 UBus nlp_result_get...")
-        messages = await self.get_latest_ask_by_ubus(device_id)
+        try:
+            messages = await asyncio.wait_for(self.get_latest_ask_by_ubus(device_id), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.debug("[MIoT] UBus nlp_result_get 超时(%.1fs)", timeout)
+            messages = []
         if messages:
             # 正常轮询路径（0.2s/次）：降到 debug，否则每设备每小时约 1.8 万条刷屏
             # 新消息的 INFO 由 monitor.py 统一输出，此处不重复打

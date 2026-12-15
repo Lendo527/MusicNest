@@ -20,9 +20,15 @@ DEFAULT_CONFIG = {
     "miot_ssecurity": "",
     "music_path": os.environ.get("MUSIC_PATH", "/music"),
     "poll_interval": 0.2,                       # 对话轮询间隔（轨道1）— 0.2s 快速捕获
-    "conversation_monitor_enabled": False,
+    "conversation_monitor_enabled": True,       # 第二轮 A 档：默认开启拦截链路（可在设备页关闭）
     "media_watcher_enabled": True,              # 轨道2：播放状态高频轮询兜底
     "media_watcher_interval": 0.2,              # 轨道2 轮询间隔（秒）
+    # 第二轮 B 档：原生播放识别模式 off=只按旧逻辑 / shadow=只告警不拦截 / enforce=指纹校验并拦截
+    "native_guard_mode": "enforce",
+    "monitor_device_refresh_interval": 60,      # 设备列表刷新间隔（秒），启动失败/新增设备自愈用
+    # 第二轮 D 档：检测到云端原生播放时临时降音量（默认关闭，拦截后自动恢复）
+    "tts_duck_enabled": False,
+    "tts_duck_volume": 15,
     "log_lines": 200,
     "auto_scan_interval": 0,                    # 自动扫描间隔（分钟）
     "voice_engine_enabled": True,
@@ -45,7 +51,7 @@ DEFAULT_CONFIG = {
         {"type": "set_volume", "keywords": ["小声一点", "声音小一点", "音量小一点"], "param": "down", "enabled": True},
         {"type": "next", "keywords": ["下一首", "切歌", "换一首", "下一曲"], "enabled": True},
         {"type": "previous", "keywords": ["上一首", "上一曲"], "enabled": True},
-        {"type": "stop", "keywords": ["停止播放", "停止", "别播了", "关掉音乐", "关机"], "enabled": True},
+        {"type": "stop", "keywords": ["停止播放", "停止", "别播了", "关掉音乐", "关闭音乐"], "enabled": True},
         {"type": "download_current", "keywords": ["下载当前歌曲", "下载这首歌", "下载当前", "下载此歌"], "enabled": True},
         {"type": "download", "keywords": ["下载歌曲", "下载"], "enabled": True},
         {"type": "create_alarm", "keywords": ["设置闹钟", "新建闹钟", "添加闹钟"], "enabled": True},

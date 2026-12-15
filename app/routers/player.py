@@ -30,6 +30,9 @@ from app.core import (
 
 router = APIRouter()
 
+# N-9: 外部播放匹配缓存（song_name -> (ts, matched_song, matched_index)）
+_external_match_cache: dict[str, tuple[float, object, object]] = {}
+
 
 @router.post("/api/device/play")
 async def api_device_play(body: dict) -> dict:
@@ -131,17 +134,26 @@ async def api_player_state() -> dict:
         matched_song = None
         matched_index = None
         if song_name:
-            # 单次获取快照，避免 iter_songs() 双遍深拷贝
-            songs_snapshot = scanner.iter_songs()
-            if songs_snapshot:
-                results = await asyncio.to_thread(scanner.search, song_name)
-                if results:
-                    matched_song = results[0]
-                    # 找到匹配歌曲在 _songs 中的索引
-                    for i, s in enumerate(songs_snapshot):
-                        if s.get("title") == matched_song.get("title") and s.get("artist") == matched_song.get("artist"):
-                            matched_index = i
-                            break
+            # N-9: 前端每 5s 轮询一次，外部播放匹配结果缓存 8s，避免每次全库搜索
+            cached = _external_match_cache.get(song_name)
+            now_ts = time.time()
+            if cached and now_ts - cached[0] < 8:
+                _, matched_song, matched_index = cached
+            else:
+                # 单次获取快照，避免 iter_songs() 双遍深拷贝
+                songs_snapshot = scanner.iter_songs()
+                if songs_snapshot:
+                    results = await asyncio.to_thread(scanner.search, song_name)
+                    if results:
+                        matched_song = results[0]
+                        # 找到匹配歌曲在 _songs 中的索引
+                        for i, s in enumerate(songs_snapshot):
+                            if s.get("title") == matched_song.get("title") and s.get("artist") == matched_song.get("artist"):
+                                matched_index = i
+                                break
+                if len(_external_match_cache) > 64:
+                    _external_match_cache.clear()
+                _external_match_cache[song_name] = (now_ts, matched_song, matched_index)
         
         state["is_playing"] = True
         state["duration"] = duration
@@ -159,7 +171,11 @@ async def api_player_state() -> dict:
 
 @router.post("/api/player/play")
 async def api_player_play(body: dict) -> dict:
-    """播放指定歌曲"""
+    """播放指定歌曲
+
+    V-12: 锁内只做状态计算，`_play_on_device` 的 1~2s UBus 往返放到锁外，
+    避免阻塞 /api/player/state 等读接口。
+    """
     song_index = body.get("song_index", 0)
     songs = body.get("songs", None)
     device_id = body.get("device_id", None)
@@ -183,38 +199,49 @@ async def api_player_play(body: dict) -> dict:
         # 确定播放设备
         if device_id:
             play_state.device_id = device_id
-        if not play_state.device_id:
-            play_state.device_id = await _get_target_device()
-
+    if not play_state.device_id:
+        target = await _get_target_device()
+        async with _play_lock:
+            if not play_state.device_id:
+                play_state.device_id = target
+    async with _play_lock:
         if not play_state.device_id:
             return {"code": 1, "msg": "没有可用的播放设备（请确保设备在线且已勾选）"}
+        active_device = play_state.device_id
+        cur = play_state.current_song() or {}
+        core._schedule_play_state_save()
+        if core.miot_client:
+            core.miot_client.mark_own_play(active_device, cur.get("title"), cur.get("duration"))
 
-        # 实际播放
-        ok = await _play_on_device(play_state.device_id, song_index)
+    # 实际播放（锁外）
+    ok = await _play_on_device(active_device, song_index)
+    async with _play_lock:
         if ok:
             play_state.is_playing = True
-            state = play_state.get_state_dict()
-            # 附加转码信息供前端展示进度
-            try:
-                cur_song = play_state.current_song() or {}
-                fp = cur_song.get("filepath", "")
-                real_idx = scanner.get_index_by_filepath(fp)
-                if real_idx is not None and fp and not fp.lower().endswith('.mp3'):
-                    state["transcode_real_index"] = real_idx
-                    state["needs_transcode"] = True
-                else:
-                    state["needs_transcode"] = False
-            except Exception:
-                state["needs_transcode"] = False
-            return {"code": 0, "data": state}
+            play_state._play_start_time = time.monotonic()
         else:
             play_state.stop_playing()
-            return {"code": 1, "msg": "播放指令发送失败"}
+    if not ok:
+        return {"code": 1, "msg": "播放指令发送失败"}
+    state = play_state.get_state_dict()
+    # 附加转码信息供前端展示进度
+    try:
+        cur_song = play_state.current_song() or {}
+        fp = cur_song.get("filepath", "")
+        real_idx = scanner.get_index_by_filepath(fp)
+        if real_idx is not None and fp and not fp.lower().endswith('.mp3'):
+            state["transcode_real_index"] = real_idx
+            state["needs_transcode"] = True
+        else:
+            state["needs_transcode"] = False
+    except Exception:
+        state["needs_transcode"] = False
+    return {"code": 0, "data": state}
 
 
 @router.post("/api/player/toggle_play")
 async def api_player_toggle_play(body: dict) -> dict:
-    """切换播放/暂停"""
+    """切换播放/暂停（V-12：设备 IO 放锁外）"""
     device_id = body.get("device_id") or play_state.device_id
     try:
         client = await _check_miot()
@@ -222,30 +249,29 @@ async def api_player_toggle_play(body: dict) -> dict:
             return {"code": 1, "msg": "未指定播放设备"}
 
         async with _play_lock:
-            if play_state.is_playing:
-                # 暂停：发送 pause 命令，保存已播放时间
-                ok = await client.player_pause(device_id)
-                if ok:
-                    play_state._pause_elapsed = time.monotonic() - play_state._play_start_time
-                    play_state.is_playing = False
-                    logger.info(f"[Player] 已暂停 (已播放 {play_state._pause_elapsed:.0f}s)")
-                else:
-                    return {"code": 1, "msg": "暂停指令发送失败"}
-            else:
-                # 恢复播放：发送 play 命令（从暂停位置继续），回退 _play_start_time
-                if play_state.current_index is not None:
-                    ok = await client.player_play(device_id)
-                    if ok:
-                        play_state.is_playing = True
-                        # 回退开始时间，使估算从暂停位置继续
-                        play_state._play_start_time = time.monotonic() - play_state._pause_elapsed
-                        logger.info(f"[Player] 已恢复播放 (从 {play_state._pause_elapsed:.0f}s 继续)")
-                    else:
-                        return {"code": 1, "msg": "恢复播放失败"}
-                else:
-                    return {"code": 1, "msg": "没有正在播放的歌曲"}
-
-            return {"code": 0, "data": play_state.get_state_dict()}
+            was_playing = play_state.is_playing
+            has_song = play_state.current_index is not None
+        if was_playing:
+            ok = await client.player_pause(device_id)
+            if not ok:
+                return {"code": 1, "msg": "暂停指令发送失败"}
+            async with _play_lock:
+                play_state._pause_elapsed = time.monotonic() - play_state._play_start_time
+                play_state.is_playing = False
+            logger.info(f"[Player] 已暂停 (已播放 {play_state._pause_elapsed:.0f}s)")
+        else:
+            if not has_song:
+                return {"code": 1, "msg": "没有正在播放的歌曲"}
+            ok = await client.player_play(device_id)
+            if not ok:
+                return {"code": 1, "msg": "恢复播放失败"}
+            async with _play_lock:
+                play_state.is_playing = True
+                # 回退开始时间，使估算从暂停位置继续
+                play_state._play_start_time = time.monotonic() - play_state._pause_elapsed
+            logger.info(f"[Player] 已恢复播放 (从 {play_state._pause_elapsed:.0f}s 继续)")
+        core._schedule_play_state_save()
+        return {"code": 0, "data": play_state.get_state_dict()}
     except Exception as e:
         logger.error(f"[API] /api/player/toggle_play 切换播放失败: {e}", exc_info=True)
         return {"code": 1, "msg": str(e)}
@@ -259,11 +285,13 @@ async def api_player_pause(body: dict = None) -> dict:
         client = await _check_miot()
         if not device_id:
             return {"code": 1, "msg": "未指定播放设备"}
-        async with _play_lock:
-            ok = await client.player_pause(device_id)
-            if ok and play_state.is_playing:
-                play_state._pause_elapsed = time.monotonic() - play_state._play_start_time
-                play_state.is_playing = False
+        ok = await client.player_pause(device_id)
+        if ok:
+            async with _play_lock:
+                if play_state.is_playing:
+                    play_state._pause_elapsed = time.monotonic() - play_state._play_start_time
+                    play_state.is_playing = False
+            core._schedule_play_state_save()
         return {"code": 0, "data": {"success": ok}}
     except Exception as e:
         logger.error(f"[API] /api/player/pause 暂停失败: {e}", exc_info=True)
@@ -272,7 +300,7 @@ async def api_player_pause(body: dict = None) -> dict:
 
 @router.post("/api/player/next")
 async def api_player_next() -> dict:
-    """下一曲"""
+    """下一曲（V-12：设备 IO 放锁外）"""
     # B9: _get_next_index 读取 current_index/playlist 必须在锁内，避免竞态
     async with _play_lock:
         next_idx = play_state._get_next_index()
@@ -288,40 +316,53 @@ async def api_player_next() -> dict:
             return {"code": 0, "data": play_state.get_state_dict(), "msg": "播放列表已结束，可以说「播放XXX」来搜索新歌曲"}
 
         play_state.current_index = next_idx
-        if play_state.device_id:
-            ok = await _play_on_device(play_state.device_id, next_idx)
-            play_state.is_playing = ok
-            if not ok:
-                return {"code": 1, "msg": "播放指令发送失败"}
-        else:
+        device = play_state.device_id
+        song = play_state.current_song() or {}
+        if device and core.miot_client:
+            core.miot_client.mark_own_play(device, song.get("title"), song.get("duration"))
+    if not device:
+        async with _play_lock:
             play_state.stop_playing()
-
+        return {"code": 0, "data": play_state.get_state_dict()}
+    ok = await _play_on_device(device, next_idx)
+    async with _play_lock:
+        play_state.is_playing = ok
+    core._schedule_play_state_save()
+    if not ok:
+        return {"code": 1, "msg": "播放指令发送失败"}
     return {"code": 0, "data": play_state.get_state_dict()}
 
 
 @router.post("/api/player/prev")
 async def api_player_prev() -> dict:
-    """上一曲"""
+    """上一曲（V-12：设备 IO 放锁外）"""
     # B9: _get_prev_index 读取 current_index 必须在锁内，避免竞态
     async with _play_lock:
         prev_idx = play_state._get_prev_index()
         if prev_idx is None:
             # 重播当前歌曲
             if play_state.current_index is not None and play_state.device_id:
-                ok = await _play_on_device(play_state.device_id, play_state.current_index)
-                play_state.is_playing = ok
-                return {"code": 0, "data": play_state.get_state_dict(), "msg": "已是第一首，重播当前歌曲"}
-            return {"code": 0, "data": play_state.get_state_dict(), "msg": "没有上一曲"}
-
-        play_state.current_index = prev_idx
-        if play_state.device_id:
-            ok = await _play_on_device(play_state.device_id, prev_idx)
-            play_state.is_playing = ok
-            if not ok:
-                return {"code": 1, "msg": "播放指令发送失败"}
+                replay_idx = play_state.current_index
+                device = play_state.device_id
+            else:
+                return {"code": 0, "data": play_state.get_state_dict(), "msg": "没有上一曲"}
         else:
+            play_state.current_index = prev_idx
+            replay_idx = prev_idx
+            device = play_state.device_id
+            song = play_state.current_song() or {}
+            if device and core.miot_client:
+                core.miot_client.mark_own_play(device, song.get("title"), song.get("duration"))
+    if not device:
+        async with _play_lock:
             play_state.stop_playing()
-
+        return {"code": 0, "data": play_state.get_state_dict()}
+    ok = await _play_on_device(device, replay_idx)
+    async with _play_lock:
+        play_state.is_playing = ok
+    core._schedule_play_state_save()
+    if not ok:
+        return {"code": 1, "msg": "播放指令发送失败"}
     return {"code": 0, "data": play_state.get_state_dict()}
 
 

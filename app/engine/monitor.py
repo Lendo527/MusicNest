@@ -27,6 +27,13 @@ DEFAULT_POLL_INTERVAL = 0.2
 # 时间窗口（秒）— 放宽到 30s，避免时钟漂移导致漏拦
 MESSAGE_TTL_SEC = 30.0
 
+# V-5: 首次拉取只丢弃"早于该秒数"的历史，窗口内的消息照常处理
+# （重启容器后第一条指令不再被首拉吞掉）
+FIRST_PULL_SKIP_SEC = 15.0
+
+# V-8: 单设备单轮拉取超时（秒）— 避免在线搜索/接口抖动拖垮整轮轮询
+POLL_TIMEOUT_SEC = 3.5
+
 
 class ConversationMonitor:
     """小爱音箱对话监控器（轨道1：语义层）
@@ -45,6 +52,13 @@ class ConversationMonitor:
         self._initialized: dict[str, bool] = {}  # device_id -> 是否已完成首次拉取
         self._message_buffer: deque = deque(maxlen=500)  # 环形缓冲区
         self._device_info: dict[str, dict] = {}  # device_id -> {hardware, name}
+        # V-8: 回调改队列 + 独立 worker，轮询只负责入队，不再被搜索阻塞
+        self._callback_queue: asyncio.Queue = asyncio.Queue(maxsize=500)
+        self._callback_task: Optional[asyncio.Task] = None
+        # 最近一次"看到新语音"的时间（供轨道2 判断是否允许空闲降频）
+        self._last_voice_at: float = 0.0
+        # V-11: 最近一次拉取错误，供 /api/monitor/status 观测
+        self._last_error: str = ""
 
     @property
     def is_running(self) -> bool:
@@ -77,6 +91,48 @@ class ConversationMonitor:
                 and not m.get("handled", False)):
                 return m.get("query", "")
         return None
+
+    def get_last_query_any(self, device_id: str, within_sec: float = 30.0) -> Optional[str]:
+        """获取设备最近 within_sec 秒内的对话 query（不区分是否已处理，V-1）
+
+        轨道2 用它反查"这次起播对应哪句话"，handled 不再阻断 stop。
+        """
+        cutoff_ms = int((time.time() - within_sec) * 1000)
+        for m in reversed(self._message_buffer):
+            if (m.get("device_id") == device_id
+                and m.get("timestamp_ms", 0) >= cutoff_ms):
+                return m.get("query", "")
+        return None
+
+    def set_last_error(self, message: str) -> None:
+        """V-11: 记录最近一次错误（供 /api/monitor/status 观测）"""
+        self._last_error = message
+
+    def seconds_since_last_voice(self) -> Optional[float]:
+        """距最近一次发现新语音消息的秒数（无记录返回 None）"""
+        if not self._last_voice_at:
+            return None
+        return max(0.0, time.time() - self._last_voice_at)
+
+    def update_devices(self, devices: list[dict]) -> list[str]:
+        """V-11: 运行期设备增补（新增设备自动纳入轮询，名称/型号同步更新）"""
+        added: list[str] = []
+        for d in devices or []:
+            did = d.get("deviceID", "")
+            if not did:
+                continue
+            if did not in self._last_timestamps:
+                self._last_timestamps[did] = 0
+                self._initialized[did] = False
+                added.append(did)
+            info = self._device_info.setdefault(did, {})
+            if d.get("hardware"):
+                info["hardware"] = d.get("hardware", "")
+            if d.get("name"):
+                info["name"] = d.get("name", "")
+        if added:
+            logger.info("[Monitor] 新增设备纳入监控: %s", ", ".join(x[:12] for x in added))
+        return added
 
     def mark_query_handled(self, device_id: str, query: str) -> None:
         """标记某设备的某条 query 已被处理，防止跨轨道重复处理"""
@@ -153,17 +209,21 @@ class ConversationMonitor:
 
         self._enabled = True
         self._task = asyncio.create_task(self._poll_loop())
+        # V-8: 回调 worker 独立于轮询循环，轮询只负责入队
+        self._callback_task = asyncio.create_task(self._callback_worker())
 
     async def stop(self) -> None:
         """停止监控"""
         self._enabled = False
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        for task in (self._task, self._callback_task):
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._task = None
+        self._callback_task = None
 
     def get_messages(self, limit: int = 50, since_ts: int = 0) -> list[dict]:
         """获取消息记录"""
@@ -180,6 +240,9 @@ class ConversationMonitor:
             "is_running": self.is_running,
             "device_count": len(self._last_timestamps),
             "message_count": len(self._message_buffer),
+            "callback_queue": self._callback_queue.qsize(),
+            "last_error": self._last_error,
+            "last_voice_ago": self.seconds_since_last_voice(),
             "devices": [
                 {
                     "device_id": did,
@@ -189,6 +252,22 @@ class ConversationMonitor:
                 for did, ts in self._last_timestamps.items()
             ],
         }
+
+    async def _callback_worker(self) -> None:
+        """V-8: 串行消费回调队列，轮询不再等待在线搜索等长耗时处理"""
+        while self._enabled:
+            try:
+                device_id, msg = await self._callback_queue.get()
+            except asyncio.CancelledError:
+                return
+            try:
+                for name, cb in self._callbacks:
+                    try:
+                        await cb(device_id, msg)
+                    except Exception as e:
+                        logger.error("[Monitor] 回调 %s 执行异常: %s", name, e, exc_info=True)
+            finally:
+                self._callback_queue.task_done()
 
     async def _poll_loop(self) -> None:
         """轮询循环（异常不静默 + 指数退避防刷屏）"""
@@ -206,8 +285,10 @@ class ConversationMonitor:
             _token_invalid_logged = False
             try:
                 await self._poll_all()
+                self._last_error = ""
                 backoff = self._poll_interval
             except Exception as e:
+                self._last_error = f"poll_all: {e}"
                 logger.warning(f"[Monitor] _poll_all 异常: {e}", exc_info=True)
                 backoff = min(backoff * 2, 5.0)
             await asyncio.sleep(backoff)
@@ -224,9 +305,20 @@ class ConversationMonitor:
             return
         # 并发轮询所有设备，避免单设备耗时拉长整个周期
         await asyncio.gather(
-            *[self._poll_device(did) for did in selected_ids],
+            *[self._poll_device_guarded(did) for did in selected_ids],
             return_exceptions=True
         )
+
+    async def _poll_device_guarded(self, device_id: str) -> None:
+        """V-8: 单设备拉取加超时，避免接口抖动阻塞整轮轮询"""
+        try:
+            await asyncio.wait_for(self._poll_device(device_id), timeout=POLL_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            self._last_error = f"poll timeout ({device_id[:12]})"
+            logger.debug("[Monitor] 设备 %s 本轮拉取超时(%.1fs)，跳过", device_id[:12], POLL_TIMEOUT_SEC)
+        except Exception as e:
+            self._last_error = f"poll: {e}"
+            logger.debug("[Monitor] 设备 %s 本轮拉取异常: %s", device_id[:12], e)
 
     async def _poll_device(self, device_id: str) -> None:
         """轮询单个设备的对话记录
@@ -249,16 +341,19 @@ class ConversationMonitor:
                 self._last_timestamps[device_id] = 0
             return
 
-        # 首次拉取：只更新 _last_timestamps，不触发回调
+        # V-5: 首次拉取只丢弃"早于 FIRST_PULL_SKIP_SEC"的历史消息，
+        # 窗口内的消息照常回调（重启容器后第一条语音不再被吞）
         if not self._initialized.get(device_id, False):
-            max_ts = max((m.get("timestamp_ms", 0) for m in messages), default=0)
-            self._last_timestamps[device_id] = max_ts
+            now_ms = int(time.time() * 1000)
+            stale_cutoff = now_ms - int(FIRST_PULL_SKIP_SEC * 1000)
+            stale = [m for m in messages if m.get("timestamp_ms", 0) <= stale_cutoff]
+            stale_max = max((m.get("timestamp_ms", 0) for m in stale), default=0)
+            self._last_timestamps[device_id] = stale_max
             self._initialized[device_id] = True
             logger.info(
-                "[Monitor] 设备 %s 首次拉取完成，跳过 %d 条历史消息，last_ts=%d",
-                device_id[:12], len(messages), max_ts
+                "[Monitor] 设备 %s 首次拉取完成: 跳过 %d 条历史(age>%.0fs)，保留 %d 条窗口内消息",
+                device_id[:12], len(stale), FIRST_PULL_SKIP_SEC, len(messages) - len(stale),
             )
-            return
 
         last_ts = self._last_timestamps.get(device_id, 0)
         new_messages = []
@@ -280,6 +375,8 @@ class ConversationMonitor:
                 "answer": msg.get("answer", ""),
                 "handled": False,
             })
+            # E/V-8 观测：记录"说话→被看到"的时延
+            self._last_voice_at = time.time()
 
             # 取最大时间戳防止乱序消息遗漏
             if ts > max_ts:
@@ -287,10 +384,15 @@ class ConversationMonitor:
 
             # 每条消息独立判断时间窗口（30s，避免时钟漂移导致漏拦）
             now_ms = int(time.time() * 1000)
+            age = (now_ms - ts) / 1000
+            logger.info(
+                "[Monitor] 新消息: device=%s age=%.2fs query=%r",
+                device_id[:12], age, msg.get("query", "")[:60],
+            )
             if now_ms - ts > MESSAGE_TTL_SEC * 1000:
                 logger.debug(
                     "[Monitor] 消息超时跳过回调: device=%s ts=%d age=%.2fs query=%r",
-                    device_id[:12], ts, (now_ms - ts) / 1000, msg.get("query", "")[:60]
+                    device_id[:12], ts, age, msg.get("query", "")[:60]
                 )
                 continue
 
@@ -308,16 +410,17 @@ class ConversationMonitor:
             device_id[:12], len(new_messages)
         )
 
-        # 触发回调：多条消息全部触发（按时间顺序）
+        # V-8: 回调只入队，由 _callback_worker 串行消费（轮询不再被搜索阻塞）
         for msg in new_messages:
             logger.info(
-                "[Monitor] 触发回调: device=%s query=%r",
+                "[Monitor] 回调入队: device=%s query=%r",
                 device_id[:12], msg.get("query", "")[:80]
             )
-            for name, cb in self._callbacks:
-                try:
-                    await cb(device_id, msg)
-                except Exception as e:
-                    logger.error(
-                        "[Monitor] 回调 %s 执行异常: %s", name, e, exc_info=True
-                    )
+            try:
+                self._callback_queue.put_nowait((device_id, msg))
+            except asyncio.QueueFull:
+                self._last_error = "callback queue full"
+                logger.warning(
+                    "[Monitor] 回调队列已满，丢弃消息: device=%s query=%r",
+                    device_id[:12], msg.get("query", "")[:60]
+                )

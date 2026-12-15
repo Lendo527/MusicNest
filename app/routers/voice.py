@@ -25,10 +25,16 @@ router = APIRouter()
 
 @router.get("/api/monitor/status")
 async def api_monitor_status() -> dict:
-    """获取对话监控状态"""
-    if core.monitor:
-        return {"code": 0, "data": core.monitor.get_status()}
-    return {"code": 0, "data": {"is_running": False, "device_count": 0, "message_count": 0}}
+    """获取对话监控状态（第二轮 A⑤：附带 last_error 与轨道2 各设备失败数）"""
+    data = core.monitor.get_status() if core.monitor else {
+        "is_running": False, "device_count": 0, "message_count": 0,
+    }
+    data["media_watcher"] = core.media_watcher.get_status() if core.media_watcher else {
+        "is_running": False, "devices": [],
+    }
+    if not data.get("last_error") and core.media_watcher:
+        data["last_error"] = core.media_watcher.get_status().get("last_error", "")
+    return {"code": 0, "data": data}
 
 
 @router.get("/api/monitor/messages")
@@ -218,11 +224,32 @@ async def api_voice_add_command(body: dict) -> dict:
     param = body.get("param")
     enabled = body.get("enabled", True)
 
-    cmd = VoiceCommand(type=cmd_type, keywords=keywords, param=param, enabled=enabled)
+    cmd = VoiceCommand(type=cmd_type, keywords=keywords, param=param, enabled=enabled,
+                       id=uuid.uuid4().hex[:12])
     voice_engine.add_command(cmd)
     config.set("voice_commands", _serialize_commands())
     logger.info(f"[VoiceCmd] 新增指令: type={cmd_type} keywords={keywords}")
     return {"code": 0, "msg": "添加成功", "data": _serialize_commands()}
+
+
+@router.put("/api/voice/commands/by-id/{cmd_id}")
+async def api_voice_update_command_by_id(cmd_id: str, body: dict) -> dict:
+    """N-7: 按稳定 id 更新语音指令（前端不再依赖数组下标）"""
+    commands = voice_engine.commands
+    index = next((i for i, c in enumerate(commands) if getattr(c, "id", "") == cmd_id), -1)
+    if index < 0:
+        return {"code": 1, "msg": "指令不存在"}
+    return await api_voice_update_command(index, body)
+
+
+@router.delete("/api/voice/commands/by-id/{cmd_id}")
+async def api_voice_delete_command_by_id(cmd_id: str) -> dict:
+    """N-7: 按稳定 id 删除语音指令"""
+    commands = voice_engine.commands
+    index = next((i for i, c in enumerate(commands) if getattr(c, "id", "") == cmd_id), -1)
+    if index < 0:
+        return {"code": 1, "msg": "指令不存在"}
+    return await api_voice_delete_command(index)
 
 
 @router.put("/api/voice/commands/{index}")
@@ -241,7 +268,7 @@ async def api_voice_update_command(index: int, body: dict) -> dict:
     }
     _validate_voice_command_payload(merged)
 
-    updated = VoiceCommand(**merged)
+    updated = VoiceCommand(id=old.id or uuid.uuid4().hex[:12], **merged)
 
     all_cmds = voice_engine.commands
     all_cmds[index] = updated

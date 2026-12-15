@@ -31,11 +31,13 @@ class VoiceCommand:
         keywords: 触发关键词列表
         param: 附加参数（如 set_play_mode 的 random/single/loop/order，set_volume 的 absolute/up/down）
         enabled: 是否启用
+        id: 稳定标识（N-7：前端按 id 编辑/删除，避免数组下标漂移）
     """
     type: str
     keywords: list[str]
     param: Optional[str] = None
     enabled: bool = True
+    id: Optional[str] = None
 
 
 @dataclass
@@ -156,7 +158,7 @@ def _default_commands() -> list[VoiceCommand]:
         ),
         VoiceCommand(
             type="stop",
-            keywords=["停止播放", "停止", "别播了", "关掉音乐", "关机"],
+            keywords=["停止播放", "停止", "别播了", "关掉音乐", "关闭音乐"],
             enabled=True,
         ),
         VoiceCommand(

@@ -392,17 +392,24 @@ async def api_config(body: dict) -> dict:
     if "voice_engine_enabled" in updates:
         voice_engine.enabled = bool(updates["voice_engine_enabled"])
 
-    # 如果更新了对话监控开关，实时生效
+    # 如果更新了对话监控开关，实时生效（V-6：轨道1/轨道2 成对启停）
     if "conversation_monitor_enabled" in updates:
         enabled = bool(updates["conversation_monitor_enabled"])
         if enabled and core.miot_client:
-            if core.monitor is None or not core.monitor.is_running:
-                await _start_monitor()
-                logger.info("[Config] 对话监控已实时启动")
-        else:
-            if core.monitor and core.monitor.is_running:
-                await core.monitor.stop()
-                logger.info("[Config] 对话监控已实时停止")
+            await _start_monitor()
+            logger.info("[Config] 对话监控（含轨道2）已实时启动")
+        elif not enabled:
+            await core._stop_monitor()
+            logger.info("[Config] 对话监控与轨道2 已实时停止")
+
+    # V-6: 轨道2 独立开关——关闭时立即停掉旧实例，开启时按需拉起
+    if "media_watcher_enabled" in updates and not bool(updates["media_watcher_enabled"]):
+        await core._stop_media_watcher()
+        logger.info("[Config] 轨道2 已实时停止")
+    elif "media_watcher_enabled" in updates and bool(updates["media_watcher_enabled"]) and core.miot_client:
+        if core.media_watcher is None:
+            await core._start_media_watcher()
+            logger.info("[Config] 轨道2 已实时启动")
 
     # 如果更新了 debug_logging，重新设置调试日志
     if "debug_logging" in updates:

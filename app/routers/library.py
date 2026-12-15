@@ -154,7 +154,9 @@ async def api_stats_dashboard() -> dict:
     }
     try:
         # NAS 挂载上的 disk_usage 是同步系统调用，放入线程避免阻塞事件循环
-        disk = await asyncio.to_thread(shutil.disk_usage, "/music")
+        # N-9: 统计 config.music_path 所在盘（此前写死 /music，自定义路径下数值不准）
+        _music_root = config.get("music_path", "/music") or "/music"
+        disk = await asyncio.to_thread(shutil.disk_usage, _music_root)
         system_info["disk_free_gb"] = round(disk.free / (1024 ** 3), 2)
         system_info["disk_total_gb"] = round(disk.total / (1024 ** 3), 2)
     except Exception:
@@ -318,14 +320,33 @@ async def api_music_transcode_status(song_index: int) -> JSONResponse:
     return JSONResponse({"code": 0, "data": {"status": "not_started"}})
 
 
+@router.get("/api/music/play/key/{song_key}")
+async def api_music_play_by_key(song_key: str, request: Request) -> Response:
+    """N-4: 按稳定 key（filepath 的 md5 前缀）播放，避免曲库下标漂移导致切歌错位
+
+    必须先于 /api/music/play/{song_index} 注册，否则 "key" 会被当成 int 解析失败。
+    """
+    target = None
+    for s in scanner.get_songs(limit=10000):
+        if hashlib.md5(s.get("filepath", "").encode("utf-8")).hexdigest()[:16] == song_key:
+            target = s
+            break
+    if target is None:
+        return JSONResponse({"code": 1, "msg": "歌曲不存在"}, status_code=404)
+    return await _serve_song_file(target.get("filepath", ""), request)
+
+
 @router.get("/api/music/play/{song_index}")
 async def api_music_play(song_index: int, request: Request) -> Response:
     """播放指定索引的歌曲（返回音频流）"""
     songs = scanner.get_songs(limit=1, offset=song_index)
     if not songs:
         return JSONResponse({"code": 1, "msg": "歌曲不存在"}, status_code=404)
-    song = songs[0]
-    filepath = song.get("filepath", "")
+    return await _serve_song_file(songs[0].get("filepath", ""), request)
+
+
+async def _serve_song_file(filepath: str, request: Request) -> Response:
+    """按文件路径返回音频（可选转码），供索引/key 两种播放路由复用"""
     if not filepath or not os.path.isfile(filepath):
         return JSONResponse({"code": 1, "msg": "文件不存在"}, status_code=404)
 
