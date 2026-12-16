@@ -34,6 +34,8 @@ CONFIG_SCHEMA: dict[str, dict] = {
     # 历史凭据：不在 DEFAULT_CONFIG 中，但需要脱敏/禁写
     "miot_pass_token": {"redact": True, "write_blocked": True},
     "music_path": {"default": os.environ.get("MUSIC_PATH", "/music")},
+    # R6-B8: 多音乐根目录（空=沿用 music_path 单根；非空时 music_path 始终同步为第一项）
+    "music_paths": {"default": []},
     "poll_interval": {"default": 0.2, "range": (0.1, 10.0)},  # 对话轮询间隔（轨道1）
     "conversation_monitor_enabled": {"default": True},  # 第二轮 A 档：默认开启拦截链路
     "media_watcher_enabled": {"default": True},         # 轨道2：播放状态高频轮询兜底
@@ -72,6 +74,14 @@ CONFIG_SCHEMA: dict[str, dict] = {
     "event_tts_target_device": {"default": ""},
     "event_tts_cooldown": {"default": 20, "range": (0, 3600)},
     "event_tts_skip_when_playing": {"default": True},
+    # R6-C6: MQTT 双向（可选，默认关闭；paho-mqtt 为可选依赖，未安装时功能禁用）
+    "mqtt_enabled": {"default": False},
+    "mqtt_host": {"default": ""},
+    "mqtt_port": {"default": 1883, "range": (1, 65535)},
+    "mqtt_tls": {"default": False},
+    "mqtt_topic_prefix": {"default": "musicnest"},
+    "mqtt_username": {"default": ""},
+    "mqtt_password": {"default": "", "redact": True},
     # R6-B5: 智能歌单规则（结构化业务数据，只能走专用接口写入）
     "smart_playlists": {"default": [], "write_blocked": True},
     # R5-A1: 启用的插件音源列表（空=自动启用插件目录下全部插件）
@@ -237,8 +247,40 @@ class ConfigManager:
                 logging.getLogger("musicnest.config").warning(
                     "[Config] 配置文件加载失败，使用默认配置: %s", e
                 )
+            # R6-B8: 旧配置只有 music_path 时自动迁移出 music_paths（并落盘一次）
+            try:
+                if self._normalize_music_roots():
+                    self._save()
+            except Exception as e:
+                logging.getLogger("musicnest.config").warning(
+                    "[Config] music_paths 迁移失败（沿用内存值）: %s", e
+                )
         else:
             self._save()
+
+    def _normalize_music_roots(self) -> bool:
+        """R6-B8: 保持 music_path 与 music_paths 一致，返回是否发生迁移
+
+        * music_paths 为空 → 用 music_path 作为唯一根（旧配置自动迁移）；
+        * music_paths 非空 → music_path 同步为第一项（下载/磁盘统计等旧逻辑仍可用）。
+        """
+        with self._lock:
+            raw_roots = self._data.get("music_paths") or []
+            if not isinstance(raw_roots, list):
+                raw_roots = []
+            roots = [str(p).strip() for p in raw_roots if str(p).strip()]
+            primary = str(self._data.get("music_path") or "").strip()
+            changed = False
+            if not roots and primary:
+                roots = [primary]
+                changed = True
+            if roots and primary != roots[0]:
+                self._data["music_path"] = roots[0]
+                changed = True
+            if raw_roots != roots:
+                self._data["music_paths"] = roots
+                changed = True
+            return changed
 
     def _save(self) -> None:
         """保存配置到文件（原子写入）"""
@@ -313,6 +355,15 @@ class ConfigManager:
     def get_all(self) -> dict[str, Any]:
         with self._lock:
             return copy.deepcopy(self._data)
+
+    def music_roots(self) -> list[str]:
+        """R6-B8: 当前生效的音乐根目录列表（music_paths 优先，空则回退 music_path）"""
+        with self._lock:
+            roots = [str(p).strip() for p in (self._data.get("music_paths") or []) if str(p).strip()]
+            if roots:
+                return roots
+            primary = str(self._data.get("music_path") or "").strip()
+            return [primary] if primary else []
 
     @property
     def miot_token(self) -> str:

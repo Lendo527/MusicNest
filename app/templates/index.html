@@ -1542,9 +1542,19 @@
                     <small class="text-muted" id="serverHostHint">音箱访问本服务的地址，NAS 换网后可用「自动检测」重新填写</small>
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">音乐库路径<span class="settings-eff now">即时生效</span></label>
-                    <input type="text" class="form-control form-control-dark" id="cfgMusicPath"
-                           placeholder="/music" oninput="MN.onConfigFieldChanged()">
+                    <label class="form-label">音乐库路径（可多个根目录）<span class="settings-eff now">即时生效</span></label>
+                    <div id="cfgMusicPathList">
+                        <div class="d-flex gap-2 mb-2 cfg-music-root-row">
+                            <input type="text" class="form-control form-control-dark cfg-music-root" id="cfgMusicPath"
+                                   placeholder="/music" oninput="MN.onConfigFieldChanged()">
+                        </div>
+                    </div>
+                    <button type="button" class="btn btn-outline-accent btn-sm" onclick="MN.addMusicRoot()">
+                        <i class="bi bi-plus-lg"></i> 添加根目录
+                    </button>
+                    <small class="text-muted d-block mt-1">
+                        只允许 /music、MUSIC_PATH 及其子目录；第一个根是下载落盘与磁盘统计的主目录（对应 music_path）
+                    </small>
                 </div>
                 <div class="mb-3">
                     <label class="form-label">轮询间隔（秒）<span class="settings-eff now">保存后即时</span></label>

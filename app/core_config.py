@@ -22,6 +22,7 @@ __all__ = [
     "_validate_config_updates",
     "_merge_config_updates",
     "_validate_music_path",
+    "_validate_music_paths",
     "_validate_voice_command_payload",
 ]
 
@@ -137,28 +138,81 @@ def _merge_config_updates(current: dict, updates: dict) -> dict:
     return merged
 
 
-def _validate_music_path(raw) -> str:
-    """S-4：music_path 只允许落在预置挂载点（/music 或 MUSIC_MOUNT）内"""
-    mp = str(raw or "").strip()
-    if not mp:
-        raise HTTPException(status_code=400, detail="music_path 不能为空")
-    real = Path(os.path.realpath(mp))
-    allowed_roots = []
-    for r in (os.environ.get("MUSIC_PATH", "/music"), "/music"):
+# R6-B8: 单次最多接受 16 个音乐根，避免配置面被塞入超长列表
+MAX_MUSIC_ROOTS = 16
+
+
+def _allowed_music_roots() -> list[Path]:
+    """R6-B8: 允许的音乐根白名单（/music、MUSIC_PATH 与当前已配置的根）
+
+    只收窄不扩大：新根必须落在这些根之一或其子目录内，
+    不会因为提交了新的 music_paths 就把新目录自身变成白名单。
+    """
+    candidates = [os.environ.get("MUSIC_PATH", "/music"), "/music"]
+    try:
+        candidates.extend(_core.config.music_roots())
+        candidates.append(_core.config.get("music_path", "") or "")
+    except Exception:
+        pass
+    roots: list[Path] = []
+    for r in candidates:
+        if not r:
+            continue
         try:
-            allowed_roots.append(Path(os.path.realpath(r)))
+            roots.append(Path(os.path.realpath(str(r))))
         except Exception:
             continue
+    return roots
+
+
+def _validate_music_root(raw, allowed_roots: list[Path]) -> Path:
+    """校验单个音乐根：非空、位于白名单内、真实存在且为目录"""
+    mp = str(raw or "").strip()
+    if not mp:
+        raise HTTPException(status_code=400, detail="音乐根目录不能为空")
+    real = Path(os.path.realpath(mp))
     if not allowed_roots:
-        raise HTTPException(status_code=400, detail="music_path 挂载点不可用")
+        raise HTTPException(status_code=400, detail="音乐库挂载点不可用")
     if not any(real == root or real.is_relative_to(root) for root in allowed_roots):
         raise HTTPException(
             status_code=400,
-            detail="music_path 必须位于预置挂载点内（/music 或 MUSIC_PATH 指定的目录）",
+            detail=f"音乐根目录必须位于预置挂载点内（/music 或 MUSIC_PATH 指定的目录）: {mp}",
         )
     if not real.is_dir():
-        raise HTTPException(status_code=400, detail=f"music_path 不存在或不是目录: {mp}")
-    return str(real)
+        raise HTTPException(status_code=400, detail=f"音乐根目录不存在或不是目录: {mp}")
+    return real
+
+
+def _validate_music_path(raw) -> str:
+    """S-4：music_path 只允许落在预置挂载点（/music 或 MUSIC_MOUNT）内"""
+    return str(_validate_music_root(raw, _allowed_music_roots()))
+
+
+def _validate_music_paths(raw) -> list[str]:
+    """R6-B8: 校验音乐根列表（逐项白名单校验 + realpath 去重，保持提交顺序）
+
+    空列表合法（= 回退到 music_path 单根），便于前端清空多根配置。
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="music_paths 必须是字符串数组")
+    if len(raw) > MAX_MUSIC_ROOTS:
+        raise HTTPException(
+            status_code=400, detail=f"music_paths 最多 {MAX_MUSIC_ROOTS} 个目录"
+        )
+    allowed = _allowed_music_roots()
+    roots: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise HTTPException(status_code=400, detail="music_paths 必须是非空字符串数组")
+        real = str(_validate_music_root(item, allowed))
+        if real in seen:
+            continue
+        seen.add(real)
+        roots.append(real)
+    return roots
 
 
 def _validate_voice_command_payload(body: dict, *, partial: bool = False) -> None:

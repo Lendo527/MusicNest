@@ -131,8 +131,10 @@ class MusicScanner:
     # 缓存文件路径（/data 持久卷，支持环境变量覆盖以便测试和多实例隔离）
     CACHE_FILE = os.environ.get("SCANNER_CACHE_FILE", "/data/songs_cache.json")
 
-    def __init__(self, music_path: str = "/music"):
-        self._music_path = music_path
+    def __init__(self, music_path: str = "/music", music_paths: Optional[list[str]] = None):
+        # R6-B8: 多音乐根目录（music_paths 优先；空则回退 music_path 单根）
+        self._music_paths = self._normalize_roots(music_paths, music_path)
+        self._music_path = self._music_paths[0] if self._music_paths else "/music"
         self._songs: list[dict] = []
         self._scan_time: Optional[float] = None
         self._auto_scan_task: Optional["asyncio.Task"] = None  # type: ignore
@@ -157,6 +159,32 @@ class MusicScanner:
         # N-9: 播放键 → filepath 索引（扫描/增删时同步维护），播放请求 O(1) 反查
         self._key_index: dict[str, str] = {}
         self._load_cache()  # 启动时立即加载缓存
+
+    @staticmethod
+    def _normalize_roots(music_paths, music_path: str = "/music") -> list[str]:
+        """R6-B8: 归一化根目录列表（去重保序；空列表回退 music_path）"""
+        roots: list[str] = []
+        seen: set[str] = set()
+        for raw in (music_paths or []):
+            p = str(raw or "").strip()
+            if not p or p in seen:
+                continue
+            seen.add(p)
+            roots.append(p)
+        if not roots:
+            p = str(music_path or "").strip() or "/music"
+            roots = [p]
+        return roots
+
+    @property
+    def music_paths(self) -> list[str]:
+        """R6-B8: 当前生效的音乐根目录列表"""
+        return list(self._music_paths)
+
+    @property
+    def music_path(self) -> str:
+        """主音乐根（第一项，兼容旧调用方）"""
+        return self._music_path
 
     def _get_async_lock(self) -> asyncio.Lock:
         """获取 asyncio.Lock"""
@@ -196,31 +224,57 @@ class MusicScanner:
             self._validation_task = None
 
     def _is_path_safe(self, filepath: Path) -> bool:
-        """检查文件路径 resolve() 后是否仍在 music_path 下（防符号链接越界）。
+        """检查文件路径 resolve() 后是否仍在任一音乐根下（防符号链接越界）。
 
         L1: is_symlink() 仅检测最终路径组件，无法识别中间目录的符号链接，
         因此统一用 resolve() + relative_to() 做归属校验（与 M2 共用）。
+        R6-B8: 多根目录时逐个根校验，任一命中即视为合法。
         """
         try:
             resolved = filepath.resolve()
-            root_resolved = Path(self._music_path).resolve()
-            resolved.relative_to(root_resolved)
-            return True
         except (ValueError, OSError):
             return False
+        for root in self._music_paths:
+            try:
+                resolved.relative_to(Path(root).resolve())
+                return True
+            except (ValueError, OSError):
+                continue
+        return False
+
+    def _root_for_path(self, filepath: Path) -> Optional[Path]:
+        """R6-B8: 找到文件所属的音乐根（用于按根解析 artist/album 层级）"""
+        try:
+            resolved = filepath.resolve()
+        except (ValueError, OSError):
+            return None
+        best: Optional[Path] = None
+        for root in self._music_paths:
+            root_path = Path(root)
+            try:
+                resolved.relative_to(root_path.resolve())
+            except (ValueError, OSError):
+                continue
+            # 嵌套根时取最深的那个，保证 relative_to 层级最短
+            if best is None or len(str(root_path)) > len(str(best)):
+                best = root_path
+        return best
 
     def _collect_audio_files(self, root: Path) -> list[Path]:
-        """同步收集目录树下所有音频文件（供 to_thread 调用）"""
+        """同步收集目录树下所有音频文件（供 to_thread 调用）
+
+        R6-B8: 归属边界用当前遍历根（不是主根），多根各自独立校验。
+        """
         audio_files: list[Path] = []
         # root_resolved 缓存到循环外：_is_path_safe 每次调用都会 resolve 音乐根目录，
         # 万首库下是数万次冗余系统调用（NAS 上更是一次次网络往返）
-        root_resolved = Path(self._music_path).resolve()
+        root_resolved = root.resolve()
         for filepath in root.rglob("*"):
             if filepath.is_symlink():
                 continue  # 跳过符号链接，防止越界
             if not filepath.is_file():
                 continue
-            # L1: resolve() 后必须仍在 music_path 下，防止中间目录符号链接越界
+            # L1: resolve() 后必须仍在当前根下，防止中间目录符号链接越界
             try:
                 resolved = filepath.resolve()
                 resolved.relative_to(root_resolved)
@@ -342,21 +396,27 @@ class MusicScanner:
             self._load_cache()
 
     def set_music_path(self, new_path: str) -> None:
-        """切换音乐库根目录，并清空内存索引等待重新扫描。
+        """切换音乐库根目录（单根语义），并清空内存索引等待重新扫描。
 
         S-4：配置面修改 music_path 后，扫描器必须同步新的根目录，
         否则「扫描仍遍历旧目录、删除却按新根校验」会导致边界漂移。
+        R6-B8：单根写入等价于把 music_paths 重置为 [new_path]。
         """
-        new_path = str(new_path or "").strip() or "/music"
+        self.set_music_paths([new_path])
+
+    def set_music_paths(self, new_paths) -> None:
+        """R6-B8: 切换多音乐根目录，索引与播放键缓存一并清空等待重扫。"""
+        roots = self._normalize_roots(new_paths, self._music_path)
         with self._thread_lock:
-            if new_path == self._music_path:
+            if roots == self._music_paths:
                 return
-            self._music_path = new_path
+            self._music_paths = roots
+            self._music_path = roots[0]
             self._songs = []
             self._key_index = {}  # N-9
             self._scan_time = None
             self._cache_validated = False
-        logger.info(f"[Scanner] 音乐库根目录已切换: {new_path}（等待重新扫描）")
+        logger.info(f"[Scanner] 音乐库根目录已切换: {', '.join(roots)}（等待重新扫描）")
 
     async def _build_song_metadata(self, filepath: Path, root: Path) -> dict:
         """构建歌曲元数据字典（scan 和 scan_new 共用，确保路径解析逻辑一致）
@@ -477,11 +537,16 @@ class MusicScanner:
             self.end_scan_progress()
 
     async def _scan_locked(self) -> list[dict]:
-        """扫描主体（调用方已持有 async 锁并置 running=True）"""
-        songs: list[dict] = []
-        root = Path(self._music_path)
+        """扫描主体（调用方已持有 async 锁并置 running=True）
 
-        if not root.exists():
+        R6-B8: 逐个音乐根遍历，按 realpath 去重（根目录可嵌套/重叠），
+        每个文件用它所属的根解析 artist/album 层级，播放键仍按 filepath 计算。
+        """
+        songs: list[dict] = []
+        roots = [Path(p) for p in self._music_paths]
+        existing_roots = [r for r in roots if r.exists()]
+
+        if not existing_roots:
             with self._thread_lock:
                 self._songs = []
                 self._scan_time = time.time()
@@ -493,10 +558,23 @@ class MusicScanner:
             old_paths = {s.get("filepath", "") for s in self._songs}
         failed_count = 0
 
-        # 第一步：收集所有音乐文件
+        # 第一步：逐个根收集音乐文件，按 realpath 去重
         # rglob + 每文件多次 stat 是同步 IO（NAS 上每次 stat 都是一次网络往返），
         # 放入线程执行避免阻塞事件循环（万首库同步遍历会卡住 0.2s 轮询数秒）
-        audio_files = await asyncio.to_thread(self._collect_audio_files, root)
+        collected: list[tuple[Path, Path]] = []
+        seen_files: set[str] = set()
+        for root in existing_roots:
+            files = await asyncio.to_thread(self._collect_audio_files, root)
+            for filepath in files:
+                try:
+                    real = str(filepath.resolve())
+                except (ValueError, OSError):
+                    continue
+                if real in seen_files:
+                    continue
+                seen_files.add(real)
+                collected.append((filepath, root))
+        audio_files = [fp for fp, _r in collected]
         with self._thread_lock:
             self._scan_progress.update({
                 "total": len(audio_files), "processed": 0, "current": "",
@@ -505,7 +583,7 @@ class MusicScanner:
         # 第二步：并发解析歌曲信息
         sem = asyncio.Semaphore(10)  # 最多 10 个并发 ffprobe
 
-        async def process_file(filepath):
+        async def process_file(filepath, root):
             if self._scan_cancel:
                 return None
             async with sem:
@@ -523,7 +601,7 @@ class MusicScanner:
                 finally:
                     self._scan_progress["processed"] = self._scan_progress.get("processed", 0) + 1
 
-        tasks = [process_file(fp) for fp in audio_files]
+        tasks = [process_file(fp, root) for fp, root in collected]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         songs = [s for s in results if isinstance(s, dict)]
 
@@ -659,12 +737,12 @@ class MusicScanner:
     async def scan_new(self, filepaths: list[str]) -> int:
         """增量扫描指定路径，将新文件合并到现有缓存"""
         async with self._get_async_lock():
-            root = Path(self._music_path)
             new_songs = []
             with self._thread_lock:
                 existing_paths = {s["filepath"] for s in self._songs}
-            # 过滤有效文件（跳过符号链接）
-            valid_files = []
+            # 过滤有效文件（跳过符号链接），并找到所属音乐根
+            valid_files: list[tuple[Path, Path]] = []
+            seen: set[str] = set()
             for fp in filepaths:
                 p = Path(fp)
                 if p.is_symlink():
@@ -673,21 +751,27 @@ class MusicScanner:
                     continue
                 if p.suffix.lower() not in SUPPORTED_EXTENSIONS:
                     continue
-                # M2/L1: 校验路径归属，resolve() 后必须仍在 music_path 下，防止越界
-                if not self._is_path_safe(p):
+                # M2/L1: 校验路径归属，resolve() 后必须仍在某个音乐根下，防止越界
+                root = self._root_for_path(p)
+                if root is None:
                     continue
-                if str(p) in existing_paths:
+                try:
+                    real = str(p.resolve())
+                except (ValueError, OSError):
                     continue
-                valid_files.append(p)
+                if real in seen or str(p) in existing_paths:
+                    continue
+                seen.add(real)
+                valid_files.append((p, root))
 
             # 并发 ffprobe（参照 scan 的并发结构）
             sem = asyncio.Semaphore(10)
 
-            async def _probe_one(p: Path) -> dict:
+            async def _probe_one(p: Path, root: Path) -> dict:
                 async with sem:
                     return await self._build_song_metadata(p, root)
 
-            tasks = [_probe_one(p) for p in valid_files]
+            tasks = [_probe_one(p, root) for p, root in valid_files]
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for r in results:
                 if isinstance(r, dict):
@@ -817,6 +901,7 @@ class MusicScanner:
             "total_duration": total_duration,
             "format_distribution": format_dist,
             "music_path": self._music_path,
+            "music_paths": list(self._music_paths),
             "last_scan": self._scan_time,
             "auto_scan_interval": self._auto_scan_interval,
         }

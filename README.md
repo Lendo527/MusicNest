@@ -31,6 +31,7 @@ MusicNest 是一个运行在 NAS / 服务器上的 Docker 化音乐管理服务�
 
 ### 🎵 本地音乐库
 - **多层目录扫描**：支持 `Artist/Album/song.mp3`、`Artist - Album/01 - song.flac`、`Disc 1/...` 等常见结构
+- **多音乐根目录（R6-B8）**：`music_paths` 可挂载多个 NAS 目录，按 realpath 去重、播放键稳定；设置页可增删根目录
 - **ffprobe 元数据**：自动读取 tag（标题/歌手/专辑/时长），路径作为 fallback
 - **歌词关联**：自动匹配同名 `.lrc` / `.txt` 歌词文件
 - **封面提取**：从音频文件中提取封面图缓存到 `/data`，无封面回退黑胶唱片 SVG（并用 `.nocover` 标记，避免每次请求重跑 ffmpeg）
@@ -75,8 +76,15 @@ MusicNest 是一个运行在 NAS / 服务器上的 Docker 化音乐管理服务�
 - **备份恢复**：一键导出/恢复 zip（配置 + 数据库 + 歌单），恢复前校验与自动备份
 - **系统设置**：轮询间隔、调试日志、自动扫描间隔、事件 TTS 播报等
 
+### 🔌 集成（可选）
+- **Webhook / SSE / HA**：事件表 + HMAC 签名 Webhook + SSE 实时流，见 [docs/HA-INTEGRATION.md](docs/HA-INTEGRATION.md)
+- **MQTT 双向（R6-C6）**：默认关闭；连接**内网 broker** 发布播放/闹钟/下载/事件状态，
+  订阅 `musicnest/command/#` 执行 播放/暂停/切歌/音量/扫描/查询状态。
+  `paho-mqtt` 是可选依赖，未安装时功能禁用并记一条 warning，不影响主功能。
+
 ### 🔐 安全 & 健壮性
-- **路径校验**：所有文件操作通过 `_is_safe_path` 校验，防路径遍历
+- **路径校验**：所有文件操作通过 `_is_safe_path` 校验，防路径遍历；多根目录仍逐项限制在
+  `/music`、`MUSIC_PATH`（及已配置根）白名单内，不扩大允许目录
 - **原子写入**：配置和缓存均使用 tmp + `os.replace` 原子替换
 - **线程安全**：`RLock` 保护扫描器内部状态，`asyncio.Lock` 保护异步临界区
 - **连接池管理**：httpx 客户端复用 + 关闭时统一释放
@@ -264,7 +272,9 @@ miot_device_id: ""
 miot_ssecurity: ""
 
 # 音乐库
-music_path: "/music"
+music_path: "/music"                # 主音乐根（下载落盘/磁盘统计以它为准）
+music_paths: []                     # R6-B8: 多个音乐根，如 ["/music/A", "/music/B"]；
+                                    # 非空时 music_path 自动同步为第一项，空=单根
 auto_scan_interval: 0              # 自动扫描间隔（秒），0=禁用
 
 # 监控
@@ -313,6 +323,17 @@ event_tts_target_device: ""          # 留空=当前播放/首个勾选设备
 event_tts_cooldown: 20               # 两条播报最小间隔（秒）
 event_tts_skip_when_playing: true    # 播放中跳过普通播报（high 可穿透）
 
+# MQTT 双向（R6-C6，默认关闭；paho-mqtt 为可选依赖 mqtt extra）
+# 只连内网 broker，不做公网暴露/鉴权体系；匿名控制面等于把 /api/player/* 的开权限搬到 MQTT
+mqtt_enabled: false
+mqtt_host: ""                        # 内网 broker，如 192.168.1.10
+mqtt_port: 1883                      # TLS 时通常 8883
+mqtt_tls: false
+mqtt_topic_prefix: "musicnest"       # 发布 <prefix>/state、<prefix>/event[/<type>]
+                                     # 订阅 <prefix>/command/#（JSON: {"action": "volume", "volume": 30}）
+mqtt_username: ""
+mqtt_password: ""                    # GET/导出只回传空值，不会清空已存密码
+
 # 智能歌单（R6-B5，结构化数据，只走 /api/smart-playlists）
 smart_playlists: []                  # [{id, name, rules:{artists,albums,formats,...}}]
 
@@ -323,6 +344,41 @@ search_sources: []
 # 调试日志
 debug_logging: true                  # 输出到 /data/debug.log（20MB × 5 轮转）
 ```
+
+### MQTT（可选，R6-C6）
+
+`paho-mqtt` 不在默认依赖里：需要该功能时在镜像内安装（或自行构建时加装），未安装时
+`mqtt_enabled: true` 也只会记一条 warning 并禁用，不影响扫描/播放/下载。
+
+```bash
+# Docker 部署（容器内安装；重建镜像后需重装，或自行在 Dockerfile 加 paho-mqtt）
+docker exec -it musicnest pip install paho-mqtt
+# 本地开发
+pip install ".[mqtt]"
+```
+
+| 方向 | Topic | 说明 |
+|---|---|---|
+| 发布 | `<prefix>/state`（retain） | 播放状态、音量、模式、设备、闹钟数、音乐根、版本 |
+| 发布 | `<prefix>/event` / `<prefix>/event/<type>` | 播放/音量/闹钟/下载/设备离线/错误等事件（与 `/api/events` 同源） |
+| 订阅 | `<prefix>/command/#` | JSON 命令，执行结果回发 `<prefix>/command/result` |
+
+命令示例（`action` 映射到现有内部函数，不复制业务逻辑）：
+
+```json
+{"action": "play", "song_index": 0}
+{"action": "pause"}
+{"action": "toggle"}
+{"action": "next"}
+{"action": "prev"}
+{"action": "volume", "volume": 30}
+{"action": "scan"}
+{"action": "state"}
+```
+
+> 安全边界：MQTT 与 Web/HTTP 是同权限的另一种调用形式。**只连内网 broker**，
+> 不要端口映射到公网、不要用公网 broker 转发；本项目不提供 MQTT 鉴权体系，
+> broker 侧请自行开启账号/ACL 并限制局域网访问。
 
 ### 数据目录
 
@@ -362,6 +418,7 @@ musicnest/
 │   ├── routers/             # 按域拆分的 API：player/library/download/voice/config
 │   ├── events.py            # 事件表 + Webhook（签名/白名单/自测）+ SSE 广播
 │   ├── notify.py            # 事件 → 音箱 TTS 播报（开关/优先级/静音时段/冷却）
+│   ├── mqtt.py              # R6-C6: MQTT 双向（状态发布 + 命令订阅，可选依赖/默认关闭）
 │   ├── config.py            # 线程安全配置管理器（原子写入）
 │   ├── version.py           # 版本号（唯一真相源）
 │   ├── music/
@@ -1178,6 +1235,74 @@ Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secre
 
 > 沙箱无小爱音箱、无小米账号、无法访问酷我/网易云 CDN：真机出声、在线搜索与下载
 > 仍按既有版本回归；本次为纯前端物理搬迁，函数体与请求参数未改动。
+
+---
+
+## 🧱 第七轮第三批 C（2026-12-16，v0.1.1）
+
+按第六轮报告的 **R6-B8（多音乐根目录）** 与 **R6-C6（MQTT 双向）** 落地。两条均为
+立项级、可独立使用；**不触碰 B9（多房间）/ C7（Subsonic）/ C8（鉴权）**。
+
+### R6-B8 多音乐根目录
+
+- **配置**：新增 `music_paths: []`，保留 `music_path` 兼容。非空时 `music_path` 始终同步为
+  第一项（下载落盘、磁盘统计等旧逻辑继续可用）；空列表 = 回退单根。
+- **旧配置迁移**：`ConfigManager` 加载时若只有 `music_path`，自动补 `music_paths=[music_path]`
+  并落盘一次，升级无感。
+- **路径白名单不扩大**：每个根仍逐项校验必须位于 `/music`、`MUSIC_PATH`（以及当前已配置的根）
+  内且必须是真实目录；`..` 穿越、`/etc`、不存在目录均 400；realpath 去重、最多 16 个根。
+- **扫描与索引**：`MusicScanner` 多根遍历，按 realpath 去重（根目录允许嵌套/重叠），每个文件
+  用所属根解析 `Artist/Album` 层级；播放键仍为 filepath 的 md5，**移除/新增其它根不会改变已有键**。
+- **全链路适配**：删除歌曲/歌手/专辑、封面查找、仪表盘磁盘统计、M3U 导入、下载落盘、
+  `.part` 残留清理、增量 `scan_new` 全部按多根取值；越界判断改为"任一配置根内"。
+- **设置页**：音乐库路径改为多行增删（首行=主根），保存提交 `music_paths` 与
+  `music_path`（第一项）；变更仍弹出"清空索引并重扫"二次确认。
+- **覆盖接口**：`GET /api/config` / `GET /api/music/stats` 均返回 `music_paths`；
+  `POST /api/config` 支持只传 `music_paths`、只传 `music_path`（等价单根）或两者同时传。
+
+### R6-C6 MQTT 双向（可选，默认关闭）
+
+- **依赖**：`paho-mqtt` 放进 `pyproject.toml` 的 `mqtt` extra，**不是**运行必需依赖；
+  未安装时 `mqtt_enabled` 也只记 warning 并禁用，主功能不受影响。
+- **配置**：`mqtt_enabled / mqtt_host / mqtt_port / mqtt_tls / mqtt_topic_prefix /
+  mqtt_username / mqtt_password`（密码脱敏，空值回传不清空）。配置保存后热重启连接。
+- **发布**：`<prefix>/state`（retain，播放/音量/模式/设备/闹钟数/音乐根/版本）、
+  `<prefix>/event[/<type>]`（与 `/api/events` 同源：播放/音量/闹钟/下载/设备离线/错误）。
+- **订阅**：`<prefix>/command/#`，JSON `{"action": ...}` 映射到现有内部处理器
+  （play/pause/toggle/next/prev/volume/scan/state），结果回发 `<prefix>/command/result`。
+- **线程模型**：paho 网络线程收到命令后 `run_coroutine_threadsafe` 投递回主事件循环，
+  网络线程不 await；事件监听者只做 `client.publish`，不阻塞播放/拦博主链。
+- **重连**：`reconnect_delay_set(1, 60)` 指数退避（1→2→4→8→16→32→60s），
+  连接状态在 `/api/status` 与 `/healthz` 暴露 `mqtt_enabled/mqtt_available/mqtt_connected`。
+- **边界**：只连内网 broker；不做公网暴露、不做鉴权体系，broker 账号/ACL 由用户自备。
+
+### 新增护栏
+
+`tests/test_round7_batch3c.py`（21 条，全部离线）：
+
+- 路径越界（`/etc`、`../` 穿越、非目录、超 16 个）全部拒绝；realpath 去重；空列表回退单根；
+- 旧配置迁移、`music_path` 与第一根同步；
+- scanner 多根扫描、嵌套根去重、键稳定（移除其它根后仍可反查）、`scan_new` 覆盖第二个根
+  且拒绝根外路径；删除接口拒绝穿越；
+- MQTT：默认关闭不建连、paho 缺失安全降级、假 client 断言订阅/retain 状态/事件发布/
+  TLS+账号密码、命令映射到现有路由处理器、非法 JSON 容错、退避序列、配置变更触发重启。
+
+### 本版手工验证步骤
+
+1. `pytest -q tests`（230 passed）、`pyflakes app tests`（0 行）、
+   逐模块 `node --input-type=module --check`。
+2. 接口冒烟：`/healthz`、`/api/status`（`mqtt_*` 字段）、`/api/config`（`music_paths`）、
+   `POST /api/config` 多根写入、`/etc` 返回 400、`/api/music/stats`（`music_paths`）、
+   `/api/music/songs`、`/api/search/providers`、`/api/player/state`、`/api/alarm`、
+   `/api/voice/commands`、`/api/events/status`。
+3. 多根实扫：两个根各放一首 `mp3` → `/api/music/stats` 两首都入索引；移除一个根并重扫 →
+   剩余歌曲播放键不变。
+4. MQTT（需内网 broker）：`mqtt_enabled=true` + `mqtt_host` → `/api/status.mqtt_connected=true`；
+   `mosquitto_sub -t 'musicnest/#'` 可见 state/event；`mosquitto_pub` 发
+   `{"action":"next"}` 能切歌；断网 30s 后恢复可见重连日志。
+
+> 沙箱无小爱音箱、无小米账号、无内网 MQTT broker：真机出声与 broker 联调需在设备侧回归；
+> MQTT 用例全部使用假 client，未建立任何网络连接。
 
 ---
 

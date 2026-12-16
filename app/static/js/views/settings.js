@@ -51,12 +51,82 @@ export async function loadSearchSources() {
     box.innerHTML = html;
 }
 
+// ===== R6-B8: 多音乐根目录（增删 + 展示，首行即 music_path） =====
+export function collectMusicRoots() {
+    const inputs = Array.from(document.querySelectorAll('#cfgMusicPathList .cfg-music-root'));
+    const roots = [];
+    inputs.forEach(el => {
+        const v = (el.value || '').trim();
+        if (v && roots.indexOf(v) < 0) roots.push(v);
+    });
+    return roots;
+}
+
+function _musicRootRows() {
+    const list = document.getElementById('cfgMusicPathList');
+    return list ? Array.from(list.querySelectorAll('.cfg-music-root-row')) : [];
+}
+
+export function addMusicRoot(value) {
+    const list = document.getElementById('cfgMusicPathList');
+    if (!list) return;
+    if (_musicRootRows().length >= 16) {
+        showToast('最多支持 16 个根目录', 'danger');
+        return;
+    }
+    const row = document.createElement('div');
+    row.className = 'd-flex gap-2 mb-2 cfg-music-root-row';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'form-control form-control-dark cfg-music-root';
+    input.placeholder = '/music/子目录';
+    input.value = typeof value === 'string' ? value : '';
+    input.addEventListener('input', onConfigFieldChanged);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-outline-danger btn-sm';
+    btn.title = '移除该根目录';
+    btn.innerHTML = '<i class="bi bi-x-lg"></i>';
+    btn.addEventListener('click', () => removeMusicRoot(btn));
+    row.appendChild(input);
+    row.appendChild(btn);
+    list.appendChild(row);
+    onConfigFieldChanged();
+}
+
+export function removeMusicRoot(btn) {
+    const row = btn && btn.closest ? btn.closest('.cfg-music-root-row') : null;
+    if (!row) return;
+    if (_musicRootRows().length <= 1) {
+        const input = row.querySelector('.cfg-music-root');
+        if (input) input.value = '';
+        onConfigFieldChanged();
+        return;
+    }
+    row.remove();
+    onConfigFieldChanged();
+}
+
+export function renderMusicRoots(roots) {
+    const list = document.getElementById('cfgMusicPathList');
+    const primary = document.getElementById('cfgMusicPath');
+    if (!list || !primary) return;
+    // 清掉除首行外的所有行，再按配置重建（避免重复渲染）
+    _musicRootRows().forEach((row, idx) => { if (idx > 0) row.remove(); });
+    primary.value = (roots && roots[0]) || '/music';
+    (roots || []).slice(1).forEach(r => addMusicRoot(r));
+}
+
 export async function loadConfig() {
     const r = await api('/api/config');
     if (r.data) {
         document.getElementById('cfgServerHost').value = r.data.server_host || '';
-        document.getElementById('cfgMusicPath').value = r.data.music_path || '/music';
-        setMusicRootCache((r.data.music_path || '').replace(/\/+$/, ''));
+        // R6-B8: 多音乐根目录（music_paths 为空时回退 music_path 单根）
+        const roots = Array.isArray(r.data.music_paths) && r.data.music_paths.length
+            ? r.data.music_paths.slice()
+            : [r.data.music_path || '/music'];
+        renderMusicRoots(roots);
+        setMusicRootCache((roots[0] || '').replace(/\/+$/, ''));
         document.getElementById('cfgPollInterval').value = r.data.poll_interval ?? 0.5;
         document.getElementById('cfgAutoScanInterval').value = r.data.auto_scan_interval || 0;
         document.getElementById('cfgMonitorEnabled').checked = r.data.conversation_monitor_enabled || false;
@@ -103,9 +173,12 @@ export async function loadConfig() {
 
 export async function saveConfig() {
     const cookieInput = document.getElementById('cfgNeteaseCookie').value.trim();
+    const musicRoots = collectMusicRoots();
     const data = {
         server_host: document.getElementById('cfgServerHost').value.trim(),
-        music_path: document.getElementById('cfgMusicPath').value.trim(),
+        // R6-B8: music_path 仍传第一根（兼容旧逻辑），music_paths 为完整列表
+        music_path: musicRoots[0] || document.getElementById('cfgMusicPath').value.trim(),
+        music_paths: musicRoots,
         poll_interval: parseFloat(document.getElementById('cfgPollInterval').value) || 0.5,
         auto_scan_interval: parseInt(document.getElementById('cfgAutoScanInterval').value) || 0,
         conversation_monitor_enabled: document.getElementById('cfgMonitorEnabled').checked,
@@ -161,7 +234,9 @@ export async function saveConfig() {
     // R4-10: 危险配置二次确认（目录/轮询间隔变更影响索引与监控频率）
     const curFields = _configFields();
     const danger = [];
-    if (configSnapshot.cfgMusicPath !== undefined && configSnapshot.cfgMusicPath !== curFields.cfgMusicPath) {
+    const rootsChanged = configSnapshot.cfgMusicRoots !== undefined &&
+        configSnapshot.cfgMusicRoots !== curFields.cfgMusicRoots;
+    if (rootsChanged) {
         danger.push('音乐目录：保存后会清空索引并重新扫描，扫描期间曲库可能暂时为空');
     }
     if (configSnapshot.cfgPollInterval !== undefined && configSnapshot.cfgPollInterval !== curFields.cfgPollInterval) {
@@ -177,8 +252,7 @@ export async function saveConfig() {
             return;
         }
     }
-    const musicPathChanged = configSnapshot.cfgMusicPath !== undefined &&
-        configSnapshot.cfgMusicPath !== curFields.cfgMusicPath;
+    const musicPathChanged = rootsChanged;
 
     const r = await api('/api/config', {
         method: 'POST',
@@ -229,6 +303,8 @@ export function _configFields() {
     if (pluginBoxes.length) {
         out.cfgSearchSources = pluginBoxes.filter(b => b.checked).map(b => b.value).join(',');
     }
+    // R6-B8: 多音乐根的完整列表纳入未保存修改检测
+    out.cfgMusicRoots = collectMusicRoots().join('\u0001');
     return out;
 }
 

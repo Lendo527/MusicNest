@@ -174,7 +174,10 @@ if _saved_device_id:
 miot_client: MinaHTTPClient | None = None
 monitor: ConversationMonitor | None = None
 media_watcher: MediaWatcher | None = None
-scanner = MusicScanner(config.get("music_path", "/music"))
+scanner = MusicScanner(
+    config.get("music_path", "/music"),
+    music_paths=config.get("music_paths", []) or None,
+)
 voice_engine = VoiceEngine()
 
 
@@ -635,6 +638,7 @@ from app.core_config import (
     _validate_config_updates,
     _merge_config_updates,
     _validate_music_path,
+    _validate_music_paths,
     _validate_voice_command_payload,
 )
 
@@ -706,7 +710,8 @@ __all__ = [
     "_has_audio_files", "_delete_song_by_filepath", "_remove_file_sync", "_batch_remove_files",
     "_rmdir_if_empty_sync", "_ANCILLARY_EXTS", "_cleanup_dir_after_index_delete", "_ALLOWED_AUDIO_EXTS",
     "_apply_metadata_sync", "_COOKIE_SENTINEL", "_redact_config", "_config_type_ok",
-    "_validate_config_updates", "_merge_config_updates", "_validate_music_path", "_validate_voice_command_payload",
+    "_validate_config_updates", "_merge_config_updates", "_validate_music_path",
+    "_validate_music_paths", "_validate_voice_command_payload",
     "_redact_log_text", "_app_start_time", "_is_token_invalid_cached", "_songs_with_index",
     "_find_playlist_sync_index", "_CONFIG_ENUM_VALUES", "_CONFIG_IGNORED_KEYS", "_CONFIG_NUM_RANGES",
     "_CONFIG_VALIDATORS", "_REDACTED_CONFIG_KEYS", "MiAuth", "needs_music_api",

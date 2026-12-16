@@ -290,10 +290,16 @@ async def api_stats_dashboard() -> dict:
     try:
         # NAS 挂载上的 disk_usage 是同步系统调用，放入线程避免阻塞事件循环
         # N-9: 统计 config.music_path 所在盘（此前写死 /music，自定义路径下数值不准）
-        _music_root = config.get("music_path", "/music") or "/music"
-        disk = await asyncio.to_thread(shutil.disk_usage, _music_root)
-        system_info["disk_free_gb"] = round(disk.free / (1024 ** 3), 2)
-        system_info["disk_total_gb"] = round(disk.total / (1024 ** 3), 2)
+        # R6-B8: 多根目录时取第一个可用根所在盘
+        _music_roots = config.music_roots() or [config.get("music_path", "/music") or "/music"]
+        for _music_root in _music_roots:
+            try:
+                disk = await asyncio.to_thread(shutil.disk_usage, _music_root)
+            except Exception:
+                continue
+            system_info["disk_free_gb"] = round(disk.free / (1024 ** 3), 2)
+            system_info["disk_total_gb"] = round(disk.total / (1024 ** 3), 2)
+            break
     except Exception:
         pass
 
@@ -1118,21 +1124,22 @@ async def api_music_artist_cover(artist: str = "") -> Response:
     """获取歌手封面图片（优先 artist.jpg/png，其次 cover.jpg/png）"""
     if not artist:
         return _default_cover_response()
-    music_path = config.get("music_path", "/music")
-    artist_dir = Path(music_path) / artist
-    # 安全校验：防止 artist 参数包含 ../ 造成路径遍历
-    if not _is_safe_path(str(artist_dir)):
-        return _default_cover_response()
-    if not artist_dir.exists() or not artist_dir.is_dir():
-        return _default_cover_response()
-    # 优先查找 artist.jpg（与扫描器逻辑一致），其次 cover.jpg
-    for prefix in ("artist", "cover"):
-        for ext in (".jpg", ".jpeg", ".png", ".webp"):
-            cover_path = artist_dir / f"{prefix}{ext}"
-            if cover_path.exists():
-                media_type_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-                                  ".png": "image/png", ".webp": "image/webp"}
-                return FileResponse(str(cover_path), media_type=media_type_map.get(ext, "image/jpeg"))
+    # R6-B8: 多根目录时逐个根查找，路径校验仍按根白名单
+    for music_path in config.music_roots():
+        artist_dir = Path(music_path) / artist
+        # 安全校验：防止 artist 参数包含 ../ 造成路径遍历
+        if not _is_safe_path(str(artist_dir)):
+            continue
+        if not artist_dir.exists() or not artist_dir.is_dir():
+            continue
+        # 优先查找 artist.jpg（与扫描器逻辑一致），其次 cover.jpg
+        for prefix in ("artist", "cover"):
+            for ext in (".jpg", ".jpeg", ".png", ".webp"):
+                cover_path = artist_dir / f"{prefix}{ext}"
+                if cover_path.exists():
+                    media_type_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                                      ".png": "image/png", ".webp": "image/webp"}
+                    return FileResponse(str(cover_path), media_type=media_type_map.get(ext, "image/jpeg"))
     return _default_cover_response()
 
 
@@ -1141,12 +1148,16 @@ async def api_music_album_cover(artist: str = "", album: str = "") -> Response:
     """获取专辑封面图片（专辑目录下的 cover.jpg/png）"""
     if not artist or not album:
         return _default_cover_response()
-    music_path = config.get("music_path", "/music")
-    album_dir = Path(music_path) / artist / album
-    # 安全校验：防止 artist/album 参数包含 ../ 造成路径遍历
-    if not _is_safe_path(str(album_dir)):
-        return _default_cover_response()
-    return _serve_cover_from_dir(album_dir)
+    # R6-B8: 多根目录时逐个根查找
+    for music_path in config.music_roots():
+        album_dir = Path(music_path) / artist / album
+        # 安全校验：防止 artist/album 参数包含 ../ 造成路径遍历
+        if not _is_safe_path(str(album_dir)):
+            continue
+        if not album_dir.exists() or not album_dir.is_dir():
+            continue
+        return _serve_cover_from_dir(album_dir)
+    return _default_cover_response()
 
 
 @router.get("/api/music/artists")
@@ -1289,9 +1300,9 @@ async def api_music_artist_delete(artist_name: str) -> dict:
     """删除整个歌手文件夹下的已入索引歌曲（M-9: 不 rmtree 未索引文件）"""
     from urllib.parse import unquote
     name = unquote(artist_name)
-    # 校验路径安全性
-    artist_dir_path = os.path.join(config.get("music_path", "/music"), name)
-    if not _is_safe_path(artist_dir_path):
+    # 校验路径安全性（R6-B8: 逐个音乐根尝试，全部越界才拒绝）
+    artist_candidates = [os.path.join(root, name) for root in config.music_roots()]
+    if not artist_candidates or not any(_is_safe_path(p) for p in artist_candidates):
         return {"code": 1, "msg": "路径不在音乐库范围内，已拒绝删除"}
     songs = scanner.iter_songs()
     # 大歌手目录数百文件的逐个 os.remove 是同步 IO，放入线程避免阻塞事件循环秒级
@@ -1321,9 +1332,9 @@ async def api_music_album_delete(album_name: str, artist_name: str) -> dict:
     from urllib.parse import unquote
     aname = unquote(album_name)
     artname = unquote(artist_name)
-    # 校验路径安全性
-    album_dir_path = os.path.join(config.get("music_path", "/music"), artname, aname)
-    if not _is_safe_path(album_dir_path):
+    # 校验路径安全性（R6-B8: 逐个音乐根尝试，全部越界才拒绝）
+    album_candidates = [os.path.join(root, artname, aname) for root in config.music_roots()]
+    if not album_candidates or not any(_is_safe_path(p) for p in album_candidates):
         return {"code": 1, "msg": "路径不在音乐库范围内，已拒绝删除"}
     album_dir = ""
     songs = scanner.iter_songs()

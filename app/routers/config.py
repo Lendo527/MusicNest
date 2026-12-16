@@ -45,6 +45,7 @@ from app.core import (
     _start_monitor,
     _validate_config_updates,
     _validate_music_path,
+    _validate_music_paths,
     config,
     logger,
     miauth,
@@ -60,9 +61,61 @@ router = APIRouter()
 _device_last_seen: dict[str, float] = {}
 
 
+def _apply_music_roots_updates(updates: dict) -> None:
+    """R6-B8: 统一处理 music_path 与 music_paths 的相互约束
+
+    * 只传 music_paths：逐项白名单校验；非空时 music_path 同步为第一项；
+    * 只传 music_path：等价于单根，music_paths 重置为 [music_path]；
+    * 两者都传：music_paths 优先，music_path 以 music_paths[0] 为准。
+    """
+    if "music_paths" in updates:
+        roots = _validate_music_paths(updates.get("music_paths"))
+        updates["music_paths"] = roots
+        if roots:
+            updates["music_path"] = roots[0]
+        elif "music_path" in updates:
+            updates["music_path"] = _validate_music_path(updates["music_path"])
+        return
+    if "music_path" in updates:
+        mp = _validate_music_path(updates["music_path"])
+        updates["music_path"] = mp
+        updates["music_paths"] = [mp]
+
+
+def _filter_imported_music_roots(updates: dict, warnings: list[str]) -> None:
+    """R6-B8: 恢复备份时逐项过滤本机不存在的根，保留 music_path 兼容语义"""
+    if "music_paths" not in updates:
+        return
+    raw = updates.get("music_paths")
+    roots: list[str] = []
+    dropped = 0
+    for item in raw if isinstance(raw, list) else []:
+        try:
+            roots.extend(_validate_music_paths([item]))
+        except HTTPException:
+            dropped += 1
+    updates["music_paths"] = roots
+    if roots:
+        updates["music_path"] = roots[0]
+        if dropped:
+            warnings.append(f"备份中的 {dropped} 个音乐根目录在本机不可用，已跳过")
+        return
+    updates.pop("music_paths", None)
+    if "music_path" in updates:
+        try:
+            updates["music_path"] = _validate_music_path(updates["music_path"])
+        except HTTPException:
+            updates.pop("music_path", None)
+            warnings.append("备份中的 music_path 在本机不可用，已保留当前设置")
+    if dropped:
+        warnings.append("备份中的音乐根目录在本机均不可用，已保留当前设置")
+
+
 @router.get("/api/status")
 async def api_status() -> dict:
     """服务状态"""
+    from app.mqtt import get_status as _mqtt_status
+    mqtt_status = _mqtt_status()
     return {
         "status": "running",
         "miot_configured": config.is_miot_configured(),
@@ -70,6 +123,10 @@ async def api_status() -> dict:
         "voice_engine_enabled": voice_engine.enabled,
         "voice_commands_count": len(voice_engine.commands),
         "version": __version__,
+        # R6-C6: MQTT 可选集成状态（未安装/未启用时均为安全默认值）
+        "mqtt_enabled": mqtt_status["enabled"],
+        "mqtt_available": mqtt_status["available"],
+        "mqtt_connected": mqtt_status["connected"],
     }
 
 
@@ -240,6 +297,11 @@ async def api_config_import(body: dict) -> dict:
         ):
             # R6-02: 导出的脱敏文件里 webhook_secret 为空 → 不覆盖现有密钥
             continue
+        if key == "mqtt_password" and (
+            not str(value or "").strip() or str(value).strip() == _COOKIE_SENTINEL
+        ):
+            # R6-C6: 导出的脱敏文件里 mqtt_password 为空 → 不覆盖现有密码
+            continue
         if key not in DEFAULT_CONFIG:
             continue
         updates[key] = value
@@ -248,8 +310,7 @@ async def api_config_import(body: dict) -> dict:
         if not str(updates["netease"].get("cookie", "") or "").strip():
             updates["netease"].pop("cookie", None)
     _validate_config_updates(updates)
-    if "music_path" in updates:
-        updates["music_path"] = _validate_music_path(updates["music_path"])
+    _apply_music_roots_updates(updates)
     old_music_path = config.get("music_path", "/music")
     config.update(_merge_config_updates(config.get_all(), updates))
     # Q-8: 导入配置同样触发热更新（扫描/语音/监控/日志/轮询间隔）
@@ -420,12 +481,8 @@ async def api_backup_import(body: dict) -> dict:
                     _validate_config_updates(updates)
                 except HTTPException as e:
                     return {"code": 1, "msg": f"备份配置校验失败: {e.detail}"}
-                if "music_path" in updates:
-                    try:
-                        updates["music_path"] = _validate_music_path(updates["music_path"])
-                    except HTTPException:
-                        updates.pop("music_path", None)
-                        warnings.append("备份中的 music_path 在本机不可用，已保留当前设置")
+                if "music_paths" in updates or "music_path" in updates:
+                    _filter_imported_music_roots(updates, warnings)
             db_bytes = zf.read("musicnest.db") if "musicnest.db" in names else b""
     except zipfile.BadZipFile:
         return {"code": 1, "msg": "备份文件已损坏（不是合法 zip）"}
@@ -845,9 +902,11 @@ async def _apply_config_side_effects(updates: dict, old_music_path: str) -> None
     导入配置以前只落盘不生效（监控/语音/自动扫描仍按旧值跑），
     这里把所有"保存后需要重建/重启"的分支收敛到一处。
     """
-    # S-4：music_path 变更后同步扫描器根目录并重建索引
-    if "music_path" in updates and updates["music_path"] != old_music_path:
-        scanner.set_music_path(updates["music_path"])
+    # S-4/R6-B8：音乐根变更后同步扫描器并重建索引（多根逐项比较）
+    current_roots = config.music_roots()
+    if [os.path.realpath(str(p)) for p in current_roots] != \
+            [os.path.realpath(str(p)) for p in scanner.music_paths]:
+        scanner.set_music_paths(current_roots)
         _create_background_task(scanner.scan(), "rescan_after_music_path")
 
     # 如果更新了定时扫描间隔，实时生效
@@ -907,6 +966,14 @@ async def _apply_config_side_effects(updates: dict, old_music_path: str) -> None
         except Exception as e:
             logger.warning(f"[Plugins] 应用音源启停失败: {e}")
 
+    # R6-C6: MQTT 配置变更后重建连接（未启用时等价于停止）
+    if any(str(k).startswith("mqtt_") for k in updates):
+        try:
+            from app.mqtt import restart as _restart_mqtt
+            await asyncio.to_thread(_restart_mqtt)
+        except Exception as e:
+            logger.warning(f"[MQTT] 应用配置失败: {e}")
+
 
 @router.post("/api/config")
 async def api_config(body: dict) -> dict:
@@ -958,11 +1025,16 @@ async def api_config(body: dict) -> dict:
         if not secret_val or secret_val == _COOKIE_SENTINEL:
             updates.pop("webhook_secret", None)
 
+    # R6-C6: mqtt_password 同理，脱敏回传的空值不清空已存密码
+    if "mqtt_password" in updates:
+        pw_val = str(updates.get("mqtt_password") or "").strip()
+        if not pw_val or pw_val == _COOKIE_SENTINEL:
+            updates.pop("mqtt_password", None)
+
     # S-3：先完成全部校验，再落盘（避免"500 但配置已改"的半生效状态）
     _validate_config_updates(updates)
 
-    if "music_path" in updates:
-        updates["music_path"] = _validate_music_path(updates["music_path"])
+    _apply_music_roots_updates(updates)
 
     old_music_path = config.get("music_path", "/music")
     merged = _merge_config_updates(config.get_all(), updates)

@@ -763,7 +763,8 @@ async def _process_task(task) -> bool:
 
         # ==== 第二步：构建目录 ====
         from app.config import config
-        music_path = config.get("music_path", "/music")
+        # R6-B8: 多根目录时下载落到第一个根（music_path 与 music_paths[0] 始终同步）
+        music_path = (config.music_roots() or [config.get("music_path", "/music")])[0]
         # 清理文件名/目录名中的非法字符，防止路径越界和创建失败
         safe_artist = _sanitize_filename(resolved_artist)
         safe_album = _sanitize_filename(resolved_album)
@@ -903,8 +904,9 @@ async def download_worker(poll_interval: float = 5.0):
 
     # 清理上次崩溃/中断残留的 .part 文件（os.walk 是同步阻塞，用 to_thread 包裹）
     from app.config import config
-    _music_path = config.get("music_path", "/music")
-    await asyncio.to_thread(_cleanup_orphaned_part_files, _music_path)
+    # R6-B8: 多音乐根逐个清理
+    for _music_path in (config.music_roots() or [config.get("music_path", "/music")]):
+        await asyncio.to_thread(_cleanup_orphaned_part_files, _music_path)
 
     # 并发限制：由 semaphore 真正限流，DB 查询 limit 放大以充分填充并发槽
     # P2-4: 并发数可配置（1-6），默认 MAX_CONCURRENT
@@ -988,7 +990,10 @@ async def playlist_sync_worker(sync_interval: int = 1800):
     if _external_scanner is not None:
         _scanner = _external_scanner
     else:
-        _scanner = MusicScanner(config.get("music_path", "/music"))
+        _scanner = MusicScanner(
+            config.get("music_path", "/music"),
+            music_paths=config.get("music_paths", []) or None,
+        )
 
     while RUNNING:
         await asyncio.sleep(sync_interval)

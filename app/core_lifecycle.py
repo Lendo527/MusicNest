@@ -104,6 +104,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.debug(f"[Notify] 事件播报注册失败（忽略）: {e}")
 
+    # R6-C6: MQTT 双向（默认关闭；paho-mqtt 未安装时自动禁用，不影响主功能）
+    try:
+        from app.mqtt import start as _start_mqtt
+        await asyncio.to_thread(_start_mqtt)
+    except Exception as e:
+        logger.debug(f"[MQTT] 启动失败（忽略）: {e}")
+
     # uvicorn 启动时会重新配置日志（dictConfig），可能覆盖我们在 _setup_debug_logging
     # 中设置的 propagate。此处重新确保 uvicorn/fastapi logger 传播到 root logger，
     # 使其错误日志也能写入 debug.log 文件。
@@ -212,6 +219,12 @@ async def lifespan(app: FastAPI):
     yield
 
     # 关闭
+    # R6-C6: 停止 MQTT 连接与事件监听
+    try:
+        from app.mqtt import stop as _stop_mqtt
+        _stop_mqtt()
+    except Exception as e:
+        logger.debug(f"[MQTT] 关闭失败（忽略）: {e}")
     # 关闭共享代理客户端
     await _core._close_proxy_client()
     # R6-A9: 释放插件音源持有的客户端（内置 Provider 默认 no-op）

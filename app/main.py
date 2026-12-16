@@ -88,6 +88,8 @@ async def healthz() -> JSONResponse:
     """
     import app.core as core
 
+    from app.mqtt import get_status as _mqtt_status
+    mqtt_status = _mqtt_status()
     status = {
         "status": "ok",
         "version": __version__,
@@ -95,6 +97,8 @@ async def healthz() -> JSONResponse:
         "miot_connected": core.miot_client is not None,
         "monitor_running": bool(core.monitor is not None and core.monitor.is_running),
         "media_watcher_running": bool(core.media_watcher is not None and core.media_watcher.is_running),
+        "mqtt_enabled": mqtt_status["enabled"],
+        "mqtt_connected": mqtt_status["connected"],
         "uptime_sec": int(max(0, time.time() - core._APP_STARTED_AT)),
     }
     return JSONResponse(status, media_type="application/json")

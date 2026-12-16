@@ -7,7 +7,7 @@ import { nudgeLyricsOffset, showSongLyrics, toggleLyrics } from './views/lyrics.
 import { cancelScan, changeAlbumPageSize, changePageSize, changePreferredDevice, clearSearch, deleteAlbum, deleteArtist, deleteSong, filterSongs, goOnlineDownload, goToAlbumPage, goToSongPage, loadDuplicates, playArtistSongs, playSongFromList, renderAlbumGrid, renderArtistList, saveMetadata, scanMusic, setMusicView, setSongView, showAlbumSongs, showArtistSongs, showMetadataEditor, sortSongs, toggleFavoriteEntity, toggleMusicMore } from './views/music.js';
 import { playAlbumSongs, playAllFiltered, playPlaylistSongs, playSong, playerCycleMode, playerNext, playerPrev, playerSetVolume, playerToggle, playlistClear, playlistInsertNext, playlistPlaySong, playlistRemoveAt, seekProgress, shuffleFiltered, startSeekDrag, toggleFavoriteCurrent, toggleFavoriteRow, toggleLocalPlayback, togglePlaylist } from './views/player.js';
 import { addToPlaylist, createPlaylist, deletePlaylist, deleteSmartPlaylist, editSmartPlaylist, hideSmartPlaylistEditor, importM3U, loadSmartPlaylists, playSmartPlaylist, removeSongFromPlaylist, renamePlaylist, saveSmartPlaylist, showAddToPlaylist, showSmartPlaylistEditor, togglePlaylistBody } from './views/playlist.js';
-import { checkUpdate, detectServerHost, doPasswordLogin, exportBackup, exportConfig, hidePasswordLogin, importBackup, importConfig, onConfigFieldChanged, saveConfig, showLogs, showPasswordLogin, testServerHost } from './views/settings.js';
+import { addMusicRoot, checkUpdate, detectServerHost, doPasswordLogin, exportBackup, exportConfig, hidePasswordLogin, importBackup, importConfig, onConfigFieldChanged, removeMusicRoot, saveConfig, showLogs, showPasswordLogin, testServerHost } from './views/settings.js';
 import { addVoiceKw, addVoiceMissKeyword, cancelEditVoiceCmd, cancelNewVoiceCmd, cancelSleepTimer, createAlarm, deleteAlarm, deleteVoiceCmd, editVoiceCmd, filterVoiceCmds, hideAlarmEditor, refreshVoiceMisses, removeVoiceKw, resetVoiceCmds, runVoiceTest, saveNewVoiceCmd, saveVoiceCmd, setAlarmDays, setCustomTimer, setDefaultParam, setSleepTimer, setSmartTimer, showAddAlarm, showAddVoiceCmd, toggleTimerPopup } from './views/voice.js';
 
 // 模板中的 onclick/onchange 等属性在全局作用域求值，这里把模块内函数集中挂到 window.MN，
@@ -172,6 +172,9 @@ export const MN = {
     refreshVoiceMisses,
     addVoiceMissKeyword,
     importM3U,
+    // ===== 第七轮第三批 C（R6-B8 多音乐根目录）=====
+    addMusicRoot,
+    removeMusicRoot,
 };
 MN.setDownloadSourceFilter = function (v) { setDownloadSourceFilter(v); };
 window.MN = MN;

@@ -252,7 +252,22 @@ async def _import_m3u(body: dict) -> dict:
     if len(content) > 2 * 1024 * 1024:
         return {"code": 1, "msg": "M3U 文件过大（上限 2MB）"}
 
-    music_root = Path(config.get("music_path", "/music")).resolve()
+    # R6-B8: 多音乐根目录——相对路径按第一根解析，绝对路径只要落在任一配置根内即可
+    music_roots = [
+        Path(root).resolve()
+        for root in (config.music_roots() or [config.get("music_path", "/music")])
+    ]
+    music_root = music_roots[0]
+
+    def _in_music_roots(path: Path) -> bool:
+        for root in music_roots:
+            try:
+                path.relative_to(root)
+                return True
+            except ValueError:
+                continue
+        return False
+
     raw_lines = [ln.strip() for ln in content.splitlines()]
     candidates: list[str] = []
     # R5-15: 越界/无法解析的条目也要计入 skipped，前端"跳过 N 条"才可信
@@ -271,9 +286,7 @@ async def _import_m3u(body: dict) -> dict:
             skipped += 1
             continue
         # 路径必须在音乐库内（防 ../ 逃逸），且真实存在于索引中
-        try:
-            resolved.relative_to(music_root)
-        except ValueError:
+        if not _in_music_roots(resolved):
             skipped += 1
             continue
         candidates.append(str(resolved))

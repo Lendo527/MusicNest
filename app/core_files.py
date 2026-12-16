@@ -69,14 +69,20 @@ def _is_safe_path(path: str) -> bool:
 
     使用 Path.is_relative_to() 替代字符串前缀匹配，
     避免 /music_evil 这类前缀攻击绕过校验。
+    R6-B8: 支持多音乐根，路径落在任一配置根内即合法。
     """
     if not path:
         return False
     try:
-        music_root = Path(config.get("music_path", "/music")).resolve()
         target = Path(path).resolve()
-        # is_relative_to 在 Python 3.9+ 可用，正确判断父子目录关系
-        return target.is_relative_to(music_root)
+        roots = config.music_roots() or [config.get("music_path", "/music")]
+        for root in roots:
+            try:
+                if target.is_relative_to(Path(root).resolve()):
+                    return True
+            except (ValueError, OSError):
+                continue
+        return False
     except Exception:
         return False
 

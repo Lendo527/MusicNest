@@ -7,6 +7,22 @@ app/main.py 和 build_oci.py 也从本文件读取；
 每次发版只需修改本文件的 __version__ 和下方版本历史注释。
 
 版本历史：
+  0.1.1 - 第七轮第三批 C(立项级, 两条可独立落地):
+            R6-B8 多音乐根目录: 新增 music_paths[](保留 music_path 兼容,
+              非空时 music_path 同步第一项); 旧配置加载时自动迁移并落盘;
+              逐项白名单校验(/music、MUSIC_PATH、已配置根), 不扩大允许目录,
+              realpath 去重/最多 16 根; scanner 多根遍历并按 realpath 去重,
+              播放键仍按 filepath 计算且移除其它根不变; 删除/封面/统计/扫描/
+              下载落盘/M3U 导入全部适配; 设置页支持多根增删与展示;
+              新增 tests/test_round7_batch3c.py 路径越界/去重/键稳定护栏;
+            R6-C6 MQTT 双向(可选, 默认关闭): paho-mqtt 作为 mqtt extra,
+              未安装时功能禁用并记 warning, 不影响主功能; 配置 host/port/tls/
+              topic_prefix/username/password(脱敏); 发布 state(retain) 与
+              event[/type]; 订阅 command/# 映射到现有内部处理器, 结果回发
+              command/result; 重连退避 1→60s, 命令经 run_coroutine_threadsafe
+              回主循环不阻塞; /api/status 与 /healthz 暴露 mqtt 状态;
+              假 client 单测覆盖降级/发布/命令/退避; README 写明内网 broker
+              与安全边界; 不做公网暴露/鉴权体系, 不动 B9/C7/C8;
   0.1.0 - 第七轮第三批 B(立项级, 行为不变): R6-A11 前端单文件拆分为原生 ESM
             app/static/js/app.js 6406 行 → 入口 66 行, 拆出 16 个模块:
               core/(api 请求与错误条, ui 通用UI/提示, events SSE, views 视图注册表),
@@ -1231,4 +1247,4 @@ app/main.py 和 build_oci.py 也从本文件读取；
 # F14: 语音指令自然语言增强 — "这是什么歌"(播报当前歌曲)、"快进30秒"/"后退10秒"(seek)、
 #   "回到开头"(重播)、"播放XX的歌"(按歌手搜索本地库播放)。
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
