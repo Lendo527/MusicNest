@@ -347,7 +347,18 @@ debug_logging: true                  # 输出到 /data/debug.log（20MB × 5 轮
 musicnest/
 ├── app/
 │   ├── main.py              # FastAPI 装配/中间件/页面路由
-│   ├── core.py              # 共享配置、播放状态、设备控制与业务辅助函数
+│   ├── core.py              # 共享状态 + PlayState + 兼容导出层（R6-A10 拆分后 758 行）
+│   ├── core_proxy.py        # 在线音频代理与下发 URL 白名单（SSRF 防御）
+│   ├── core_tasks.py        # 后台任务管理 + 小爱原生播放压制器
+│   ├── core_timers.py       # 睡眠定时（含淡出）与闹钟调度
+│   ├── core_voice.py        # 语音指令解析、正则前置命中与消息分发
+│   ├── core_voice_exec.py   # 语音执行层 handler（播放/传输/模式/音量/闹钟/下载）
+│   ├── core_playback.py     # 设备起播下发、状态校验重试与状态解析
+│   ├── core_lifecycle.py    # 生命周期：小米客户端、轨道1/2 启停、设备列表
+│   ├── core_media.py        # 转码缓存与封面缓存
+│   ├── core_files.py        # 路径校验、删除歌曲/目录与标签重写
+│   ├── core_config.py       # 配置校验与脱敏
+│   ├── core_utils.py        # 通用辅助（日志脱敏/曲库下标映射等）
 │   ├── routers/             # 按域拆分的 API：player/library/download/voice/config
 │   ├── events.py            # 事件表 + Webhook（签名/白名单/自测）+ SSE 广播
 │   ├── notify.py            # 事件 → 音箱 TTS 播报（开关/优先级/静音时段/冷却）
@@ -925,7 +936,8 @@ Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secre
 - **R6-A7 配置 CONFIG_SCHEMA 合并**：`app/config.py` 新增 `CONFIG_SCHEMA`，
   `DEFAULT_CONFIG`、脱敏/禁写/忽略 3 个 key 元组、数值范围/枚举/特殊校验全部由它派生；
   `webhook_url` 校验与 `download.naming_preset` 枚举从 `core.py` 硬编码搬进 schema
-  （嵌套枚举现在也统一校验）。热更新、脱敏、未知键拒绝、Cookie/secret 哨兵语义不变。
+  （嵌套枚举现在也统一校验；R6-A10 后校验代码位于 `app/core_config.py`）。热更新、脱敏、
+  未知键拒绝、Cookie/secret 哨兵语义不变。
   测试：新增 `tests/test_config_schema.py` 15 条（派生一致性、未知键、类型、范围、枚举、
   脱敏、嵌套合并、热更新入口）。
 - **R6-A8 搜索聚合收敛**：删除 `aggregate.py` 中无调用方的 `aggregate_search` 及其
@@ -1032,6 +1044,69 @@ Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secre
 
 > 真机/外网无法验证：TTS 实际出声、按年代/风格的真实命中率（取决于标签质量）、
 > 恢复后是否需要重启（页面提示"建议重启"）。
+
+---
+
+## 🧱 第七轮第三批 A（2026-12-16，v0.0.99）
+
+按第六轮报告的 **R6-A10（`core.py` 拆分，立项级）** 单独落地：**纯物理搬迁、行为不变**，
+不改任何业务规则、不新增/删除接口、不动播放状态机逻辑。
+
+### R6-A10 `core.py` 按职责拆分（4421 → 758 行）
+
+`app/core.py` 原先同时承载状态、播放、语音、定时、生命周期与文件/媒体缓存。本次按职责
+拆为 11 个模块，`core.py` 只保留共享状态、`PlayMode`/`PlayState`（含播放状态持久化）、
+显式 re-export 兼容层与两张语音 handler 注册表：
+
+| 模块 | 职责 |
+|---|---|
+| `app/core_proxy.py` | 在线音频代理、代理域名白名单、下发 URL 白名单（SSRF 纵深防御） |
+| `app/core_tasks.py` | 后台任务管理（异常记录）与小爱原生播放压制器 `_NativeSuppressor` |
+| `app/core_timers.py` | 睡眠定时（duration / 播完这首 / 播完专辑 + 淡出）与闹钟调度 |
+| `app/core_voice.py` | 指令表初始化、中文数字/音量解析、正则前置 probe、`_on_voice_message` 分发、多设备去重、智能恢复 |
+| `app/core_voice_exec.py` | 执行层 handler（play/transport/mode/volume/alarm/download）、在线起播、元数据补全 |
+| `app/core_playback.py` | `_play_on_device` / `_play_with_verify` / UBus 状态解析 / 播放键 |
+| `app/core_lifecycle.py` | `lifespan`、小米客户端初始化、轨道1/轨道2 启停、设备列表与后台循环 |
+| `app/core_media.py` | 转码缓存（ffmpeg）与封面缓存/默认封面 |
+| `app/core_files.py` | 路径校验、删歌/删目录、标签重写 |
+| `app/core_config.py` | 配置脱敏/类型/范围/枚举校验、`music_path` 边界、语音指令校验 |
+| `app/core_utils.py` | 日志脱敏、曲库下标映射、token 状态、歌单定位 |
+
+### 可重绑定全局语义保持不变（关键约束）
+
+- 拆分模块统一通过 `from app import core as _core` + `_core.<name>` **晚绑定**访问 core
+  提供的符号（函数/常量/可变全局），因此 `core.monitor = None`、`core.miot_client = fake`、
+  `core._sleep_timer_task = task`、`monkeypatch.setattr(core, "_play_on_device", ...)`
+  与拆分前完全一致（这是测试与配置热更新依赖的语义）。
+- 模块级状态（`monitor`/`media_watcher`/`miot_client`/`scanner`/`voice_engine`/`play_state`/
+  `_sleep_timer_*`/`_alarm_tasks`/`_device_list_cache` 等）仍只在 `core.py` 定义一次，
+  拆分模块的写入统一落到 `_core.X`，不会出现"两份状态"。
+- `app/routers/*`、`app/main.py` 的 `from app.core import ...` 一行未改，兼容层显式
+  re-export 全部符号（`core.__all__` 同步补全）。
+
+### 新增护栏
+
+- `tests/test_core_split.py`（8 条）：`core.__all__` 全部可解析、`app/**.py` 里从
+  `app.core` 导入的名字都存在、re-export 是同一对象（非包装）、`core.py` 行数上限、
+  `core.X` 重绑定对拆分模块可见（`miot_client` / `_create_background_task` /
+  `_sleep_timer_task`）；以及路由表快照比对。
+- `tests/routes_snapshot.json` + 路由契约用例：`path + methods + operationId` 与拆分前
+  **129 条逐条一致**（拆分前基线生成，新增路由需同步更新快照）。
+- 既有源码级护栏（压制块顺序、`within_sec=0` 认领）改为扫描全部 `app/core*.py`，
+  拆分后护栏不缩水。
+
+### 本版手工验证步骤
+
+1. `pytest -q tests`（204 passed）、`pyflakes app tests`（0 行）、
+   `node --check app/static/js/app.js`。
+2. `pytest -q tests --cov=app --cov-fail-under=30`（CI 同口径）。
+3. 接口冒烟：`/healthz`、`/api/status`、`/api/config`、`/api/player/state`、
+   `/api/music/songs`、`/api/search/providers`、`/api/alarm`、`/api/voice/types`。
+4. 路由表 diff：拆分前后 `path + methods + name` 均为 129 条且逐条相同。
+5. 真机（需设备）：`播放/下一首/上一首/音量/定时停止/闹钟` 各一次，确认与 v0.0.98 一致。
+
+> 沙箱无小爱音箱、无小米账号、无法访问酷我/网易云 CDN：真机出声与音源联调需在设备侧回归；
+> 本次为纯搬迁，AST 级逐语句比对 212 条顶层语句（归一化 `_core.X` → `X`）完全一致。
 
 ---
 

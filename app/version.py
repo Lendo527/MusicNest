@@ -7,6 +7,22 @@ app/main.py 和 build_oci.py 也从本文件读取；
 每次发版只需修改本文件的 __version__ 和下方版本历史注释。
 
 版本历史：
+  0.0.99 - 第七轮第三批 A(立项级, 单独做): R6-A10 core.py 按职责拆分(行为不变)
+             core.py 4421 行 → 758 行, 拆出 11 个模块:
+               core_proxy(在线代理/URL 白名单), core_tasks(后台任务/原生压制),
+               core_timers(睡眠定时/闹钟), core_voice(指令解析/分发),
+               core_voice_exec(执行层 handler), core_playback(起播/校验/状态解析),
+               core_lifecycle(lifespan/轨道1·2/设备), core_media(转码/封面缓存),
+               core_files(路径/删除/标签), core_config(配置校验/脱敏),
+               core_utils(通用辅助);
+             core.py 只留共享状态 + PlayMode/PlayState + 持久化 + 显式 re-export
+             兼容层 + 两张语音 handler 注册表; 拆分模块统一 `_core.<name>` 晚绑定,
+             保证 core.monitor/miot_client/media_watcher/_sleep_timer_* 等可重绑定
+             全局与 monkeypatch 语义不变; routers/main 的 import 一行未改;
+             路由表 path+methods+name 与拆分前 129 条逐条一致;
+             AST 级比对 212 条顶层语句归一化后完全一致(纯物理搬迁);
+             新增 tests/test_core_split.py 8 条 + tests/data/routes.json 路由契约快照;
+             既有源码护栏(压制块顺序/within_sec=0)改为扫描全部 app/core*.py;
   0.0.98 - 第七轮第二批 B(下版功能/集成 8 项):
              R6-B3 在线搜索分页: /api/search/online 新增 offset/has_more
                     (单页上限 50、单源前 100 条), 前端「加载更多」;
@@ -1203,4 +1219,4 @@ app/main.py 和 build_oci.py 也从本文件读取；
 # F14: 语音指令自然语言增强 — "这是什么歌"(播报当前歌曲)、"快进30秒"/"后退10秒"(seek)、
 #   "回到开头"(重播)、"播放XX的歌"(按歌手搜索本地库播放)。
 
-__version__ = "0.0.98"
+__version__ = "0.0.99"

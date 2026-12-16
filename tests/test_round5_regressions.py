@@ -25,6 +25,24 @@ from app.search.base import ProviderUnavailable, SearchProvider, SearchResult
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def core_source_files():
+    """R6-A10: core 拆分后，运行时代码分散在 app/core.py 与 app/core_*.py"""
+    return sorted((ROOT / "app").glob("core*.py"))
+
+
+def core_source_trees():
+    return [(p.name, ast.parse(p.read_text(encoding="utf-8"))) for p in core_source_files()]
+
+
+def callee_name(node):
+    """取调用名：兼容 `f(...)` 与拆分后的 `_core.f(...)` 两种写法"""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -92,42 +110,46 @@ def test_no_play_call_inside_suppress_block():
     如果 play 在块内且早于 stop，最后一批 stop 会把刚起播的闹钟/切歌停掉。
     护栏覆盖 _play_on_device / _play_song_list_on_device / _play_with_verify /
     _play_online_song（后者传 suppress= 时由它自己负责 stop→play 顺序）。
+    R6-A10: core 拆分为 app/core*.py 后改为扫描全部 core 源码，护栏不缩水。
     """
-    tree = ast.parse((ROOT / "app" / "core.py").read_text(encoding="utf-8"))
     play_names = ("_play_on_device", "_play_song_list_on_device",
                   "_play_with_verify", "_play_online_song")
     offenders = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.AsyncWith):
-            continue
-        is_suppress = any(
-            isinstance(item.context_expr, ast.Call)
-            and getattr(item.context_expr.func, "id", "") == "_suppress_native"
-            for item in node.items
-        )
-        if not is_suppress:
-            continue
-        stop_lines = []   # `await suppressor.stop()` 的位置
-        play_lines = []   # 真正下发 play 的位置
-        for child in ast.walk(node):
-            if isinstance(child, ast.Call):
-                name = getattr(child.func, "id", "")
-                if name in play_names:
-                    # _play_online_song 传了 suppress= 时自身会在 play 前 stop
-                    if name == "_play_online_song" and any(
-                        kw.arg == "suppress" for kw in child.keywords
-                    ):
-                        continue
-                    play_lines.append(getattr(child, "lineno", 0))
-            # R6-05: 只认压制器自身的 stop（其它对象的 .stop 不算数）
-            if (isinstance(child, ast.Attribute) and child.attr == "stop"
-                    and getattr(child.value, "id", "") == "suppressor"):
-                stop_lines.append(getattr(child, "lineno", 0))
-        for line in play_lines:
-            # play 之前必须已经显式 stop 过（__aexit__ 的 stop 是幂等的）
-            if not stop_lines or min(stop_lines) > line:
-                offenders.append(line)
-    assert not offenders, f"压制块内在 stop 之前就下发 play，行号: {offenders}"
+    scanned = 0
+    for fname, tree in core_source_trees():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.AsyncWith):
+                continue
+            is_suppress = any(
+                isinstance(item.context_expr, ast.Call)
+                and callee_name(item.context_expr.func) == "_suppress_native"
+                for item in node.items
+            )
+            if not is_suppress:
+                continue
+            scanned += 1
+            stop_lines = []   # `await suppressor.stop()` 的位置
+            play_lines = []   # 真正下发 play 的位置
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call):
+                    name = callee_name(child.func)
+                    if name in play_names:
+                        # _play_online_song 传了 suppress= 时自身会在 play 前 stop
+                        if name == "_play_online_song" and any(
+                            kw.arg == "suppress" for kw in child.keywords
+                        ):
+                            continue
+                        play_lines.append(getattr(child, "lineno", 0))
+                # R6-05: 只认压制器自身的 stop（其它对象的 .stop 不算数）
+                if (isinstance(child, ast.Attribute) and child.attr == "stop"
+                        and getattr(child.value, "id", "") == "suppressor"):
+                    stop_lines.append(getattr(child, "lineno", 0))
+            for line in play_lines:
+                # play 之前必须已经显式 stop 过（__aexit__ 的 stop 是幂等的）
+                if not stop_lines or min(stop_lines) > line:
+                    offenders.append(f"{fname}:{line}")
+    assert scanned >= 10, f"压制块扫描数量异常（{scanned}），护栏可能失效"
+    assert not offenders, f"压制块内在 stop 之前就下发 play，位置: {offenders}"
 
 
 # ===== P1: 同一指令两次回调只认领一次 =====
@@ -156,14 +178,17 @@ def test_claim_query_within_sec_zero_ignores_age():
 
 
 def test_core_claim_query_passes_zero_window():
-    """R5-09: 守住 core 调用点确实传了 within_sec=0（改回 30s 必须失败）"""
-    tree = ast.parse((ROOT / "app" / "core.py").read_text(encoding="utf-8"))
+    """R5-09: 守住 core 调用点确实传了 within_sec=0（改回 30s 必须失败）
+
+    R6-A10: `_on_voice_message` 已搬到 app/core_voice.py，这里扫描全部 core 源码。
+    """
     found = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "try_claim_query":
-            for kw in node.keywords:
-                if kw.arg == "within_sec" and isinstance(kw.value, ast.Constant):
-                    found.append(kw.value.value)
+    for _fname, tree in core_source_trees():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "try_claim_query":
+                for kw in node.keywords:
+                    if kw.arg == "within_sec" and isinstance(kw.value, ast.Constant):
+                        found.append(kw.value.value)
     assert 0 in found, f"core 未以 within_sec=0 认领语音指令（实际: {found}）"
 
 
