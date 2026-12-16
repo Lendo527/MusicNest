@@ -8,7 +8,7 @@ app/main.py 和 build_oci.py 也从本文件读取；
 
 版本历史：
   0.1.0 - 第七轮第三批 B(立项级, 行为不变): R6-A11 前端单文件拆分为原生 ESM
-            app/static/js/app.js 6406 行 → 入口 74 行, 拆出 16 个模块:
+            app/static/js/app.js 6406 行 → 入口 66 行, 拆出 16 个模块:
               core/(api 请求与错误条, ui 通用UI/提示, events SSE, views 视图注册表),
               views/(dashboard, devices, music, player, lyrics, playlist,
                      download, voice, settings, nav, index 注册表),
