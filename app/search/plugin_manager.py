@@ -16,6 +16,7 @@
             ...
 """
 
+import asyncio
 import importlib
 import logging
 from pathlib import Path
@@ -183,9 +184,11 @@ class PluginManager:
             source_file = self._provider_source.get(name, name)
             # R6-12: 插件文件被删除后也要回收，不能只处理 available & enabled
             if source_file not in available or source_file not in enabled:
-                self._providers.pop(name, None)
+                provider = self._providers.pop(name, None)
                 self._provider_source.pop(name, None)
                 unregister_provider(name)
+                if provider is not None:
+                    self._close_provider(provider, name)
                 logger.info(f"[Plugins] 音源已停用: {name}")
         for plugin_name in available & enabled:
             self._loaded.discard(plugin_name)
@@ -203,6 +206,43 @@ class PluginManager:
         """获取指定音源的 provider"""
         return self._providers.get(name)
 
+    def get_provider_source(self, name: str) -> str:
+        """R6-A9: 返回 Provider 对应的插件文件名（内置音源返回空串）"""
+        return self._provider_source.get(name, "")
+
+    def _close_provider(self, provider: SearchProvider, name: str) -> None:
+        """R6-A9: 音源停用/卸载时释放其持有的资源（close 可为同步或异步）"""
+        close = getattr(provider, "close", None)
+        if not callable(close):
+            return
+        try:
+            result = close()
+            if asyncio.iscoroutine(result):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    # 无运行中的事件循环（如进程退出/同步测试）：直接关闭协程
+                    result.close()
+                    return
+
+                async def _safe_close():
+                    try:
+                        await result
+                    except Exception as e:
+                        logger.debug("[Plugins] 关闭音源 %s 失败（忽略）: %s", name, e)
+
+                loop.create_task(_safe_close())
+        except Exception as e:
+            logger.debug("[Plugins] 关闭音源 %s 失败（忽略）: %s", name, e)
+
+    async def aclose_all(self) -> None:
+        """R6-A9: 应用关闭时释放全部音源资源（内置 Provider 默认 no-op）"""
+        for name, provider in list(self._providers.items()):
+            try:
+                await provider.close()
+            except Exception as e:
+                logger.debug("[Plugins] 关闭音源 %s 失败（忽略）: %s", name, e)
+
     def get_all_providers(self) -> dict[str, SearchProvider]:
         """获取所有已加载的 provider"""
         return self._providers
@@ -210,13 +250,14 @@ class PluginManager:
     def unload_plugin(self, name: str) -> None:
         """卸载插件（同时从全局注册中心移除）"""
         if name in self._providers:
-            del self._providers[name]
+            provider = self._providers.pop(name)
             self._provider_source.pop(name, None)
             try:
                 from app.search import unregister_provider
                 unregister_provider(name)
             except Exception:
                 pass
+            self._close_provider(provider, name)
             logger.info(f"[Plugins] 已卸载: {name}")
 
 

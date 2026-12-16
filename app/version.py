@@ -7,6 +7,25 @@ app/main.py 和 build_oci.py 也从本文件读取；
 每次发版只需修改本文件的 __version__ 和下方版本历史注释。
 
 版本历史：
+  0.0.97 - 第七轮第二批 A(架构/Provider/DB 5 项):
+             R6-A6 语音执行链 handler 注册表: _on_voice_message 785 行 if/elif
+                    拆为正则前置表 _VOICE_REGEX_HANDLERS + 引擎指令表
+                    _VOICE_EXEC_HANDLERS(play/transport/mode/volume/alarm/download),
+                    行为不变, test_voice_exec 8 条保留并新增 14 条各 handler 用例;
+             R6-A7 配置 CONFIG_SCHEMA 合并: DEFAULT_CONFIG 与脱敏/禁写/忽略三张
+                    key 元组、范围/枚举/特殊校验全部由 schema 派生; webhook_url
+                    校验与 naming_preset 枚举搬入 schema(嵌套枚举统一校验);
+                    热更新/脱敏/未知键拒绝语义不变; 新增 15 条配置用例;
+             R6-A8 删除 aggregate_search 等无调用方死代码, Provider 搜索/下载/
+                    歌词行为不变;
+             R6-A9 Provider 运维面: ABC 新增 label/color/health/close; 内置两源
+                    覆盖展示名/徽标色/健康度; /api/search/providers 增加元数据,
+                    新增 /api/search/plugins, /api/sources/health 增加 providers;
+                    设置页音源启停 UI(search_sources + 网易云开关); 停用/卸载/
+                    关闭时调用 close; 新增 9 条 Provider 用例;
+             R6-A13 DB 迁移护栏: 新增 6 条用例覆盖 user_version 0→3、v1/v2 旧库
+                    升级、二次迁移幂等、播放历史 device/source/duration 与下载
+                    进度读写; 迁移逻辑未改;
   0.0.96 - 第七轮第一批(缺陷7+优化7+第二迭代3):
            缺陷:
              R6-07 当前播放曲"下一首播放"优先用后端文案, 该行按钮置灰;
@@ -1162,4 +1181,4 @@ app/main.py 和 build_oci.py 也从本文件读取；
 # F14: 语音指令自然语言增强 — "这是什么歌"(播报当前歌曲)、"快进30秒"/"后退10秒"(seek)、
 #   "回到开头"(重播)、"播放XX的歌"(按歌手搜索本地库播放)。
 
-__version__ = "0.0.96"
+__version__ = "0.0.97"

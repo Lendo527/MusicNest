@@ -71,6 +71,28 @@ class SearchProvider(ABC):
         """音源名称，如 kuwo / netease"""
 
     @property
+    def label(self) -> str:
+        """R6-A9: 前端展示名（插件未覆盖时回退为 name）"""
+        return self.name
+
+    @property
+    def color(self) -> str:
+        """R6-A9: 前端徽标颜色（Bootstrap 语义色名，默认 secondary）"""
+        return "secondary"
+
+    async def health(self) -> dict:
+        """R6-A9: 音源健康度（默认 unknown，内置音源按各自网关状态覆盖）
+
+        返回 {"state": "ok|stale|failed|unknown", ...}，供 /api/sources/health
+        与设置页音源列表展示；未知插件不需要实现。
+        """
+        return {"state": "unknown"}
+
+    async def close(self) -> None:
+        """R6-A9: 释放音源持有的连接/客户端（默认无资源可释放）"""
+        return None
+
+    @property
     def capabilities(self) -> dict:
         """A2: 音源能力表（前端音质下拉/来源徽标/下载入口据此渲染）
 

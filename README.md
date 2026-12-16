@@ -235,7 +235,7 @@ docker compose up -d --build
 | 播放控制 | `POST /api/player/play` `POST /api/player/next` `POST /api/player/volume` `GET /api/player/state` | 播放/切歌/音量/状态（state 默认只返回当前索引附近 60 首，`playlist_limit=0` 只要状态） |
 | 播放列表 | `POST /api/player/playlist` `GET /api/player/playlist` `GET /api/player/progress` `POST /api/player/seek` | 列表（`action=move_next` 去重移动，当前播放曲不会被移走）/完整队列/进度/拖动 |
 | 流媒体 | `GET /api/music/play/{idx}` `GET /api/music/play/key/{key}` `GET /api/music/proxy/{hash}` `GET /api/music/cover/{idx}` | 流式播放（稳定 key 路由 O(1) 反查）/代理/封面（`no-cache` + mtime 失效） |
-| 在线搜索 | `GET /api/search/online` `GET /api/search/providers` `GET /api/artist/{src}/{id}` `GET /api/album/{src}/{id}` | 酷我/网易云/插件音源搜索，返回 `errors`（`level=error/info`）与音源能力表 |
+| 在线搜索 | `GET /api/search/online` `GET /api/search/providers` `GET /api/search/plugins` `GET /api/artist/{src}/{id}` `GET /api/album/{src}/{id}` | 酷我/网易云/插件音源搜索，返回 `errors`（`level=error/info`）与音源能力表；`providers` 含 `label/color/kind`，`plugins` 供设置页启停与健康展示 |
 | 下载 | `POST /api/download/song` `POST /api/download/album` `GET /api/download/tasks` | 下载歌曲/专辑/任务管理（终态含 `skipped`/`upgraded`） |
 | 歌单 | `GET /api/playlist` `POST /api/playlist` `POST /api/playlist/import` `GET /api/playlist/{id}/export.m3u` | 本地歌单 CRUD + M3U 导入/导出 |
 | 歌单同步 | `GET /api/playlist-sync` `POST /api/playlist-sync` `POST /api/playlist-sync/{idx}/refresh` | 网易云歌单同步 |
@@ -301,7 +301,8 @@ webhook_allow_loopback: false        # 默认拒绝 127.0.0.1/::1，确有本机
 # 闹钟/睡眠定时（B1/B2）
 sleep_fade_seconds: 10               # 睡眠定时到点淡出时长（0=直接停止）
 
-# 插件音源（R5-A1，空=自动启用 app/search/plugins 下全部插件）
+# 插件音源（R5-A1/R6-A9，空=自动启用 app/search/plugins 下全部插件；
+# 设置页「音源状态与插件启停」可勾选；只保留内置音源时写入 ["kuwo", "netease"]）
 search_sources: []
 
 # 调试日志
@@ -886,6 +887,72 @@ Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secre
 
 > 真机/外网无法验证的项：FLAC 实际出声、语音音量真机生效、duck 音量曲线、
 > 小爱设备离线事件均为**逻辑级**验证（假对象/单测），需在真实设备上回归。
+
+---
+
+## 🔧 第七轮第二批 A（2026-12-16，v0.0.97）
+
+按第六轮审阅报告的 5 条"下版架构 / Provider / DB"项落地，均为"行为不变的结构收敛 +
+测试护栏"。仍保持个人内网自用边界：不引入鉴权/多用户/公网暴露，不做 2B 的功能项（B/C 类）。
+
+### 架构与工程（R6-A6/A7/A8）
+
+- **R6-A6 语音执行链 handler 注册表**：`_on_voice_message` 从 785 行 if/elif 拆为
+  两组注册表——正则前置指令 `_VOICE_REGEX_HANDLERS`（定时/闹钟/查询/seek/按歌手）与
+  引擎指令 `_VOICE_EXEC_HANDLERS`（play/transport/mode/volume/alarm/download）。
+  新增指令只需实现 handler + 注册一行；去重、认领、异常兜底与结果收尾逻辑不变，
+  `play_song` 的"自行 mark 后提前 return"语义用 `None` 返回值保留。
+  测试：保留 `tests/test_voice_exec.py` 原 8 条，新增 14 条各 handler 用例与
+  "类型必须落在注册表"护栏；沙箱无真机，设备调用均为假对象逻辑级断言。
+- **R6-A7 配置 CONFIG_SCHEMA 合并**：`app/config.py` 新增 `CONFIG_SCHEMA`，
+  `DEFAULT_CONFIG`、脱敏/禁写/忽略 3 个 key 元组、数值范围/枚举/特殊校验全部由它派生；
+  `webhook_url` 校验与 `download.naming_preset` 枚举从 `core.py` 硬编码搬进 schema
+  （嵌套枚举现在也统一校验）。热更新、脱敏、未知键拒绝、Cookie/secret 哨兵语义不变。
+  测试：新增 `tests/test_config_schema.py` 15 条（派生一致性、未知键、类型、范围、枚举、
+  脱敏、嵌套合并、热更新入口）。
+- **R6-A8 搜索聚合收敛**：删除 `aggregate.py` 中无调用方的 `aggregate_search` 及其
+  专属 `_safe_kuwo_list_search` / `_safe_netease_list_search` 与多余 import；
+  `aggregate_search_by_keyword`（语音兜底）与 Provider 搜索/下载/歌词行为不变。
+  三套聚合策略（语音/下载页/前端）的参数化收敛不在本批范围。
+
+### Provider 运维面（R6-A9）
+
+- `SearchProvider` 新增 `label` / `color` / `health()` / `close()` 默认实现
+  （插件不实现时 label=name、color=secondary、health=unknown、close=no-op）；
+  酷我/网易云覆盖展示名、徽标色与真实健康度（复用 10 分钟窗口/网关三态）。
+- `GET /api/search/providers` 增加 `label/color/kind`；新增 `GET /api/search/plugins`
+  返回插件发现、启停状态与每个音源的健康位；`GET /api/sources/health` 增加
+  `providers` 映射（内置/插件统一）。
+- 设置页「音源」组新增「音源状态与插件启停」：展示各音源健康、可勾选插件文件
+  （`search_sources`，保存即时生效），并新增网易云音源启停开关；前端来源标签/徽标
+  改为能力表驱动，插件名不再截断。
+- 生命周期：插件停用/文件删除/手动卸载时调用 `close()`；应用关闭时
+  `plugin_manager.aclose_all()` 释放插件客户端。A1 的内置初始化与插件同名护栏不变。
+- 测试：`tests/test_provider_ops.py` 9 条（元数据、默认值、能力表、插件视图、
+  健康位、停用 close、aclose_all、设置页入口契约）。
+
+### DB 迁移护栏（R6-A13）
+
+- 新增 `tests/test_db_migration.py` 6 条：全新库 0→3；v1 旧库（无下载进度/无历史设备列）
+  升级到 v3 且旧数据保留；v2 旧库升级保留进度值；二次迁移幂等；播放历史
+  `device/source/duration` 与下载进度真实读写。迁移逻辑本身未改。
+
+### 本版手工验证步骤
+
+1. `pytest -q tests --cov=app --cov-fail-under=30`（180 passed，覆盖率 39%）、
+   `pyflakes app tests`（0 行）、`node --check app/static/js/app.js`。
+2. 启动服务冒烟：`/api/status`、`/api/search/providers`（含 label/color/kind）、
+   `/api/search/plugins`、`/api/sources/health`（含 providers）、`/api/config`
+   （GET 脱敏、POST 未知键 400）。
+3. 设置页：音源组能看到酷我/网易云健康与插件勾选；取消全部插件后保存 →
+   `/api/search/providers` 只剩内置两源；重新勾选后即时恢复。
+4. 语音回归（真机）：播放/下一首/上一首/停止/音量/定时/取消定时/按歌手/查询各一条；
+   沙箱以 `tests/test_voice_exec.py` 22 条逻辑级用例替代。
+5. 数据库：用旧版 `downloads.db` 升级启动，历史/下载进度仍在（或本地跑
+   `tests/test_db_migration.py`）。
+
+> 真机/外网无法验证：语音各 handler 的实际出声、插件 `close()` 对真实客户端的释放、
+> 网易云网关健康位均为**逻辑级**验证，需在真实设备/音源环境回归。
 
 ---
 

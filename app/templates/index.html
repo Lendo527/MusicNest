@@ -1551,6 +1551,18 @@
                     </div>
                 </div>
                 <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfgNeteaseEnabled" checked onchange="MN.onConfigFieldChanged()">
+                    <label class="form-check-label" for="cfgNeteaseEnabled">
+                        启用网易云音源<span class="settings-eff now">即时生效</span>
+                        <span style="font-size:11px;color:#c8ccd4;margin-left:8px;">关闭后在线搜索/聚合会跳过网易云，酷我仍可用</span>
+                    </label>
+                </div>
+                <!-- R6-A9: 音源状态 + 插件音源启停（search_sources） -->
+                <div class="mb-3">
+                    <label class="form-label">音源状态与插件启停<span class="settings-eff now">即时生效</span></label>
+                    <div id="cfgSearchSources" class="small text-muted">加载中...</div>
+                </div>
+                <div class="form-check form-switch mb-3">
                     <input class="form-check-input" type="checkbox" role="switch" id="cfgAggregateSearch" checked onchange="MN.onConfigFieldChanged()">
                     <label class="form-check-label" for="cfgAggregateSearch">语音搜索聚合酷我+网易云双源<span class="settings-eff now">即时生效</span></label>
                 </div>

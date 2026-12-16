@@ -13,10 +13,12 @@ import time
 import yaml
 
 import app.core as core
-from app.core import (
+from app.config import (
+    CONFIG_IGNORED_KEYS as _CONFIG_IGNORED_KEYS,
+    CONFIG_WRITE_BLOCKED_KEYS as _CONFIG_WRITE_BLOCKED_KEYS,
     DEFAULT_CONFIG,
-    _CONFIG_IGNORED_KEYS,
-    _CONFIG_WRITE_BLOCKED_KEYS,
+)
+from app.core import (
     _COOKIE_SENTINEL,
     _DEBUG_LOG_PATH,
     __version__,
@@ -146,6 +148,34 @@ async def api_sources_health() -> dict:
         g.get("last_probe_at") or g.get("last_ok_at") or g.get("last_fail_at") for g in gateways
     ]
     probe_times = [t for t in probe_times if t]
+    # R6-A9: 插件/内置音源统一健康位（Provider.health 默认 unknown）
+    from app.search import BUILTIN_PROVIDER_NAMES, get_all_providers
+    from app.search.plugin_manager import plugin_manager
+    configured_sources = config.get("search_sources", []) or []
+    providers_health = {}
+    try:
+        providers = get_all_providers()
+    except Exception as e:
+        logger.debug(f"[Health] 音源列表获取失败（忽略）: {e}")
+        providers = {}
+    for name, provider in providers.items():
+        try:
+            health = await provider.health()
+        except Exception as e:
+            health = {"state": "unknown", "reason": str(e)}
+        is_builtin = name in BUILTIN_PROVIDER_NAMES
+        source = plugin_manager.get_provider_source(name)
+        providers_health[name] = {
+            "label": getattr(provider, "label", name),
+            "color": getattr(provider, "color", "secondary"),
+            "kind": "builtin" if is_builtin else "plugin",
+            "source": source,
+            "enabled": (
+                bool(netease_cfg.get("enabled", True)) if name == "netease"
+                else (True if is_builtin else (not configured_sources or source in configured_sources))
+            ),
+            "health": health,
+        }
     return {
         "code": 0,
         "data": {
@@ -165,6 +195,7 @@ async def api_sources_health() -> dict:
                 "token_invalid": _is_token_invalid_cached(),
             },
             "kuwo": get_kuwo_status(),
+            "providers": providers_health,
         },
     }
 

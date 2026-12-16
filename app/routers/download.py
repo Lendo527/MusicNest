@@ -255,13 +255,64 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
 
 @router.get("/api/search/providers")
 async def api_search_providers() -> dict:
-    """A2: 音源能力表（前端音质下拉/徽标由能力表驱动，新增音源无需改前端）"""
-    from app.search import get_all_providers
+    """A2/R6-A9: 音源能力表 + 展示元数据（label/color/kind），前端音质下拉/徽标据此渲染"""
+    from app.search import BUILTIN_PROVIDER_NAMES, get_all_providers
     out = []
     for name, provider in get_all_providers().items():
         caps = getattr(provider, "capabilities", {}) or {}
-        out.append({"name": name, **caps, "enabled": _provider_enabled(name)})
+        out.append({
+            "name": name, **caps,
+            "label": getattr(provider, "label", name),
+            "color": getattr(provider, "color", "secondary"),
+            "kind": "builtin" if name in BUILTIN_PROVIDER_NAMES else "plugin",
+            "enabled": _provider_enabled(name),
+        })
     return {"code": 0, "data": out}
+
+
+def _plugin_source_enabled(source: str, configured: list) -> bool:
+    """R6-A9: 插件文件是否启用（配置为空=全部启用，与 load_all 语义一致）"""
+    return not configured or source in configured
+
+
+@router.get("/api/search/plugins")
+async def api_search_plugins() -> dict:
+    """R6-A9: 音源运维面——插件发现/启停状态/健康（设置页音源启停 UI 使用）
+
+    `search_sources` 为空表示自动启用插件目录下全部插件；保存时用内置音源名
+    （kuwo/netease）表示"只保留内置音源"，与 load_all 的内置名豁免语义一致。
+    """
+    from app.search import BUILTIN_PROVIDER_NAMES, get_all_providers
+    from app.search.plugin_manager import plugin_manager
+
+    configured = config.get("search_sources", []) or []
+    available = plugin_manager.discover()
+    providers = []
+    for name, provider in get_all_providers().items():
+        source = plugin_manager.get_provider_source(name)
+        is_builtin = name in BUILTIN_PROVIDER_NAMES
+        try:
+            health = await provider.health()
+        except Exception as e:
+            health = {"state": "unknown", "reason": _sanitize_reason_detail(e)}
+        providers.append({
+            "name": name,
+            "label": getattr(provider, "label", name),
+            "color": getattr(provider, "color", "secondary"),
+            "kind": "builtin" if is_builtin else "plugin",
+            "source": source,
+            "enabled": _provider_enabled(name) if is_builtin else _plugin_source_enabled(source, configured),
+            "health": health,
+        })
+    return {
+        "code": 0,
+        "data": {
+            "providers": providers,
+            "available_plugins": available,
+            "enabled_plugins": [n for n in available if _plugin_source_enabled(n, configured)],
+            "search_sources": configured,
+        },
+    }
 
 
 @router.get("/api/artist/{source}/{artist_id}")

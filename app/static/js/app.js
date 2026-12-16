@@ -2917,6 +2917,48 @@ async function refreshVersion() {
 // ===== 设置 =====
 let neteaseCookieConfigured = false;
 
+// ===== R6-A9: 音源状态与插件启停（search_sources） =====
+async function loadSearchSources() {
+    const box = document.getElementById('cfgSearchSources');
+    if (!box) return;
+    const r = await api('/api/search/plugins');
+    if (r.code !== 0 || !r.data) {
+        box.textContent = '音源信息加载失败（可稍后刷新）';
+        return;
+    }
+    const d = r.data;
+    const configured = Array.isArray(d.search_sources) ? d.search_sources : [];
+    const plugins = d.available_plugins || [];
+    const stateText = {ok: '可用', stale: '未验证', failed: '不可用', unknown: '未知'};
+    let html = '';
+    (d.providers || []).forEach(p => {
+        const st = (p.health && p.health.state) || 'unknown';
+        const cls = st === 'ok' ? 'text-success' : (st === 'failed' ? 'text-danger' : 'text-muted');
+        const color = p.color || 'secondary';
+        const badgeCls = 'bg-' + color + ((color === 'warning' || color === 'info') ? ' text-dark' : '');
+        html += '<div class="d-flex align-items-center flex-wrap gap-2 mb-1">'
+            + '<span class="badge ' + badgeCls + '">' + escHtml(p.label || p.name) + '</span>'
+            + '<span class="' + cls + '">' + (stateText[st] || st) + '</span>'
+            + '<span class="text-muted">' + (p.kind === 'builtin' ? '内置' : ('插件' + (p.source ? ' · ' + escHtml(p.source) : ''))) + '</span>'
+            + (p.enabled === false ? '<span class="text-warning">已停用</span>' : '')
+            + '</div>';
+    });
+    if (plugins.length) {
+        html += '<div class="mt-2 text-muted">插件音源（app/search/plugins/）</div><div class="d-flex flex-wrap gap-3">';
+        plugins.forEach(name => {
+            const checked = !configured.length || configured.indexOf(name) >= 0;
+            html += '<label class="form-check form-check-inline mb-0">'
+                + '<input class="form-check-input cfg-plugin-source" type="checkbox" value="' + escAttr(name) + '"'
+                + (checked ? ' checked' : '') + ' onchange="MN.onConfigFieldChanged()">'
+                + '<span class="form-check-label">' + escHtml(name) + '</span></label>';
+        });
+        html += '</div><div class="mt-1">不勾选任何插件=自动启用全部；全部取消=只保留内置音源。</div>';
+    } else {
+        html += '<div class="mt-2">插件目录为空（放入 .py 文件后刷新设置页即可发现）</div>';
+    }
+    box.innerHTML = html;
+}
+
 async function loadConfig() {
     const r = await api('/api/config');
     if (r.data) {
@@ -2945,9 +2987,11 @@ async function loadConfig() {
         document.getElementById('cfgTtsDuckVolume').value = r.data.tts_duck_volume ?? 15;
         document.getElementById('cfgAggregateSearch').checked = r.data.aggregate_search_enabled !== false;
         document.getElementById('cfgOnlineLyrics').checked = r.data.online_lyrics_enabled === true;
+        document.getElementById('cfgNeteaseEnabled').checked = (r.data.netease || {}).enabled !== false;
         document.getElementById('cfgWebhookEnabled').checked = r.data.webhook_enabled === true;
         document.getElementById('cfgWebhookUrl').value = r.data.webhook_url || '';
         refreshEvents();
+        loadSearchSources();
         document.getElementById('cfgAutoMusicApi').checked = r.data.auto_music_api !== false;
         document.getElementById('cfgPlaylistSyncInterval').value = r.data.playlist_sync_interval ?? 600;
         document.getElementById('cfgLogLines').value = r.data.log_lines ?? 200;
@@ -2988,8 +3032,22 @@ async function saveConfig() {
         },
     };
     // S-2: 只有用户真正输入了新 Cookie 才提交，避免空值覆盖已存凭据
+    data.netease = {enabled: document.getElementById('cfgNeteaseEnabled').checked};
     if (cookieInput) {
-        data.netease = {cookie: cookieInput};
+        data.netease.cookie = cookieInput;
+    }
+    // R6-A9: 插件音源启停——全勾选提交 []（自动启用全部，后续新增插件也生效），
+    // 全不勾选提交内置音源名（只保留内置音源），其余提交明确列表
+    const pluginBoxes = Array.from(document.querySelectorAll('.cfg-plugin-source'));
+    if (pluginBoxes.length) {
+        const checked = pluginBoxes.filter(b => b.checked).map(b => b.value);
+        if (!checked.length) {
+            data.search_sources = ['kuwo', 'netease'];
+        } else if (checked.length === pluginBoxes.length) {
+            data.search_sources = [];
+        } else {
+            data.search_sources = checked;
+        }
     }
 
     // R4-10: 危险配置二次确认（目录/轮询间隔变更影响索引与监控频率）
@@ -3047,13 +3105,18 @@ function _configFields() {
         'cfgMediaWatcherInterval', 'cfgVoiceFeedback', 'cfgAggregateSearch',
         'cfgAutoMusicApi', 'cfgPlaylistSyncInterval', 'cfgLogLines',
         'cfgNativeGuardMode', 'cfgTtsDuck', 'cfgTtsDuckVolume', 'cfgOnlineLyrics',
-        'cfgWebhookEnabled', 'cfgWebhookUrl',
+        'cfgWebhookEnabled', 'cfgWebhookUrl', 'cfgNeteaseEnabled',
     ];
     const out = {};
     for (const id of ids) {
         const el = document.getElementById(id);
         if (!el) continue;
         out[id] = (el.type === 'checkbox') ? el.checked : el.value;
+    }
+    // R6-A9: 插件音源勾选状态纳入"未保存修改"检测
+    const pluginBoxes = Array.from(document.querySelectorAll('.cfg-plugin-source'));
+    if (pluginBoxes.length) {
+        out.cfgSearchSources = pluginBoxes.filter(b => b.checked).map(b => b.value).join(',');
     }
     return out;
 }
@@ -4529,6 +4592,9 @@ function _itemQualityScore(item) {
 }
 
 function _sourceLabel(src) {
+    // R6-A9: 优先使用能力表里的 label（插件音源不再被截断成 6 个字符）
+    const caps = _providerCaps && _providerCaps[src];
+    if (caps && caps.label) return caps.label;
     if (src === 'kuwo') return '酷我';
     if (src === 'netease') return '网易云';
     return String(src || '').slice(0, 6);
@@ -4581,9 +4647,11 @@ function _formatsForSource(src, fallback) {
 }
 
 function _sourceBadge(src, active, gi) {
-    const cls = src === 'kuwo' ? 'bg-warning text-dark' : (src === 'netease' ? 'bg-danger' : 'bg-secondary');
-    const style = 'cursor:pointer;opacity:' + (active ? '1' : '.55') + ';';
     const caps = _providerCaps && _providerCaps[src];
+    // R6-A9: 徽标颜色来自能力表 color（插件音源默认 secondary）
+    const color = (caps && caps.color) || (src === 'kuwo' ? 'warning' : (src === 'netease' ? 'danger' : 'secondary'));
+    const cls = 'bg-' + color + ((color === 'warning' || color === 'info' || color === 'light') ? ' text-dark' : '');
+    const style = 'cursor:pointer;opacity:' + (active ? '1' : '.55') + ';';
     const needCookie = caps && caps.needs_cookie;
     return '<span class="badge ' + cls + ' me-1" style="' + style + '" onclick="MN.selectSongSource(' + gi + ',\'' + escAttr(src) + '\')" title="切换到' + escAttr(_sourceLabel(src)) + (needCookie ? '（需配置 Cookie）' : '') + '">' +
         escHtml(_sourceLabel(src)) + (needCookie ? ' <i class="bi bi-key"></i>' : '') + '</span>';

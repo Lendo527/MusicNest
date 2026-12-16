@@ -16,7 +16,7 @@ import asyncio
 import logging
 from typing import Optional
 
-from app.search.kuwo import search as kuwo_search, search_by_keyword as kuwo_search_by_keyword
+from app.search.kuwo import search_by_keyword as kuwo_search_by_keyword
 from app.search.netease import search as netease_search, get_download_url as netease_download_url
 
 logger = logging.getLogger("musicnest.aggregate")
@@ -176,54 +176,3 @@ def _get_netease_cookie() -> str:
         return ""
     except Exception:
         return ""
-
-
-async def aggregate_search(keyword: str, limit: int = 10, timeout: float = 10.0) -> list:
-    """F1: 聚合搜索列表 — 并发查询多音源，合并去重后返回
-
-    用于 Web UI 搜索页，返回合并后的 SearchResult 列表。
-
-    去重策略：按 (标题+歌手) 标准化后去重，优先保留有 URL 的结果
-    """
-    if not keyword:
-        return []
-
-    kuwo_task = asyncio.create_task(_safe_kuwo_list_search(keyword, limit, timeout))
-    netease_task = asyncio.create_task(_safe_netease_list_search(keyword, limit, timeout))
-
-    kuwo_results, netease_results = await asyncio.gather(kuwo_task, netease_task)
-
-    # 合并去重
-    seen_keys = set()
-    merged = []
-
-    for r in (kuwo_results or []) + (netease_results or []):
-        key = (_normalize(r.title), _normalize(r.artist))
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        # 计算匹配度用于排序
-        r._match_score = _match_score(r.title, r.artist, keyword)
-        merged.append(r)
-
-    # 按匹配度降序排序
-    merged.sort(key=lambda x: getattr(x, "_match_score", 0), reverse=True)
-    return merged[:limit]
-
-
-async def _safe_kuwo_list_search(keyword: str, limit: int, timeout: float) -> list:
-    """安全调用酷我列表搜索"""
-    try:
-        return await kuwo_search(keyword, limit=limit, timeout=timeout, skip_formats=True)
-    except Exception as e:
-        logger.warning(f"[Aggregate] 酷我列表搜索异常: {e}")
-        return []
-
-
-async def _safe_netease_list_search(keyword: str, limit: int, timeout: float) -> list:
-    """安全调用网易云列表搜索"""
-    try:
-        return await netease_search(keyword, limit=limit, timeout=timeout, skip_formats=True)
-    except Exception as e:
-        logger.warning(f"[Aggregate] 网易云列表搜索异常: {e}")
-        return []

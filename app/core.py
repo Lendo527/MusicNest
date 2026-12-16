@@ -39,7 +39,15 @@ def _render_template(name: str, request: Request) -> HTMLResponse:
     return HTMLResponse(html)
 
 
-from app.config import DEFAULT_CONFIG, config
+from app.config import (
+    DEFAULT_CONFIG,
+    CONFIG_ENUM_VALUES as _CONFIG_ENUM_VALUES,
+    CONFIG_IGNORED_KEYS as _CONFIG_IGNORED_KEYS,
+    CONFIG_NUM_RANGES as _CONFIG_NUM_RANGES,
+    CONFIG_VALIDATORS as _CONFIG_VALIDATORS,
+    REDACTED_CONFIG_KEYS as _REDACTED_CONFIG_KEYS,
+    config,
+)
 from app.version import __version__
 from app.miot.auth import MiAuth, _generate_device_id
 from app.miot.client import MinaHTTPClient
@@ -1506,8 +1514,750 @@ async def _play_song_list_on_device(device_id: str, songs: list[dict], start_ind
     return ok
 
 
+# ===== R6-A6: 语音执行链 handler 注册表 =====
+# 执行链拆成两组注册表：
+#   * 正则前置指令（定时/闹钟/查询/seek/按歌手）：_VOICE_REGEX_HANDLERS
+#   * VoiceEngine 匹配指令（play/transport/mode/volume/alarm/download）：_VOICE_EXEC_HANDLERS
+# 新增一条语音指令只需实现 handler 并注册一行，不必再往单函数 if/elif 里加分支。
+# 沙箱无真机，执行行为由 tests/test_voice_exec.py 的假设备用例做逻辑级回归。
+
+# 按歌手播放时排除代词/形容词，避免"播放我的歌"等误匹配
+_ARTIST_BLACKLIST = frozenset({
+    "我", "你", "他", "她", "它", "这", "那", "一些", "点", "首", "首儿",
+    "这首", "那首", "这些", "那些", "哪些", "大家", "全部", "所有", "各种",
+})
+
+
+async def _find_song_index_by_hint(song_hint: str) -> Optional[int]:
+    """按歌名提示在本地曲库中定位索引（闹钟创建用，失败返回 None）"""
+    results = await asyncio.to_thread(scanner.search, song_hint)
+    if not results:
+        return None
+    all_songs = scanner.get_songs(limit=500)
+    for i, s in enumerate(all_songs):
+        if s.get("filepath") == results[0].get("filepath"):
+            return i
+    return None
+
+
+def _register_alarm(hour: int, minute: int, song_hint: str, song_index: Optional[int]) -> str:
+    """创建闹钟任务并落盘配置，返回 alarm_id（语音正则与引擎两条路径共用）"""
+    alarm_id = str(uuid.uuid4())[:8]
+    days: list = []  # 默认每天
+    task = asyncio.create_task(_alarm_loop(alarm_id, hour, minute, days, song_index))
+    _alarm_tasks[alarm_id] = task
+    alarms = config.get("alarms", [])
+    alarms.append({
+        "id": alarm_id, "hour": hour, "minute": minute,
+        "days": days, "song_index": song_index, "enabled": True,
+        "song_hint": song_hint or "",
+    })
+    config.set("alarms", alarms)
+    return alarm_id
+
+
+# ── 正则前置指令：probe 返回 None 表示未命中/已停用，非 None 时交给 handler ──
+
+def _probe_sleep_timer(query: str):
+    if not _is_voice_cmd_enabled("sleep_timer"):
+        return None
+    return _parse_timer_minutes(query)
+
+
+def _probe_sleep_timer_end_song(query: str):
+    if not _is_voice_cmd_enabled("sleep_timer_end_song"):
+        return None
+    if re.search(r'播完.{0,4}(这首|这首歌|当前.{0,2}歌).{0,4}(停|停止|关闭|结束)', query):
+        return "end_of_song"
+    return None
+
+
+def _probe_sleep_timer_end_album(query: str):
+    if not _is_voice_cmd_enabled("sleep_timer_end_album"):
+        return None
+    if re.search(r'播完.{0,4}(这张专辑|这个专辑|当前.{0,2}专辑|整张专辑).{0,4}(停|停止|关闭|结束)', query):
+        return "end_of_album"
+    return None
+
+
+def _probe_cancel_timer(query: str):
+    if not _is_voice_cmd_enabled("cancel_timer"):
+        return None
+    return True if re.search(r'取消(?:睡眠)?定时|关掉定时|停掉定时', query) else None
+
+
+def _probe_create_alarm(query: str):
+    if not _is_voice_cmd_enabled("create_alarm"):
+        return None
+    return _parse_alarm_from_query(query)
+
+
+def _probe_query_current_song(query: str):
+    if not _is_voice_cmd_enabled("query_current_song"):
+        return None
+    matched = re.search(
+        r'(什么|啥|哪).{0,4}(歌|曲子|音乐)|现在.{0,4}放.{0,4}啥|当前.{0,4}歌曲', query
+    )
+    return True if matched else None
+
+
+def _probe_seek_forward(query: str):
+    if not _is_voice_cmd_enabled("seek_forward"):
+        return None
+    matched = re.search(r'(快进|前进|向前)(\d+)(秒|s)', query)
+    if not matched:
+        return None
+    return ("forward", int(matched.group(2)))
+
+
+def _probe_seek_backward(query: str):
+    if not _is_voice_cmd_enabled("seek_backward"):
+        return None
+    matched = re.search(r'(后退|倒退|回退|向后)(\d+)(秒|s)', query)
+    if not matched:
+        return None
+    return ("backward", int(matched.group(2)))
+
+
+def _probe_seek_start(query: str):
+    if not _is_voice_cmd_enabled("seek_start"):
+        return None
+    return ("start", 0) if re.search(r'回到开头|从头.{0,2}(开始|播放)|重新开始', query) else None
+
+
+def _probe_play_artist(query: str):
+    if not _is_voice_cmd_enabled("play_artist"):
+        return None
+    matched = re.search(r'播放(.+?)的(?:歌|歌曲|音乐|曲子)', query)
+    if not matched:
+        return None
+    artist_name = matched.group(1).strip()
+    if len(artist_name) >= 2 and artist_name not in _ARTIST_BLACKLIST:
+        return artist_name
+    return None
+
+
+async def _exec_sleep_timer(device_id: str, query: str, minutes: int) -> None:
+    """X 分钟后停止播放"""
+    global _sleep_timer_task, _sleep_timer_mode
+    if _sleep_timer_task:
+        await _safe_cancel(_sleep_timer_task)
+    _sleep_timer_mode = "duration"
+    _sleep_timer_task = asyncio.create_task(_sleep_timer(minutes))
+    logger.info(f"[VoiceCmd] 睡眠定时: {minutes} 分钟")
+
+
+async def _exec_sleep_timer_end(device_id: str, query: str, mode: str) -> None:
+    """播完这首 / 播完当前专辑就停"""
+    global _sleep_timer_task, _sleep_timer_mode, _sleep_timer_remaining
+    if _sleep_timer_task:
+        await _safe_cancel(_sleep_timer_task)
+    _sleep_timer_mode = mode
+    _sleep_timer_remaining = 0
+    _sleep_timer_task = asyncio.create_task(_sleep_timer_smart(mode))
+    if mode == "end_of_song":
+        logger.info("[VoiceCmd] 智能定时: 播完当前歌曲后停止")
+    else:
+        logger.info("[VoiceCmd] 智能定时: 播完当前专辑后停止")
+
+
+async def _exec_cancel_timer(device_id: str, query: str, _payload) -> None:
+    global _sleep_timer_task, _sleep_timer_mode, _sleep_timer_remaining
+    if _sleep_timer_task:
+        await _safe_cancel(_sleep_timer_task)
+        _sleep_timer_task = None
+    _sleep_timer_mode = ""
+    _sleep_timer_remaining = 0
+    logger.info("[VoiceCmd] 取消睡眠定时")
+
+
+async def _exec_alarm_from_query(device_id: str, query: str, alarm_match: tuple) -> None:
+    """正则路径创建闹钟（"每天早上X点播放" / "X点播放XXX"）"""
+    hour_val, minute_val, song_hint = alarm_match
+    song_index = await _find_song_index_by_hint(song_hint) if song_hint else None
+    _register_alarm(hour_val, minute_val, song_hint or "", song_index)
+    logger.info(
+        f"[VoiceCmd] 创建闹钟: {hour_val:02d}:{minute_val:02d}"
+        f"{' 歌曲:' + song_hint if song_hint else ''}"
+    )
+
+
+async def _exec_query_current_song(device_id: str, query: str, _payload) -> None:
+    """播报当前歌曲信息（TTS 受 voice_feedback_enabled 控制）"""
+    song = play_state.current_song()
+    if song:
+        title = song.get("title", "未知")
+        artist = song.get("artist", "未知歌手")
+        album = song.get("album", "")
+        info = f"当前播放: {artist} - {title}"
+        if album:
+            info += f" (专辑: {album})"
+        logger.info(f"[VoiceCmd] 歌曲信息查询: {info}")
+        # P0-4: 开启语音反馈时播报歌手+歌名
+        await _voice_speak(device_id, f"{artist} 的 {title}" if artist else title)
+        # 通过日志反馈（TTS 已移除，用户在 Web UI 可见）
+        if monitor:
+            monitor.mark_query_handled(device_id, query)
+        return
+    logger.info("[VoiceCmd] 歌曲信息查询: 当前无播放")
+    await _voice_speak(device_id, "当前没有播放中的歌曲")
+    if monitor:
+        monitor.mark_query_handled(device_id, query)
+
+
+async def _exec_seek(device_id: str, query: str, payload: tuple) -> None:
+    """快进 / 后退 / 回到开头（统一 3s 请求级超时，避免卡住回调队列）"""
+    direction, seconds = payload
+    if miot_client and play_state.device_id:
+        try:
+            if direction == "start":
+                await asyncio.wait_for(
+                    miot_client.seek(play_state.device_id, 0), timeout=3.0
+                )
+                logger.info("[VoiceCmd] 回到开头")
+            else:
+                # 获取当前进度（用 _parse_player_info 解析 UBus 响应中的 info JSON）
+                # R-12: 加请求级超时，避免接口抖动时单条 seek 占住回调队列 15s
+                progress_resp = await asyncio.wait_for(
+                    miot_client.get_player_status(play_state.device_id), timeout=3.0
+                )
+                if progress_resp:
+                    info = _parse_player_info(progress_resp)
+                    if direction == "forward":
+                        pos = info["position"] + seconds
+                        # 上界 clamp：快进不能越过歌曲时长（duration 未知时不做上界限制）
+                        duration = info.get("duration", 0)
+                        if duration and duration > 0:
+                            pos = min(pos, duration)
+                        pos = max(0, pos)
+                        label = "快进"
+                    else:
+                        pos = max(0, info["position"] - seconds)
+                        label = "后退"
+                    # Q-13: seek 动作本身也加 3s 超时
+                    await asyncio.wait_for(
+                        miot_client.seek(play_state.device_id, int(pos)), timeout=3.0
+                    )
+                    logger.info(f"[VoiceCmd] {label} {seconds}s -> pos={int(pos)}s")
+        except Exception as e:
+            label = "回到开头" if direction == "start" else ("快进" if direction == "forward" else "后退")
+            logger.warning(f"[VoiceCmd] {label}失败: {e}")
+    if monitor:
+        monitor.mark_query_handled(device_id, query)
+
+
+async def _exec_play_artist(device_id: str, query: str, artist_name: str) -> None:
+    """播放 XX 的歌：本地曲库按歌手搜索并起播"""
+    local_results = await asyncio.to_thread(scanner.search, artist_name)
+    artist_results = [
+        s for s in local_results
+        if artist_name.lower() in s.get("artist", "").lower()
+    ]
+    if artist_results:
+        playlist = [{
+            "title": s.get("title", ""),
+            "artist": s.get("artist", ""),
+            "album": s.get("album", ""),
+            "filepath": s.get("filepath", ""),
+            "duration": s.get("duration", 0),
+        } for s in artist_results]
+        async with _play_lock:
+            play_state.playlist = playlist
+            play_state.current_index = 0
+            play_state.device_id = device_id
+        if miot_client:
+            # R5-02: 压制循环必须在 play 之前结束
+            async with _suppress_native(device_id) as suppressor:
+                await suppressor.stop()
+                ok = await _play_on_device(device_id, 0)
+                if ok:
+                    async with _play_lock:
+                        play_state.is_playing = True
+                        play_state._play_start_time = time.monotonic()
+                    logger.info(f"[VoiceCmd] 按歌手播放: {artist_name} ({len(playlist)} 首)")
+    else:
+        logger.info(f"[VoiceCmd] 本地无歌手 {artist_name} 的歌曲")
+    if monitor:
+        monitor.mark_query_handled(device_id, query)
+
+
+# 顺序即匹配优先级（与拆分前完全一致）
+_VOICE_REGEX_HANDLERS = (
+    ("sleep_timer", _probe_sleep_timer, _exec_sleep_timer),
+    ("sleep_timer_end_song", _probe_sleep_timer_end_song, _exec_sleep_timer_end),
+    ("sleep_timer_end_album", _probe_sleep_timer_end_album, _exec_sleep_timer_end),
+    ("cancel_timer", _probe_cancel_timer, _exec_cancel_timer),
+    ("create_alarm", _probe_create_alarm, _exec_alarm_from_query),
+    ("query_current_song", _probe_query_current_song, _exec_query_current_song),
+    ("seek_forward", _probe_seek_forward, _exec_seek),
+    ("seek_backward", _probe_seek_backward, _exec_seek),
+    ("seek_start", _probe_seek_start, _exec_seek),
+    ("play_artist", _probe_play_artist, _exec_play_artist),
+)
+
+
+async def _run_voice_regex_handlers(device_id: str, query: str) -> bool:
+    """按注册顺序跑正则前置指令；命中一条即返回 True（与旧 if/elif 的 return 语义一致）"""
+    for cmd_type, probe, handler in _VOICE_REGEX_HANDLERS:
+        payload = probe(query)
+        if payload is None:
+            continue
+        await handler(device_id, query, payload)
+        return True
+    return False
+
+
+# ── VoiceEngine 匹配后的执行 handler ──
+
+async def _exec_play_song(device_id: str, query: str, result) -> Optional[str]:
+    """播放歌曲（本地命中优先，未命中走在线）；该分支自行收尾，返回 None 表示跳过公共收尾"""
+    # 立即启动 stop_all_media（抢先劫持，打断小爱原生播放）
+    # 注意：不能 fire-and-forget，否则 stop 命令可能在 play_music_url 之后到达音箱，
+    # 把刚启动的播放给停掉（本地播放路径的竞态条件）。
+    # 在线路径因 kuwo 搜索耗时，stop 会在 play 之前完成；本地路径必须显式 await。
+    stop_task = None
+    if miot_client and device_id:
+        stop_task = _create_background_task(miot_client.stop_all_media(device_id), "stop_all_media")
+
+    song_name = result.argument or query
+    # online_only_voice 开关：语音指令只走在线播放（避免NAS转码耗时），web页面点播不受影响
+    online_only_voice = config.get("online_only_voice", False)
+    if online_only_voice:
+        local_results = []
+        logger.info(f"[VoiceCmd] online_only_voice 已开启，跳过本地搜索直接走在线: {song_name}")
+    else:
+        local_results = await asyncio.to_thread(scanner.search, song_name)
+
+    if local_results:
+        # 本地命中：压制循环覆盖"等待stop_all_media + 状态更新"，
+        # V-7: play_music_url 放到压制结束之后下发，避免水印音在压制窗口外起播。
+        real_index = 0
+        target = local_results[0]
+        async with _suppress_native(device_id):
+            # 等 stop_all_media 完成，确保 stop 命令在 play 之前到达音箱
+            if stop_task:
+                try:
+                    await asyncio.wait_for(stop_task, timeout=3.5)
+                except Exception as e:
+                    logger.warning(f"[VoiceCmd] stop_all_media 等待失败: {e}")
+
+            # 本地命中：直接 play_url
+            all_songs = scanner.get_songs(limit=5000)
+            target_path = target.get("filepath", "")
+            real_index = next(
+                (i for i, s in enumerate(all_songs) if s.get("filepath") == target_path), None
+            )
+            async with _play_lock:
+                if real_index is None:
+                    real_index = 0
+                    play_state.playlist = list(local_results)
+                else:
+                    play_state.playlist = list(all_songs)
+                # 传赋值后的 playlist 对象本身（而非 all_songs）：
+                # enrich 内通过身份校验防止 await 期间歌单被替换后写错位置
+                new_playlist = play_state.playlist
+                play_state.current_index = real_index
+                play_state.device_id = device_id
+
+                # 元数据查询改 fire-and-forget（不阻塞播放）
+                _create_background_task(_enrich_playlist_metadata(song_name, real_index, new_playlist), "enrich_metadata")
+
+                # 记录下发曲目指纹（B 档）：轨道2 用它区分"自己下发的同一首"与"原生起播的另一首"
+                if miot_client:
+                    miot_client.mark_own_play(device_id, target.get("title"), target.get("duration"))
+
+                # 提前 mark_query_handled：避免 _play_on_device 执行期间 MediaWatcher 反查到未处理 query 重复触发
+                if monitor:
+                    monitor.mark_query_handled(device_id, query)
+                _schedule_play_state_save()
+
+        # V-7/V-12: 压制结束、锁释放后再下发播放；C⑤: 带一次状态校验重试
+        ok = await _play_with_verify(device_id, real_index)
+        async with _play_lock:
+            if ok:
+                play_state.is_playing = True
+                play_state._play_start_time = time.monotonic()
+        if ok:
+            logger.info(f"[VoiceCmd] 本地播放: {target.get('title', song_name)}")
+        return None
+
+    # N-3: 播放意图里常混入非音乐内容（"播放新闻/今天天气"），
+    # 本地没有对应歌曲时不要再去在线音源搜出无关结果。
+    _NON_MUSIC_NOUNS = (
+        "新闻", "广播", "天气", "预报", "评书", "相声", "故事", "电台",
+        "播客", "有声书", "广播剧", "小说", "英语", "课程", "闹钟",
+    )
+    if any(k in song_name for k in _NON_MUSIC_NOUNS):
+        logger.info(f"[VoiceCmd] 播放意图含非音乐内容，跳过接管: {song_name!r}")
+        if monitor:
+            monitor.mark_query_handled(device_id, query)
+        return None
+    # 本地未命中：在线搜索
+    # R-3/N-4: 压制循环只覆盖"搜索 + URL处理 + 等待stop"，
+    # play 由 _play_online_song 在压制结束后下发（含 0.6s 状态校验）。
+    async with _suppress_native(device_id) as suppressor:
+        ok, song, song_data = await _play_online_song(
+            device_id, song_name, stop_task=stop_task, mark_query_handled=True,
+            original_query=query, suppress=suppressor,
+        )
+        if song:
+            async with _play_lock:
+                if ok:
+                    play_state.playlist = [song]
+                    play_state.current_index = 0
+                    play_state.device_id = device_id
+                    play_state.duration = int(song_data.get("duration", 0))
+                    play_state.is_playing = True
+                    play_state._play_start_time = time.monotonic()
+                    logger.info(f"[VoiceCmd] 在线播放: {song['artist']} - {song['title']}")
+                else:
+                    logger.warning(f"[VoiceCmd] 在线播放失败: {song['title']}")
+
+    if monitor:
+        monitor.mark_query_handled(device_id, query)
+    return None
+
+
+async def _exec_next(device_id: str, query: str, result) -> str:
+    next_idx = play_state._get_next_index()
+    # SINGLE 模式下 _get_next_index 返回 None，但用户明确要求"下一首"时应强制切到下一首
+    if next_idx is None and play_state.mode == PlayMode.SINGLE and play_state.playlist:
+        nxt = (play_state.current_index or 0) + 1
+        if nxt < len(play_state.playlist):
+            next_idx = nxt
+    device = play_state.device_id or device_id
+    if next_idx is not None and device:
+        # V-7: 上下首同样纳入原生压制；V-12: 设备 IO 放到锁外
+        async with _suppress_native(device):
+            if miot_client:
+                await miot_client.stop_all_media(device)
+            async with _play_lock:
+                play_state.current_index = next_idx
+                song = play_state.current_song() or {}
+                if miot_client:
+                    miot_client.mark_own_play(device, song.get("title"), song.get("duration"))
+                _schedule_play_state_save()
+        ok = await _play_on_device(device, next_idx)
+        async with _play_lock:
+            if ok:
+                play_state.is_playing = True
+                song = play_state.current_song()
+                song_title = song.get("title", "") if song else ""
+                return f"已切换到《{song_title}》"
+            return "切换失败"
+    if play_state.playlist:
+        # 已 stop_all_media 但无下一曲，同步停止状态
+        if miot_client and device:
+            await miot_client.stop_all_media(device)
+        async with _play_lock:
+            play_state.stop_playing()
+        return "没有下一首了"
+    return "播放列表为空"
+
+
+async def _exec_previous(device_id: str, query: str, result) -> str:
+    prev_idx = play_state._get_prev_index()
+    device = play_state.device_id or device_id
+    if prev_idx is not None and device:
+        async with _suppress_native(device):
+            if miot_client:
+                await miot_client.stop_all_media(device)
+            async with _play_lock:
+                play_state.current_index = prev_idx
+                song = play_state.current_song() or {}
+                if miot_client:
+                    miot_client.mark_own_play(device, song.get("title"), song.get("duration"))
+                _schedule_play_state_save()
+        ok = await _play_on_device(device, prev_idx)
+        async with _play_lock:
+            if ok:
+                play_state.is_playing = True
+                song = play_state.current_song()
+                song_title = song.get("title", "") if song else ""
+                return f"已切换到《{song_title}》"
+            return "切换失败"
+    if play_state.current_index is not None and device:
+        # 已是第一首，重播当前
+        async with _suppress_native(device):
+            if miot_client:
+                await miot_client.stop_all_media(device)
+        ok = await _play_on_device(device, play_state.current_index)
+        async with _play_lock:
+            if ok:
+                play_state.is_playing = True
+        return "已是第一首，重新播放" if ok else "重播失败"
+    # 已 stop_all_media 但无当前歌曲，同步停止状态
+    if miot_client and device:
+        await miot_client.stop_all_media(device)
+    async with _play_lock:
+        play_state.stop_playing()
+    return "没有正在播放的歌曲"
+
+
+async def _exec_stop(device_id: str, query: str, result) -> str:
+    if miot_client:
+        await miot_client.stop_all_media(device_id)
+    async with _play_lock:
+        play_state.stop_playing()
+    return "已停止播放"
+
+
+async def _exec_play_playlist(device_id: str, query: str, result) -> str:
+    """P0-3: 支持"播放歌单 睡前"点名 Web 歌单（含模糊匹配与序位）"""
+    arg = (result.argument or "").strip()
+    start_index = 0
+    # 解析序位："第三首" / "第3首"
+    ordinal_match = re.search(r'第?\s*([零一二两三四五六七八九十百\d]+)\s*首', arg or "")
+    if ordinal_match:
+        ordinal = _parse_cn_number(ordinal_match.group(1))
+        if ordinal and ordinal > 0:
+            start_index = ordinal - 1
+        arg = (arg[:ordinal_match.start()] + arg[ordinal_match.end():]).strip()
+    arg = re.sub(r'^(的|歌单)', '', arg).strip()
+
+    target_playlist = _match_playlist_by_name(arg) if arg else None
+    if arg and target_playlist is None:
+        names = [pl.get("name", "") for pl in config.get("playlists", [])]
+        if names:
+            return f"没有找到歌单「{arg}」，现有歌单：{'、'.join(names[:5])}"
+        return "还没有创建歌单，请先在网页的歌单管理中创建"
+
+    if target_playlist is not None:
+        songs = await asyncio.to_thread(_playlist_songs_from_config, target_playlist)
+        playlist_label = target_playlist.get("name", arg)
+        if not songs:
+            songs = []
+            return f"歌单「{playlist_label}」为空或歌曲已移除"
+    else:
+        songs = scanner.get_songs(limit=500)
+        playlist_label = ""
+    if songs:
+        # V-7: 歌单播放同样纳入原生压制，play 在压制结束后下发
+        async with _suppress_native(device_id):
+            if miot_client and device_id:
+                await miot_client.stop_all_media(device_id)
+        ok = await _play_song_list_on_device(device_id, songs, start_index)
+        if ok:
+            return f"正在播放歌单「{playlist_label}」" if playlist_label else "正在播放歌单"
+        return "播放失败"
+    return ""
+
+
+async def _exec_play_favorite(device_id: str, query: str, result) -> str:
+    """P1-7: "播放我喜欢的" → 收藏列表"""
+    paths = await get_favorite_filepaths()
+    songs = await asyncio.to_thread(_songs_with_index, paths) if paths else []
+    if not songs:
+        return "还没有收藏歌曲，可以在网页音乐库里点小心心收藏"
+    async with _suppress_native(device_id):
+        if miot_client and device_id:
+            await miot_client.stop_all_media(device_id)
+    ok = await _play_song_list_on_device(device_id, songs, 0)
+    return "正在播放我的收藏" if ok else "播放失败"
+
+
+async def _exec_play_recent(device_id: str, query: str, result) -> str:
+    """P1-7: "播放最近播放" → 播放历史"""
+    paths = await get_history_filepaths(50)
+    songs = await asyncio.to_thread(_songs_with_index, paths) if paths else []
+    if not songs:
+        return "还没有播放记录"
+    async with _suppress_native(device_id):
+        if miot_client and device_id:
+            await miot_client.stop_all_media(device_id)
+    ok = await _play_song_list_on_device(device_id, songs, 0)
+    return "正在播放最近播放" if ok else "播放失败"
+
+
+async def _exec_set_play_mode(device_id: str, query: str, result) -> str:
+    param = result.command.param
+    mode_map = {
+        "random": PlayMode.SHUFFLE,
+        "single": PlayMode.SINGLE_LOOP,
+        "loop": PlayMode.LIST_LOOP,
+        "order": PlayMode.LIST,
+    }
+    mode_names = {"random": "随机", "single": "单曲循环", "loop": "列表循环", "order": "顺序"}
+
+    # "循环播放XXX" 带歌曲名时，用户期望单曲循环（循环播放这首歌）
+    # 否则"循环播放"（不带歌曲名）仍为列表循环
+    arg = (result.argument or "").strip()
+    if param == "loop" and arg:
+        param = "single"
+        logger.info(f"[VoiceCmd] 带歌曲名的'循环播放'识别为单曲循环: {arg}")
+
+    if param in mode_map:
+        async with _play_lock:
+            play_state.mode = mode_map[param]
+        logger.info(f"[VoiceCmd] 播放模式切换为: {play_state.mode.value}")
+        result_text = f"已切换到{mode_names.get(param, param)}模式"
+    else:
+        result_text = "模式切换失败"
+
+    # 特殊处理："循环播放XXX" / "随机播放XXX" 等，XXX 是歌曲名时，切换模式后播放该歌曲
+    if arg and miot_client and device_id:
+        logger.info(f"[VoiceCmd] set_play_mode 带歌曲名，尝试播放: {arg}")
+        # 启动 stop_all_media（set_play_mode 分支没有 stop_task，这里创建）
+        stop_task2 = _create_background_task(miot_client.stop_all_media(device_id), "stop_all_media")
+        # 复用 play_song 的处理逻辑
+        if config.get("online_only_voice", False):
+            local_results = []
+        else:
+            local_results = await asyncio.to_thread(scanner.search, arg)
+        if local_results:
+            try:
+                await asyncio.wait_for(stop_task2, timeout=3.5)
+            except Exception as e:
+                logger.warning(f"[VoiceCmd] stop_all_media 等待失败: {e}")
+            all_songs = scanner.get_songs(limit=5000)
+            target = local_results[0]
+            target_path = target.get("filepath", "")
+            real_index = next(
+                (i for i, s in enumerate(all_songs) if s.get("filepath") == target_path), None
+            )
+            # R-11: 本地分支补压制；锁内只做状态赋值，设备 IO 移到锁外
+            ok = False
+            # R5-02: 先结束压制循环再下发 play，避免 stop 晚于 play 把自己停掉
+            async with _suppress_native(device_id) as suppressor:
+                async with _play_lock:
+                    if real_index is None:
+                        real_index = 0
+                        play_state.playlist = list(local_results)
+                    else:
+                        play_state.playlist = list(all_songs)
+                    play_state.current_index = real_index
+                    play_state.device_id = device_id
+                    # 提前 mark_own_play：避免 MediaWatcher 误拦截
+                    if miot_client:
+                        miot_client.mark_own_play(device_id)
+                await suppressor.stop()
+                ok = await _play_on_device(device_id, real_index)
+                async with _play_lock:
+                    if ok:
+                        play_state.is_playing = True
+            if ok:
+                logger.info(f"[VoiceCmd] 模式+本地播放: {target.get('title', arg)}")
+                result_text = f"已切换到{mode_names.get(param, param)}模式，播放 {target.get('title', arg)}"
+        else:
+            # 在线搜索（压制循环覆盖搜索+处理，play 在压制结束后下发）
+            async with _suppress_native(device_id) as suppressor:
+                ok, song_dict, song_data = await _play_online_song(
+                    device_id, arg, stop_task=stop_task2,
+                    mark_query_handled=True, original_query=query,
+                    suppress=suppressor,
+                )
+                if song_dict:
+                    async with _play_lock:
+                        play_state.playlist = [song_dict]
+                        play_state.current_index = 0
+                        play_state.device_id = device_id
+                        play_state.duration = int(song_data.get("duration", 0) or 0)
+                        if ok:
+                            play_state.is_playing = True
+                            play_state._play_start_time = time.monotonic()
+                            logger.info(f"[VoiceCmd] 模式+在线播放: {song_dict.get('artist')} - {song_dict.get('title')}")
+                            result_text = f"已切换到{mode_names.get(param, param)}模式，播放 {song_dict.get('title', arg)}"
+    return result_text
+
+
+async def _exec_set_volume(device_id: str, query: str, result) -> str:
+    param = result.command.param
+    arg = result.argument
+    parsed = None
+    if param == "absolute":
+        # 支持中文数字（如"百分之三十" → 30）、阿拉伯数字与"静音/关闭音量"
+        parsed = _volume_from_command(arg, result.keyword)
+        vol = parsed if parsed is not None else play_state.volume
+    elif param == "up":
+        vol = min(100, play_state.volume + 10)
+    elif param == "down":
+        vol = max(0, play_state.volume - 10)
+    else:
+        vol = play_state.volume
+
+    # R6-10: 超范围明确 clamp，并把实际生效值告诉用户（不再静默）
+    clamped = min(100, max(0, vol))
+    if clamped != vol:
+        logger.info(f"[VoiceCmd] 音量 {vol} 超出 0-100，已限制为 {clamped}")
+        vol = clamped
+    if miot_client:
+        await miot_client.set_volume(device_id, vol)
+    async with _play_lock:
+        play_state.volume = vol
+    logger.info(f"[VoiceCmd] 音量设置为: {vol} (arg={arg!r})")
+    if parsed is not None and parsed > 100:
+        return f"音量已调到{vol}（最大100）"
+    return f"音量已调到{vol}"
+
+
+async def _exec_create_alarm(device_id: str, query: str, result) -> str:
+    alarm_text = result.argument
+    alarm_match = _parse_alarm_from_query(alarm_text) if alarm_text else None
+    if not alarm_match:
+        return "没听清闹钟时间，试试说「设置闹钟 每天早上8点播放」"
+    hour_val, minute_val, song_hint = alarm_match
+    song_index = await _find_song_index_by_hint(song_hint) if song_hint else None
+    _register_alarm(hour_val, minute_val, song_hint or "", song_index)
+    log_msg = f"创建闹钟: 每天 {hour_val:02d}:{minute_val:02d}"
+    if song_hint:
+        log_msg += f" 歌曲: {song_hint}"
+    logger.info(f"[VoiceCmd] {log_msg}")
+    song_info = f" 播放《{song_hint}》" if song_hint else ""
+    return f"已创建闹钟，每天 {hour_val:02d}:{minute_val:02d}{song_info}"
+
+
+async def _exec_download_current(device_id: str, query: str, result) -> str:
+    """下载当前播放的歌曲：判断是否本地，非本地走下载流程"""
+    song = play_state.current_song()
+    if not song:
+        return "没有正在播放的歌曲"
+    filepath = song.get("filepath", "")
+    # 判断是否本地歌曲：filepath 在 scanner 中存在
+    is_local = bool(filepath) and scanner.get_index_by_filepath(filepath) is not None
+    if is_local:
+        return "当前歌曲已在本地，无需下载"
+    # 在线播放的歌曲，从标题+歌手构建搜索词
+    title = song.get("title") or song.get("display_title") or ""
+    artist = song.get("artist") or song.get("display_artist") or ""
+    keyword = f"{artist} {title}".strip() if artist else title
+    if not keyword:
+        return "无法获取当前歌曲信息"
+    # 后台执行避免阻塞语音回调链
+    _create_background_task(_download_via_kuwo(keyword), "voice_download_current")
+    return f"正在后台下载: {keyword}"
+
+
+async def _exec_download(device_id: str, query: str, result) -> str:
+    """直接下载指定歌曲：argument 为搜索词"""
+    keyword = result.argument
+    if not keyword:
+        return "请告诉我要下载哪首歌，比如「下载 周杰伦 青花瓷」"
+    _create_background_task(_download_via_kuwo(keyword), "voice_download")
+    return f"正在后台下载: {keyword}"
+
+
+# 指令类型 → handler（新增指令：实现 handler + 在此注册一行）
+_VOICE_EXEC_HANDLERS = {
+    "play_song": _exec_play_song,
+    "play_playlist": _exec_play_playlist,
+    "play_favorite": _exec_play_favorite,
+    "play_recent": _exec_play_recent,
+    "next": _exec_next,
+    "previous": _exec_previous,
+    "stop": _exec_stop,
+    "set_play_mode": _exec_set_play_mode,
+    "set_volume": _exec_set_volume,
+    "create_alarm": _exec_create_alarm,
+    "download_current": _exec_download_current,
+    "download": _exec_download,
+}
+
+
 async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -> None:
     """语音消息回调：VoiceEngine 匹配 → 执行播放控制 + 睡眠定时/闹钟
+
+    R6-A6: 执行链不再是 785 行 if/elif，改为"正则前置注册表 + 引擎指令注册表"分发；
+    本函数只保留去重/认领、统一异常处理与结果收尾。
 
     _claimed=True 表示调用方（轨道2拦截路径）已通过 try_claim_query 原子认领，
     此处不再重复认领。
@@ -1550,225 +2300,10 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
         logger.debug(f"[VoiceCmd] query 已被处理，跳过: device={device_id[:12]}... query={query[:40]!r}")
         return
 
-    # === 睡眠定时 / 闹钟 指令（正则匹配，优先级高于通用语音引擎） ===
-    # 各指令可通过前端管理界面禁用（_is_voice_cmd_enabled 检查 voice_engine.commands 中对应 type）
-    if _is_voice_cmd_enabled("sleep_timer"):
-        timer_minutes = _parse_timer_minutes(query)
-        if timer_minutes is not None:
-            # "X分钟后停止播放" / "X分钟停止" / "定时X分钟"
-            global _sleep_timer_task, _sleep_timer_mode, _sleep_timer_remaining
-            if _sleep_timer_task:
-                await _safe_cancel(_sleep_timer_task)
-            _sleep_timer_mode = "duration"
-            _sleep_timer_task = asyncio.create_task(_sleep_timer(timer_minutes))
-            logger.info(f"[VoiceCmd] 睡眠定时: {timer_minutes} 分钟")
-            return
-
-    # F5: 智能睡眠定时 — "播完这首就停" / "播完当前专辑就停"
-    if _is_voice_cmd_enabled("sleep_timer_end_song") and re.search(r'播完.{0,4}(这首|这首歌|当前.{0,2}歌).{0,4}(停|停止|关闭|结束)', query):
-        if _sleep_timer_task:
-            await _safe_cancel(_sleep_timer_task)
-        _sleep_timer_mode = "end_of_song"
-        _sleep_timer_remaining = 0
-        _sleep_timer_task = asyncio.create_task(_sleep_timer_smart("end_of_song"))
-        logger.info("[VoiceCmd] 智能定时: 播完当前歌曲后停止")
+    # === 正则前置指令（睡眠定时 / 闹钟 / 查询 / seek / 按歌手）===
+    # 各指令可通过前端管理界面禁用（probe 内检查 _is_voice_cmd_enabled）
+    if await _run_voice_regex_handlers(device_id, query):
         return
-
-    if _is_voice_cmd_enabled("sleep_timer_end_album") and re.search(r'播完.{0,4}(这张专辑|这个专辑|当前.{0,2}专辑|整张专辑).{0,4}(停|停止|关闭|结束)', query):
-        if _sleep_timer_task:
-            await _safe_cancel(_sleep_timer_task)
-        _sleep_timer_mode = "end_of_album"
-        _sleep_timer_remaining = 0
-        _sleep_timer_task = asyncio.create_task(_sleep_timer_smart("end_of_album"))
-        logger.info("[VoiceCmd] 智能定时: 播完当前专辑后停止")
-        return
-
-    if _is_voice_cmd_enabled("cancel_timer") and re.search(r'取消(?:睡眠)?定时|关掉定时|停掉定时', query):
-        if _sleep_timer_task:
-            await _safe_cancel(_sleep_timer_task)
-            _sleep_timer_task = None
-        _sleep_timer_mode = ""
-        _sleep_timer_remaining = 0
-        logger.info("[VoiceCmd] 取消睡眠定时")
-        return
-
-    # 闹钟: "每天早上X点播放" / "每天早上X点X分播放" / "X点播放XXX"
-    # create_alarm 已在 voice_commands 中，通过 VoiceEngine 检查 enabled；此处正则路径也检查
-    if _is_voice_cmd_enabled("create_alarm"):
-        alarm_match = _parse_alarm_from_query(query)
-    else:
-        alarm_match = None
-    if alarm_match:
-        hour_val, minute_val, song_hint = alarm_match
-        alarm_id = str(uuid.uuid4())[:8]
-        days = []  # 默认每天
-        # 尝试匹配歌曲
-        song_index = None
-        if song_hint:
-            results = await asyncio.to_thread(scanner.search, song_hint)
-            if results:
-                # 在完整歌单中查找匹配的索引
-                all_songs = scanner.get_songs(limit=500)
-                for i, s in enumerate(all_songs):
-                    if s.get("filepath") == results[0].get("filepath"):
-                        song_index = i
-                        break
-
-        task = asyncio.create_task(_alarm_loop(alarm_id, hour_val, minute_val, days, song_index))
-        _alarm_tasks[alarm_id] = task
-
-        alarms = config.get("alarms", [])
-        alarms.append({
-            "id": alarm_id, "hour": hour_val, "minute": minute_val,
-            "days": days, "song_index": song_index, "enabled": True,
-            "song_hint": song_hint or "",
-        })
-        config.set("alarms", alarms)
-        logger.info(f"[VoiceCmd] 创建闹钟: {hour_val:02d}:{minute_val:02d}{' 歌曲:' + song_hint if song_hint else ''}")
-        return
-
-    # === F14: 自然语言增强指令（各指令可通过前端管理界面禁用）===
-    # "这是什么歌" / "现在放的什么歌" — 播报当前歌曲信息
-    if _is_voice_cmd_enabled("query_current_song") and re.search(r'(什么|啥|哪).{0,4}(歌|曲子|音乐)|现在.{0,4}放.{0,4}啥|当前.{0,4}歌曲', query):
-        song = play_state.current_song()
-        if song:
-            title = song.get("title", "未知")
-            artist = song.get("artist", "未知歌手")
-            album = song.get("album", "")
-            info = f"当前播放: {artist} - {title}"
-            if album:
-                info += f" (专辑: {album})"
-            logger.info(f"[VoiceCmd] 歌曲信息查询: {info}")
-            # P0-4: 开启语音反馈时播报歌手+歌名
-            await _voice_speak(device_id, f"{artist} 的 {title}" if artist else title)
-            # 通过日志反馈（TTS 已移除，用户在 Web UI 可见）
-            if monitor:
-                monitor.mark_query_handled(device_id, query)
-            return
-        else:
-            logger.info("[VoiceCmd] 歌曲信息查询: 当前无播放")
-            await _voice_speak(device_id, "当前没有播放中的歌曲")
-            if monitor:
-                monitor.mark_query_handled(device_id, query)
-            return
-
-    # "快进30秒" / "后退10秒" / "回到开头" — seek 控制
-    # 注意：向前=快进（时间增大），向后=后退（时间减小）
-    if _is_voice_cmd_enabled("seek_forward"):
-        seek_match = re.search(r'(快进|前进|向前)(\d+)(秒|s)', query)
-        if seek_match:
-            seconds = int(seek_match.group(2))
-            if miot_client and play_state.device_id:
-                try:
-                    # 获取当前进度（用 _parse_player_info 解析 UBus 响应中的 info JSON）
-                    # R-12: 加请求级超时，避免接口抖动时单条 seek 占住回调队列 15s
-                    progress_resp = await asyncio.wait_for(
-                        miot_client.get_player_status(play_state.device_id), timeout=3.0
-                    )
-                    if progress_resp:
-                        info = _parse_player_info(progress_resp)
-                        pos = info["position"] + seconds
-                        # 上界 clamp：快进不能越过歌曲时长（duration 未知时不做上界限制）
-                        duration = info.get("duration", 0)
-                        if duration and duration > 0:
-                            pos = min(pos, duration)
-                        pos = max(0, pos)
-                        # Q-13: seek 动作本身也加 3s 超时（此前只给前置状态查询加超时，
-                        # 单次 UBus 卡顿会占住串行回调队列 15s）
-                        await asyncio.wait_for(
-                            miot_client.seek(play_state.device_id, int(pos)), timeout=3.0
-                        )
-                        logger.info(f"[VoiceCmd] 快进 {seconds}s -> pos={int(pos)}s")
-                except Exception as e:
-                    logger.warning(f"[VoiceCmd] 快进失败: {e}")
-            if monitor:
-                monitor.mark_query_handled(device_id, query)
-            return
-
-    if _is_voice_cmd_enabled("seek_backward"):
-        back_match = re.search(r'(后退|倒退|回退|向后)(\d+)(秒|s)', query)
-        if back_match:
-            seconds = int(back_match.group(2))
-            if miot_client and play_state.device_id:
-                try:
-                    progress_resp = await asyncio.wait_for(
-                        miot_client.get_player_status(play_state.device_id), timeout=3.0
-                    )
-                    if progress_resp:
-                        info = _parse_player_info(progress_resp)
-                        pos = max(0, info["position"] - seconds)
-                        await asyncio.wait_for(
-                            miot_client.seek(play_state.device_id, int(pos)), timeout=3.0
-                        )
-                        logger.info(f"[VoiceCmd] 后退 {seconds}s -> pos={int(pos)}s")
-                except Exception as e:
-                    logger.warning(f"[VoiceCmd] 后退失败: {e}")
-            if monitor:
-                monitor.mark_query_handled(device_id, query)
-            return
-
-    if _is_voice_cmd_enabled("seek_start") and re.search(r'回到开头|从头.{0,2}(开始|播放)|重新开始', query):
-        if miot_client and play_state.device_id:
-            try:
-                await asyncio.wait_for(
-                    miot_client.seek(play_state.device_id, 0), timeout=3.0
-                )
-                logger.info("[VoiceCmd] 回到开头")
-            except Exception as e:
-                logger.warning(f"[VoiceCmd] 回到开头失败: {e}")
-        if monitor:
-            monitor.mark_query_handled(device_id, query)
-        return
-
-    # "播放XX的歌" — 按歌手搜索本地库
-    # 排除代词/形容词等误匹配（"我的歌"/"你的歌"/"一些歌"/"这首歌"等）
-    if _is_voice_cmd_enabled("play_artist"):
-        artist_match = re.search(r'播放(.+?)的(?:歌|歌曲|音乐|曲子)', query)
-    else:
-        artist_match = None
-    if artist_match:
-        artist_name = artist_match.group(1).strip()
-        # 过滤掉单字、代词、常见形容词，避免"播放我的歌"等误匹配
-        _ARTIST_BLACKLIST = {
-            "我", "你", "他", "她", "它", "这", "那", "一些", "点", "首", "首儿",
-            "这首", "那首", "这些", "那些", "哪些", "大家", "全部", "所有", "各种",
-        }
-        if len(artist_name) >= 2 and artist_name not in _ARTIST_BLACKLIST:
-            # 搜索本地库中该歌手的所有歌曲
-            local_results = await asyncio.to_thread(scanner.search, artist_name)
-            # 过滤匹配歌手的结果
-            artist_results = [
-                s for s in local_results
-                if artist_name.lower() in s.get("artist", "").lower()
-            ]
-            if artist_results:
-                # 播放该歌手的所有歌曲
-                playlist = [{
-                    "title": s.get("title", ""),
-                    "artist": s.get("artist", ""),
-                    "album": s.get("album", ""),
-                    "filepath": s.get("filepath", ""),
-                    "duration": s.get("duration", 0),
-                } for s in artist_results]
-                async with _play_lock:
-                    play_state.playlist = playlist
-                    play_state.current_index = 0
-                    play_state.device_id = device_id
-                if miot_client:
-                    # R5-02: 压制循环必须在 play 之前结束
-                    async with _suppress_native(device_id) as suppressor:
-                        await suppressor.stop()
-                        ok = await _play_on_device(device_id, 0)
-                        if ok:
-                            async with _play_lock:
-                                play_state.is_playing = True
-                                play_state._play_start_time = time.monotonic()
-                            logger.info(f"[VoiceCmd] 按歌手播放: {artist_name} ({len(playlist)} 首)")
-                if monitor:
-                    monitor.mark_query_handled(device_id, query)
-                return
-            else:
-                logger.info(f"[VoiceCmd] 本地无歌手 {artist_name} 的歌曲")
 
     # === 通用语音引擎 ===
     result = voice_engine.handle_message(query)
@@ -1823,456 +2358,8 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
     result_text = ""
 
     try:
-        if result.command.type == "play_song":
-            # 立即启动 stop_all_media（抢先劫持，打断小爱原生播放）
-            # 注意：不能 fire-and-forget，否则 stop 命令可能在 play_music_url 之后到达音箱，
-            # 把刚启动的播放给停掉（本地播放路径的竞态条件）。
-            # 在线路径因 kuwo 搜索耗时，stop 会在 play 之前完成；本地路径必须显式 await。
-            stop_task = None
-            if miot_client and device_id:
-                stop_task = _create_background_task(miot_client.stop_all_media(device_id), "stop_all_media")
-
-            song_name = result.argument or query
-            # online_only_voice 开关：语音指令只走在线播放（避免NAS转码耗时），web页面点播不受影响
-            online_only_voice = config.get("online_only_voice", False)
-            if online_only_voice:
-                local_results = []
-                logger.info(f"[VoiceCmd] online_only_voice 已开启，跳过本地搜索直接走在线: {song_name}")
-            else:
-                local_results = await asyncio.to_thread(scanner.search, song_name)
-
-            if local_results:
-                # 本地命中：压制循环覆盖"等待stop_all_media + 状态更新"，
-                # V-7: play_music_url 放到压制结束之后下发，避免水印音在压制窗口外起播。
-                real_index = 0
-                target = local_results[0]
-                async with _suppress_native(device_id):
-                    # 等 stop_all_media 完成，确保 stop 命令在 play 之前到达音箱
-                    if stop_task:
-                        try:
-                            await asyncio.wait_for(stop_task, timeout=3.5)
-                        except Exception as e:
-                            logger.warning(f"[VoiceCmd] stop_all_media 等待失败: {e}")
-
-                    # 本地命中：直接 play_url
-                    all_songs = scanner.get_songs(limit=5000)
-                    target_path = target.get("filepath", "")
-                    real_index = next(
-                        (i for i, s in enumerate(all_songs) if s.get("filepath") == target_path), None
-                    )
-                    async with _play_lock:
-                        if real_index is None:
-                            real_index = 0
-                            play_state.playlist = list(local_results)
-                        else:
-                            play_state.playlist = list(all_songs)
-                        # 传赋值后的 playlist 对象本身（而非 all_songs）：
-                        # enrich 内通过身份校验防止 await 期间歌单被替换后写错位置
-                        new_playlist = play_state.playlist
-                        play_state.current_index = real_index
-                        play_state.device_id = device_id
-
-                        # 元数据查询改 fire-and-forget（不阻塞播放）
-                        _create_background_task(_enrich_playlist_metadata(song_name, real_index, new_playlist), "enrich_metadata")
-
-                        # 记录下发曲目指纹（B 档）：轨道2 用它区分"自己下发的同一首"与"原生起播的另一首"
-                        if miot_client:
-                            miot_client.mark_own_play(device_id, target.get("title"), target.get("duration"))
-
-                        # 提前 mark_query_handled：避免 _play_on_device 执行期间 MediaWatcher 反查到未处理 query 重复触发
-                        if monitor:
-                            monitor.mark_query_handled(device_id, query)
-                        _schedule_play_state_save()
-
-                # V-7/V-12: 压制结束、锁释放后再下发播放；C⑤: 带一次状态校验重试
-                ok = await _play_with_verify(device_id, real_index)
-                async with _play_lock:
-                    if ok:
-                        play_state.is_playing = True
-                        play_state._play_start_time = time.monotonic()
-                if ok:
-                    logger.info(f"[VoiceCmd] 本地播放: {target.get('title', song_name)}")
-                return
-            else:
-                # N-3: 播放意图里常混入非音乐内容（"播放新闻/今天天气"），
-                # 本地没有对应歌曲时不要再去在线音源搜出无关结果。
-                _NON_MUSIC_NOUNS = (
-                    "新闻", "广播", "天气", "预报", "评书", "相声", "故事", "电台",
-                    "播客", "有声书", "广播剧", "小说", "英语", "课程", "闹钟",
-                )
-                if any(k in song_name for k in _NON_MUSIC_NOUNS):
-                    logger.info(f"[VoiceCmd] 播放意图含非音乐内容，跳过接管: {song_name!r}")
-                    if monitor:
-                        monitor.mark_query_handled(device_id, query)
-                    return
-                # 本地未命中：在线搜索
-                # R-3/N-4: 压制循环只覆盖"搜索 + URL处理 + 等待stop"，
-                # play 由 _play_online_song 在压制结束后下发（含 0.6s 状态校验）。
-                async with _suppress_native(device_id) as suppressor:
-                    ok, song, song_data = await _play_online_song(
-                        device_id, song_name, stop_task=stop_task, mark_query_handled=True,
-                        original_query=query, suppress=suppressor,
-                    )
-                    if song:
-                        async with _play_lock:
-                            if ok:
-                                play_state.playlist = [song]
-                                play_state.current_index = 0
-                                play_state.device_id = device_id
-                                play_state.duration = int(song_data.get("duration", 0))
-                                play_state.is_playing = True
-                                play_state._play_start_time = time.monotonic()
-                                logger.info(f"[VoiceCmd] 在线播放: {song['artist']} - {song['title']}")
-                            else:
-                                logger.warning(f"[VoiceCmd] 在线播放失败: {song['title']}")
-
-                if monitor:
-                    monitor.mark_query_handled(device_id, query)
-                return
-
-        elif result.command.type == "next":
-            next_idx = play_state._get_next_index()
-            # SINGLE 模式下 _get_next_index 返回 None，但用户明确要求"下一首"时应强制切到下一首
-            if next_idx is None and play_state.mode == PlayMode.SINGLE and play_state.playlist:
-                nxt = (play_state.current_index or 0) + 1
-                if nxt < len(play_state.playlist):
-                    next_idx = nxt
-            device = play_state.device_id or device_id
-            if next_idx is not None and device:
-                # V-7: 上下首同样纳入原生压制；V-12: 设备 IO 放到锁外
-                async with _suppress_native(device):
-                    if miot_client:
-                        await miot_client.stop_all_media(device)
-                    async with _play_lock:
-                        play_state.current_index = next_idx
-                        song = play_state.current_song() or {}
-                        if miot_client:
-                            miot_client.mark_own_play(device, song.get("title"), song.get("duration"))
-                        _schedule_play_state_save()
-                ok = await _play_on_device(device, next_idx)
-                async with _play_lock:
-                    if ok:
-                        play_state.is_playing = True
-                        song = play_state.current_song()
-                        song_title = song.get("title", "") if song else ""
-                        result_text = f"已切换到《{song_title}》"
-                    else:
-                        result_text = "切换失败"
-            elif play_state.playlist:
-                # 已 stop_all_media 但无下一曲，同步停止状态
-                if miot_client and device:
-                    await miot_client.stop_all_media(device)
-                async with _play_lock:
-                    play_state.stop_playing()
-                result_text = "没有下一首了"
-            else:
-                result_text = "播放列表为空"
-
-        elif result.command.type == "previous":
-            prev_idx = play_state._get_prev_index()
-            device = play_state.device_id or device_id
-            if prev_idx is not None and device:
-                async with _suppress_native(device):
-                    if miot_client:
-                        await miot_client.stop_all_media(device)
-                    async with _play_lock:
-                        play_state.current_index = prev_idx
-                        song = play_state.current_song() or {}
-                        if miot_client:
-                            miot_client.mark_own_play(device, song.get("title"), song.get("duration"))
-                        _schedule_play_state_save()
-                ok = await _play_on_device(device, prev_idx)
-                async with _play_lock:
-                    if ok:
-                        play_state.is_playing = True
-                        song = play_state.current_song()
-                        song_title = song.get("title", "") if song else ""
-                        result_text = f"已切换到《{song_title}》"
-                    else:
-                        result_text = "切换失败"
-            elif play_state.current_index is not None and device:
-                # 已是第一首，重播当前
-                async with _suppress_native(device):
-                    if miot_client:
-                        await miot_client.stop_all_media(device)
-                ok = await _play_on_device(device, play_state.current_index)
-                async with _play_lock:
-                    if ok:
-                        play_state.is_playing = True
-                result_text = "已是第一首，重新播放" if ok else "重播失败"
-            else:
-                # 已 stop_all_media 但无当前歌曲，同步停止状态
-                if miot_client and device:
-                    await miot_client.stop_all_media(device)
-                async with _play_lock:
-                    play_state.stop_playing()
-                result_text = "没有正在播放的歌曲"
-
-        elif result.command.type == "stop":
-            if miot_client:
-                await miot_client.stop_all_media(device_id)
-            async with _play_lock:
-                play_state.stop_playing()
-            result_text = "已停止播放"
-
-        elif result.command.type == "play_playlist":
-            # P0-3: 支持"播放歌单 睡前"点名 Web 歌单（含模糊匹配与序位）
-            arg = (result.argument or "").strip()
-            start_index = 0
-            # 解析序位："第三首" / "第3首"
-            ordinal_match = re.search(r'第?\s*([零一二两三四五六七八九十百\d]+)\s*首', arg or "")
-            if ordinal_match:
-                ordinal = _parse_cn_number(ordinal_match.group(1))
-                if ordinal and ordinal > 0:
-                    start_index = ordinal - 1
-                arg = (arg[:ordinal_match.start()] + arg[ordinal_match.end():]).strip()
-            arg = re.sub(r'^(的|歌单)', '', arg).strip()
-
-            target_playlist = _match_playlist_by_name(arg) if arg else None
-            if arg and target_playlist is None:
-                names = [pl.get("name", "") for pl in config.get("playlists", [])]
-                if names:
-                    result_text = f"没有找到歌单「{arg}」，现有歌单：{'、'.join(names[:5])}"
-                else:
-                    result_text = "还没有创建歌单，请先在网页的歌单管理中创建"
-            else:
-                if target_playlist is not None:
-                    songs = await asyncio.to_thread(_playlist_songs_from_config, target_playlist)
-                    playlist_label = target_playlist.get("name", arg)
-                    if not songs:
-                        result_text = f"歌单「{playlist_label}」为空或歌曲已移除"
-                        songs = []
-                else:
-                    songs = scanner.get_songs(limit=500)
-                    playlist_label = ""
-                if songs:
-                    # V-7: 歌单播放同样纳入原生压制，play 在压制结束后下发
-                    async with _suppress_native(device_id):
-                        if miot_client and device_id:
-                            await miot_client.stop_all_media(device_id)
-                    ok = await _play_song_list_on_device(device_id, songs, start_index)
-                    if ok:
-                        result_text = (
-                            f"正在播放歌单「{playlist_label}」" if playlist_label else "正在播放歌单"
-                        )
-                    else:
-                        result_text = "播放失败"
-
-        elif result.command.type == "play_favorite":
-            # P1-7: "播放我喜欢的" → 收藏列表
-            paths = await get_favorite_filepaths()
-            songs = await asyncio.to_thread(_songs_with_index, paths) if paths else []
-            if not songs:
-                result_text = "还没有收藏歌曲，可以在网页音乐库里点小心心收藏"
-            else:
-                async with _suppress_native(device_id):
-                    if miot_client and device_id:
-                        await miot_client.stop_all_media(device_id)
-                ok = await _play_song_list_on_device(device_id, songs, 0)
-                result_text = "正在播放我的收藏" if ok else "播放失败"
-
-        elif result.command.type == "play_recent":
-            # P1-7: "播放最近播放" → 播放历史
-            paths = await get_history_filepaths(50)
-            songs = await asyncio.to_thread(_songs_with_index, paths) if paths else []
-            if not songs:
-                result_text = "还没有播放记录"
-            else:
-                async with _suppress_native(device_id):
-                    if miot_client and device_id:
-                        await miot_client.stop_all_media(device_id)
-                ok = await _play_song_list_on_device(device_id, songs, 0)
-                result_text = "正在播放最近播放" if ok else "播放失败"
-
-        elif result.command.type == "set_play_mode":
-            param = result.command.param
-            mode_map = {
-                "random": PlayMode.SHUFFLE,
-                "single": PlayMode.SINGLE_LOOP,
-                "loop": PlayMode.LIST_LOOP,
-                "order": PlayMode.LIST,
-            }
-            mode_names = {"random": "随机", "single": "单曲循环", "loop": "列表循环", "order": "顺序"}
-
-            # "循环播放XXX" 带歌曲名时，用户期望单曲循环（循环播放这首歌）
-            # 否则"循环播放"（不带歌曲名）仍为列表循环
-            arg = (result.argument or "").strip()
-            if param == "loop" and arg:
-                param = "single"
-                logger.info(f"[VoiceCmd] 带歌曲名的'循环播放'识别为单曲循环: {arg}")
-
-            if param in mode_map:
-                async with _play_lock:
-                    play_state.mode = mode_map[param]
-                logger.info(f"[VoiceCmd] 播放模式切换为: {play_state.mode.value}")
-                result_text = f"已切换到{mode_names.get(param, param)}模式"
-            else:
-                result_text = "模式切换失败"
-
-            # 特殊处理："循环播放XXX" / "随机播放XXX" 等，XXX 是歌曲名时，切换模式后播放该歌曲
-            if arg and miot_client and device_id:
-                logger.info(f"[VoiceCmd] set_play_mode 带歌曲名，尝试播放: {arg}")
-                # 启动 stop_all_media（set_play_mode 分支没有 stop_task，这里创建）
-                stop_task2 = None
-                if miot_client and device_id:
-                    stop_task2 = _create_background_task(miot_client.stop_all_media(device_id), "stop_all_media")
-                # 复用 play_song 的处理逻辑
-                if config.get("online_only_voice", False):
-                    local_results = []
-                else:
-                    local_results = await asyncio.to_thread(scanner.search, arg)
-                if local_results:
-                    if stop_task2:
-                        try:
-                            await asyncio.wait_for(stop_task2, timeout=3.5)
-                        except Exception as e:
-                            logger.warning(f"[VoiceCmd] stop_all_media 等待失败: {e}")
-                    all_songs = scanner.get_songs(limit=5000)
-                    target = local_results[0]
-                    target_path = target.get("filepath", "")
-                    real_index = next(
-                        (i for i, s in enumerate(all_songs) if s.get("filepath") == target_path), None
-                    )
-                    # R-11: 本地分支补压制；锁内只做状态赋值，设备 IO 移到锁外
-                    ok = False
-                    # R5-02: 先结束压制循环再下发 play，避免 stop 晚于 play 把自己停掉
-                    async with _suppress_native(device_id) as suppressor:
-                        async with _play_lock:
-                            if real_index is None:
-                                real_index = 0
-                                play_state.playlist = list(local_results)
-                            else:
-                                play_state.playlist = list(all_songs)
-                            play_state.current_index = real_index
-                            play_state.device_id = device_id
-                            # 提前 mark_own_play：避免 MediaWatcher 误拦截
-                            if miot_client:
-                                miot_client.mark_own_play(device_id)
-                        await suppressor.stop()
-                        ok = await _play_on_device(device_id, real_index)
-                        async with _play_lock:
-                            if ok:
-                                play_state.is_playing = True
-                    if ok:
-                        logger.info(f"[VoiceCmd] 模式+本地播放: {target.get('title', arg)}")
-                        result_text = f"已切换到{mode_names.get(param, param)}模式，播放 {target.get('title', arg)}"
-                else:
-                    # 在线搜索（压制循环覆盖搜索+处理，play 在压制结束后下发）
-                    async with _suppress_native(device_id) as suppressor:
-                        ok, song_dict, song_data = await _play_online_song(
-                            device_id, arg, stop_task=stop_task2,
-                            mark_query_handled=True, original_query=query,
-                            suppress=suppressor,
-                        )
-                        if song_dict:
-                            async with _play_lock:
-                                play_state.playlist = [song_dict]
-                                play_state.current_index = 0
-                                play_state.device_id = device_id
-                                play_state.duration = int(song_data.get("duration", 0) or 0)
-                                if ok:
-                                    play_state.is_playing = True
-                                    play_state._play_start_time = time.monotonic()
-                                    logger.info(f"[VoiceCmd] 模式+在线播放: {song_dict.get('artist')} - {song_dict.get('title')}")
-                                    result_text = f"已切换到{mode_names.get(param, param)}模式，播放 {song_dict.get('title', arg)}"
-
-        elif result.command.type == "set_volume":
-            param = result.command.param
-            arg = result.argument
-            parsed = None
-            if param == "absolute":
-                # 支持中文数字（如"百分之三十" → 30）、阿拉伯数字与"静音/关闭音量"
-                parsed = _volume_from_command(arg, result.keyword)
-                vol = parsed if parsed is not None else play_state.volume
-            elif param == "up":
-                vol = min(100, play_state.volume + 10)
-            elif param == "down":
-                vol = max(0, play_state.volume - 10)
-            else:
-                vol = play_state.volume
-
-            # R6-10: 超范围明确 clamp，并把实际生效值告诉用户（不再静默）
-            clamped = min(100, max(0, vol))
-            if clamped != vol:
-                logger.info(f"[VoiceCmd] 音量 {vol} 超出 0-100，已限制为 {clamped}")
-                vol = clamped
-            if miot_client:
-                await miot_client.set_volume(device_id, vol)
-            async with _play_lock:
-                play_state.volume = vol
-            logger.info(f"[VoiceCmd] 音量设置为: {vol} (arg={arg!r})")
-            if parsed is not None and parsed > 100:
-                result_text = f"音量已调到{vol}（最大100）"
-            else:
-                result_text = f"音量已调到{vol}"
-
-        elif result.command.type == "create_alarm":
-            alarm_text = result.argument
-            alarm_match = _parse_alarm_from_query(alarm_text) if alarm_text else None
-            if alarm_match:
-                hour_val, minute_val, song_hint = alarm_match
-                alarm_id = str(uuid.uuid4())[:8]
-                days = []
-                song_index = None
-                if song_hint:
-                    results = await asyncio.to_thread(scanner.search, song_hint)
-                    if results:
-                        all_songs = scanner.get_songs(limit=500)
-                        for i, s in enumerate(all_songs):
-                            if s.get("filepath") == results[0].get("filepath"):
-                                song_index = i
-                                break
-                task = asyncio.create_task(_alarm_loop(alarm_id, hour_val, minute_val, days, song_index))
-                _alarm_tasks[alarm_id] = task
-                alarms_cfg = config.get("alarms", [])
-                alarms_cfg.append({
-                    "id": alarm_id, "hour": hour_val, "minute": minute_val,
-                    "days": days, "song_index": song_index, "enabled": True,
-                    "song_hint": song_hint or "",
-                })
-                config.set("alarms", alarms_cfg)
-                log_msg = f"创建闹钟: 每天 {hour_val:02d}:{minute_val:02d}"
-                if song_hint:
-                    log_msg += f" 歌曲: {song_hint}"
-                logger.info(f"[VoiceCmd] {log_msg}")
-                song_info = f" 播放《{song_hint}》" if song_hint else ""
-                result_text = f"已创建闹钟，每天 {hour_val:02d}:{minute_val:02d}{song_info}"
-            else:
-                result_text = "没听清闹钟时间，试试说「设置闹钟 每天早上8点播放」"
-
-        elif result.command.type == "download_current":
-            # 下载当前播放的歌曲：判断是否本地，非本地走下载流程
-            song = play_state.current_song()
-            if not song:
-                result_text = "没有正在播放的歌曲"
-            else:
-                filepath = song.get("filepath", "")
-                # 判断是否本地歌曲：filepath 在 scanner 中存在
-                is_local = bool(filepath) and scanner.get_index_by_filepath(filepath) is not None
-                if is_local:
-                    result_text = "当前歌曲已在本地，无需下载"
-                else:
-                    # 在线播放的歌曲，从标题+歌手构建搜索词
-                    title = song.get("title") or song.get("display_title") or ""
-                    artist = song.get("artist") or song.get("display_artist") or ""
-                    keyword = f"{artist} {title}".strip() if artist else title
-                    if not keyword:
-                        result_text = "无法获取当前歌曲信息"
-                    else:
-                        # 后台执行避免阻塞语音回调链
-                        _create_background_task(_download_via_kuwo(keyword), "voice_download_current")
-                        result_text = f"正在后台下载: {keyword}"
-
-        elif result.command.type == "download":
-            # 直接下载指定歌曲：argument 为搜索词
-            keyword = result.argument
-            if not keyword:
-                result_text = "请告诉我要下载哪首歌，比如「下载 周杰伦 青花瓷」"
-            else:
-                _create_background_task(_download_via_kuwo(keyword), "voice_download")
-                result_text = f"正在后台下载: {keyword}"
-
-        else:
+        handler = _VOICE_EXEC_HANDLERS.get(result.command.type)
+        if handler is None:
             # N-2: 命中关键词但该 type 没有执行分支（内置指令未实现/配置里手工新增了未知 type），
             # 以前会静默什么都不做（用户以为"小爱没反应"），这里显式告警并回一句提示。
             logger.warning(
@@ -2280,13 +2367,18 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
                 result.command.type, result.keyword, query[:60],
             )
             result_text = f"指令 {result.command.type} 暂未实现"
+        else:
+            result_text = await handler(device_id, query, result)
+            if result_text is None:
+                # play_song 分支自行 mark_query_handled 并收尾（与拆分前 return 语义一致）
+                return
 
     except Exception as e:
         logger.error(f"[VoiceCmd] 指令执行异常: {e}", exc_info=True)
         if not result_text:
             result_text = "指令执行失败"
 
-    # 全局标记 query 为已处理（play_song 分支已在内部标记并 return，这里覆盖其余所有指令）
+    # 全局标记 query 为已处理
     # 防止 MediaWatcher 检测到播放状态变化后反查到未处理的 query 并重复触发拦截
     if monitor and query:
         monitor.mark_query_handled(device_id, query)
@@ -2722,6 +2814,12 @@ async def lifespan(app: FastAPI):
     # 关闭
     # 关闭共享代理客户端
     await _close_proxy_client()
+    # R6-A9: 释放插件音源持有的客户端（内置 Provider 默认 no-op）
+    try:
+        from app.search.plugin_manager import plugin_manager
+        await plugin_manager.aclose_all()
+    except Exception as e:
+        logger.debug(f"[Plugins] 关闭音源失败（忽略）: {e}")
     # B10: stop_refresh_loop 已是 no-op（纯被动 401 模式），移除死代码
     # 停止下载 Worker
     stop_worker()
@@ -3889,51 +3987,10 @@ def _parse_player_info(raw: dict) -> dict:
     return result
 
 
-# 不通过 /api/config 返回的敏感字段（serviceToken/ssecurity/passToken 可完全
-# 接管小米账号会话，网易云 Cookie 同理；前端不依赖这些值，保存时空值不会覆盖）
-_REDACTED_CONFIG_KEYS = (
-    "miot_token", "miot_ssecurity", "miot_pass_token",
-    "_auth_lp_url", "_auth_device_id", "netease_cookie",
-    # R6-02: webhook 签名密钥可伪造事件来源，不能通过 GET /api/config 明文返回
-    "webhook_secret",
-)
-
-
-# M-8: 凭据与"业务结构化数据"不允许走通用 /api/config 写入——
-# 凭据只走 /api/devices/auth 受控流程，歌单/闹钟/设备勾选各有专用端点。
-_CONFIG_WRITE_BLOCKED_KEYS = (
-    "miot_token", "miot_user_id", "miot_device_id", "miot_ssecurity",
-    "miot_pass_token", "device_selections", "voice_commands",
-    "playlists", "playlist_sync", "alarms",
-)
-
-
-# 允许 POST 但实际忽略的键（GET 返回体原样回传时用于对齐契约，M-10）
-# N-3: netease_cookie_set 是 GET 派生字段，POST 侧必须与 version 同等忽略
-_CONFIG_IGNORED_KEYS = ("version", "netease_cookie", "netease_cookie_set", "webhook_secret_set", "_device_autoselect_done", "_device_autoselect_user_id")
-
-
-# Cookie 脱敏哨兵：GET 不回显明文，POST 收到哨兵/空值视为"不修改"
+# R6-A7: 脱敏 / 禁写 / 忽略 / 范围 / 枚举表统一由 app.config.CONFIG_SCHEMA 派生
+# （见文件头 import），core 不再维护副本，避免新增配置键时多张表漏改。
+# 唯一保留在本地的：Cookie 脱敏哨兵（POST 语义，不属于 schema 元数据）
 _COOKIE_SENTINEL = "******"
-
-
-# 数值型配置的取值范围（S-3：拒绝类型正确但语义离谱的值）
-_CONFIG_NUM_RANGES = {
-    "poll_interval": (0.1, 10.0),
-    "media_watcher_interval": (0.1, 10.0),
-    "log_lines": (10, 5000),
-    "auto_scan_interval": (0, 10080),
-    "playlist_sync_interval": (60, 86400),
-    "download.max_concurrent": (1, 6),
-    "tts_duck_volume": (0, 100),
-    "monitor_device_refresh_interval": (20, 600),
-    "sleep_fade_seconds": (0, 60),
-}
-
-# 枚举型配置的合法取值（第二轮 B 档 native_guard_mode）
-_CONFIG_ENUM_VALUES = {
-    "native_guard_mode": ("off", "shadow", "enforce"),
-}
 
 
 def _redact_config(data: dict) -> dict:
@@ -3972,7 +4029,10 @@ def _config_type_ok(default_val, value) -> bool:
 
 
 def _validate_config_updates(body: dict) -> None:
-    """S-3：按 DEFAULT_CONFIG 递归校验类型，不合法直接 400（副作用前完成）"""
+    """S-3/R6-A7：按 CONFIG_SCHEMA 派生的默认值与元数据递归校验，不合法直接 400
+
+    范围（range）、枚举（enum）、webhook_url 特殊校验都读 schema，不再在这里写死。
+    """
     for key, value in body.items():
         if key in _CONFIG_IGNORED_KEYS:
             continue
@@ -3992,37 +4052,39 @@ def _validate_config_updates(body: dict) -> None:
                     raise HTTPException(
                         status_code=400, detail=f"配置键 {key}.{sub_key} 类型错误"
                     )
-                rng = _CONFIG_NUM_RANGES.get(f"{key}.{sub_key}")
+                full_key = f"{key}.{sub_key}"
+                rng = _CONFIG_NUM_RANGES.get(full_key)
                 if rng and isinstance(sub_val, (int, float)):
                     if not (rng[0] <= sub_val <= rng[1]):
                         raise HTTPException(
                             status_code=400,
-                            detail=f"{key}.{sub_key} 取值需在 {rng[0]}-{rng[1]} 之间",
+                            detail=f"{full_key} 取值需在 {rng[0]}-{rng[1]} 之间",
                         )
+                allowed = _CONFIG_ENUM_VALUES.get(full_key)
+                if allowed and sub_val not in allowed:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"{full_key} 取值需为 {'/'.join(allowed)}",
+                    )
         rng = _CONFIG_NUM_RANGES.get(key)
         if rng and isinstance(value, (int, float)):
             if not (rng[0] <= value <= rng[1]):
                 raise HTTPException(
                     status_code=400, detail=f"{key} 取值需在 {rng[0]}-{rng[1]} 之间"
                 )
-        # 第二轮 B 档：native_guard_mode 仅允许 off/shadow/enforce
         allowed = _CONFIG_ENUM_VALUES.get(key)
         if allowed and value not in allowed:
             raise HTTPException(
                 status_code=400, detail=f"{key} 取值需为 {'/'.join(allowed)}"
             )
         # A9/C2: Webhook URL 必须 http(s) 且不能指向 link-local/云元数据
-        if key == "webhook_url" and value:
+        if _CONFIG_VALIDATORS.get(key) == "webhook_url" and value:
             from app.events import validate_webhook_url
             if not validate_webhook_url(str(value)):
                 raise HTTPException(
                     status_code=400,
                     detail="webhook_url 必须是 http/https 地址，且不能指向 link-local/元数据地址",
                 )
-        # P2-4: 命名预设只允许内置选项，避免用户手写模板出错
-        if key == "download" and isinstance(value, dict) and "naming_preset" in value:
-            if value["naming_preset"] not in ("artist_album_title", "artist_title", "title"):
-                raise HTTPException(status_code=400, detail="download.naming_preset 取值非法")
 
 
 def _merge_config_updates(current: dict, updates: dict) -> dict:

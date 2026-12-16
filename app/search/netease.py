@@ -1048,6 +1048,34 @@ class NeteaseProvider(SearchProvider):
         return "netease"
 
     @property
+    def label(self) -> str:
+        return "网易云"
+
+    @property
+    def color(self) -> str:
+        return "danger"
+
+    async def health(self) -> dict:
+        """R6-A9: 网易云健康度（按网关三态聚合：任意 ok=可用，全 failed=不可用）"""
+        gateways = get_gateway_status()
+        states = [g.get("state") for g in gateways]
+        if any(state == "ok" for state in states):
+            state = "ok"
+        elif states and all(state == "failed" for state in states):
+            state = "failed"
+        elif states:
+            state = "stale"
+        else:
+            state = "unknown"
+        return {
+            "state": state,
+            "available": sum(1 for s in states if s == "ok"),
+            "stale": sum(1 for s in states if s == "stale"),
+            "failed": sum(1 for s in states if s == "failed"),
+            "total": len(states),
+        }
+
+    @property
     def capabilities(self) -> dict:
         return {
             "formats": ["flac", "320k", "192k", "128k"],

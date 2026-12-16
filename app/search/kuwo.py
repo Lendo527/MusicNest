@@ -843,6 +843,30 @@ class KuwoProvider(SearchProvider):
         return "kuwo"
 
     @property
+    def label(self) -> str:
+        return "酷我"
+
+    @property
+    def color(self) -> str:
+        return "warning"
+
+    async def health(self) -> dict:
+        """R6-A9: 酷我健康度（复用 get_kuwo_status 的 10 分钟窗口）"""
+        status = get_kuwo_status()
+        if status.get("healthy"):
+            state = "ok"
+        elif status.get("last_fail_at") and not status.get("last_ok_at"):
+            state = "failed"
+        else:
+            state = "stale"
+        return {
+            "state": state,
+            "last_ok_at": status.get("last_ok_at"),
+            "last_fail_at": status.get("last_fail_at"),
+            "fail_count": status.get("fail_count", 0),
+        }
+
+    @property
     def capabilities(self) -> dict:
         return {
             "formats": ["flac", "320k", "192k", "128k"],

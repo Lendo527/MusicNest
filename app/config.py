@@ -12,48 +12,63 @@ from typing import Any
 import yaml
 
 
-DEFAULT_CONFIG = {
-    "server_host": "http://localhost:58092",
-    "miot_token": "",
-    "miot_user_id": "",
-    "miot_device_id": "",
-    "miot_ssecurity": "",
-    "music_path": os.environ.get("MUSIC_PATH", "/music"),
-    "poll_interval": 0.2,                       # 对话轮询间隔（轨道1）— 0.2s 快速捕获
-    "conversation_monitor_enabled": True,       # 第二轮 A 档：默认开启拦截链路（可在设备页关闭）
-    "media_watcher_enabled": True,              # 轨道2：播放状态高频轮询兜底
-    "media_watcher_interval": 0.2,              # 轨道2 轮询间隔（秒）
+# ===== R6-A7: 配置单一事实源 =====
+# CONFIG_SCHEMA 描述每个键的默认值 / 范围 / 枚举 / 脱敏 / 禁写 / 忽略 / 特殊校验：
+#   default       默认值（dict 型键改用 fields，由子键默认值组装）
+#   range         数值范围（含嵌套键，写成 "父.子"）
+#   enum          枚举合法值
+#   redact        不通过 GET /api/config 返回明文
+#   write_blocked 不允许走通用 /api/config 写入（凭据/结构化业务数据）
+#   ignore        GET 派生字段或历史键，POST 时忽略
+#   validator     额外校验器名（当前只有 webhook_url）
+# DEFAULT_CONFIG、脱敏/禁写/忽略三张 key 元组、范围/枚举表全部由本表派生，
+# 新增配置键只改这一处（core._validate_config_updates 也读这里的元数据）。
+_NO_DEFAULT = object()
+
+CONFIG_SCHEMA: dict[str, dict] = {
+    "server_host": {"default": "http://localhost:58092"},
+    "miot_token": {"default": "", "redact": True, "write_blocked": True},
+    "miot_user_id": {"default": "", "write_blocked": True},
+    "miot_device_id": {"default": "", "write_blocked": True},
+    "miot_ssecurity": {"default": "", "redact": True, "write_blocked": True},
+    # 历史凭据：不在 DEFAULT_CONFIG 中，但需要脱敏/禁写
+    "miot_pass_token": {"redact": True, "write_blocked": True},
+    "music_path": {"default": os.environ.get("MUSIC_PATH", "/music")},
+    "poll_interval": {"default": 0.2, "range": (0.1, 10.0)},  # 对话轮询间隔（轨道1）
+    "conversation_monitor_enabled": {"default": True},  # 第二轮 A 档：默认开启拦截链路
+    "media_watcher_enabled": {"default": True},         # 轨道2：播放状态高频轮询兜底
+    "media_watcher_interval": {"default": 0.2, "range": (0.1, 10.0)},
     # 第二轮 B 档：原生播放识别模式 off=只按旧逻辑 / shadow=只告警不拦截 / enforce=指纹校验并拦截
-    "native_guard_mode": "enforce",
-    "monitor_device_refresh_interval": 60,      # 设备列表刷新间隔（秒），启动失败/新增设备自愈用
+    "native_guard_mode": {"default": "enforce", "enum": ("off", "shadow", "enforce")},
+    "monitor_device_refresh_interval": {"default": 60, "range": (20, 600)},
     # 第二轮 D 档：检测到云端原生播放时临时降音量（默认关闭，拦截后自动恢复）
-    "tts_duck_enabled": False,
-    "tts_duck_volume": 15,
-    "log_lines": 200,
-    "auto_scan_interval": 0,                    # 自动扫描间隔（分钟）
-    "voice_engine_enabled": True,
-    "voice_feedback_enabled": False,            # 语音反馈（查询/失败类指令用 TTS 播报，默认关）
-    "auto_music_api": True,         # 自动根据设备型号选择播放 API（play_music_url vs play_url）
-    "online_only_voice": False,     # 语音指令只走在线播放（不播NAS，避免转码耗时）；web页面点播不受影响
-    "debug_logging": True,          # 启用调试日志（输出到 /data/debug.log）
-    "aggregate_search_enabled": True,  # 语音搜索聚合酷我+网易云双源
-    "preferred_device_id": "",      # 播放器优先使用的设备（空=第一个在线且勾选的设备）
-    "device_selections": {},  # deviceID -> bool: 勾选的设备才参与拦截和播放
-    "device_aliases": {},     # R4-11: deviceID -> 本地别名（不写回 MiOT，全站统一显示）
-    # A9/C2: 事件钩子（可选，默认关闭）。配置后把拦截/下载等事件 POST 到 Home Assistant 等
-    "webhook_enabled": False,
-    "webhook_url": "",
+    "tts_duck_enabled": {"default": False},
+    "tts_duck_volume": {"default": 15, "range": (0, 100)},
+    "log_lines": {"default": 200, "range": (10, 5000)},
+    "auto_scan_interval": {"default": 0, "range": (0, 10080)},  # 自动扫描间隔（分钟）
+    "voice_engine_enabled": {"default": True},
+    "voice_feedback_enabled": {"default": False},  # 语音反馈（查询/失败类指令用 TTS 播报）
+    "auto_music_api": {"default": True},  # 自动按设备型号选择 play_music_url / play_url
+    "online_only_voice": {"default": False},  # 语音指令只走在线播放
+    "debug_logging": {"default": True},  # 输出到 /data/debug.log
+    "aggregate_search_enabled": {"default": True},  # 语音搜索聚合酷我+网易云双源
+    "preferred_device_id": {"default": ""},  # 播放器优先设备（空=第一个在线且勾选的设备）
+    "device_selections": {"default": {}, "write_blocked": True},  # deviceID -> bool
+    "device_aliases": {"default": {}},  # R4-11: deviceID -> 本地别名
+    # A9/C2: 事件钩子（可选，默认关闭）
+    "webhook_enabled": {"default": False},
+    "webhook_url": {"default": "", "validator": "webhook_url"},
     # R5-A8/C2: Webhook 硬化——签名 secret、事件类型白名单（空=全部）、loopback 放行开关
-    "webhook_secret": "",
-    "webhook_events": [],
-    "webhook_allow_loopback": False,
+    "webhook_secret": {"default": "", "redact": True},
+    "webhook_events": {"default": []},
+    "webhook_allow_loopback": {"default": False},
     # B2: 睡眠定时淡出时长（秒，0=直接停止）
-    "sleep_fade_seconds": 10,
+    "sleep_fade_seconds": {"default": 10, "range": (0, 60)},
     # R5-A1: 启用的插件音源列表（空=自动启用插件目录下全部插件）
-    "search_sources": [],
-    # R4-15: 无 .lrc 时是否按 title+artist 在线取歌词（默认关，避免外网请求）
-    "online_lyrics_enabled": False,
-    "voice_commands": [
+    "search_sources": {"default": []},
+    # R4-15: 无 .lrc 时是否按 title+artist 在线取歌词
+    "online_lyrics_enabled": {"default": False},
+    "voice_commands": {"default": [
         {"type": "play_playlist", "keywords": ["播放歌单", "放歌单", "播放列表"], "enabled": True},
         {"type": "play_song", "keywords": ["播放歌曲", "放歌曲", "我想听", "播放"], "enabled": True},
         {"type": "set_play_mode", "keywords": ["随机播放", "随机模式"], "param": "random", "enabled": True},
@@ -69,7 +84,7 @@ DEFAULT_CONFIG = {
         {"type": "download_current", "keywords": ["下载当前歌曲", "下载这首歌", "下载当前", "下载此歌"], "enabled": True},
         {"type": "download", "keywords": ["下载歌曲", "下载"], "enabled": True},
         {"type": "create_alarm", "keywords": ["设置闹钟", "新建闹钟", "添加闹钟"], "enabled": True},
-        # 以下指令由 main.py 正则直接匹配（模糊匹配），关键词仅用于前端展示和 enabled 开关
+        # 以下指令由 core.py 正则直接匹配（模糊匹配），关键词仅用于前端展示和 enabled 开关
         {"type": "sleep_timer", "keywords": ["分钟后停止", "分钟停止", "定时分钟"], "enabled": True},
         {"type": "sleep_timer_end_song", "keywords": ["播完这首停", "播完这首歌停"], "param": "end_of_song", "enabled": True},
         {"type": "sleep_timer_end_album", "keywords": ["播完专辑停", "播完这张专辑停"], "param": "end_of_album", "enabled": True},
@@ -81,22 +96,77 @@ DEFAULT_CONFIG = {
         {"type": "play_artist", "keywords": ["播放的歌"], "enabled": True},
         {"type": "play_favorite", "keywords": ["播放我喜欢的", "播放收藏", "我的收藏", "我喜欢的歌"], "enabled": True},
         {"type": "play_recent", "keywords": ["播放最近播放", "最近听的歌", "播放最近添加"], "enabled": True},
-    ],
-    "alarms": [],
-    "playlists": [],  # [{"id", "name", "songs": [索引列表], "created_at"}]
-    "playlist_sync": [],  # [{"source", "id", "name", "enabled"}]
-    "playlist_sync_interval": 1800,  # 歌单同步间隔（秒）
-    "download": {
-        "flac_priority": True,  # 优先下载 FLAC 格式
-        "max_concurrent": 2,    # 并发下载数（1-6）
+    ], "write_blocked": True},
+    "alarms": {"default": [], "write_blocked": True},
+    "playlists": {"default": [], "write_blocked": True},  # [{"id", "name", "songs", "created_at"}]
+    "playlist_sync": {"default": [], "write_blocked": True},
+    "playlist_sync_interval": {"default": 1800, "range": (60, 86400)},
+    "download": {"fields": {
+        "flac_priority": {"default": True},          # 优先下载 FLAC
+        "max_concurrent": {"default": 2, "range": (1, 6)},
         # P2-4: 落盘命名预设
-        # artist_album_title=歌手/专辑/歌名（默认）; artist_title=歌手/歌名; title=平铺歌名
-        "naming_preset": "artist_album_title",
-    },
-    "netease": {
-        "cookie": "",  # 网易云 Cookie
-        "enabled": True,
-    },
+        "naming_preset": {
+            "default": "artist_album_title",
+            "enum": ("artist_album_title", "artist_title", "title"),
+        },
+    }},
+    "netease": {"fields": {
+        "cookie": {"default": ""},   # 网易云 Cookie（GET 侧单独脱敏）
+        "enabled": {"default": True},
+    }},
+    # 历史/派生键：读取时允许，但不写入配置文件
+    "netease_cookie": {"redact": True, "ignore": True},
+    "_auth_lp_url": {"redact": True},
+    "_auth_device_id": {"redact": True},
+    "version": {"ignore": True},
+    "netease_cookie_set": {"ignore": True},
+    "webhook_secret_set": {"ignore": True},
+    "_device_autoselect_done": {"ignore": True},
+    "_device_autoselect_user_id": {"ignore": True},
+}
+
+
+def _build_default_config() -> dict[str, Any]:
+    """由 CONFIG_SCHEMA 生成 DEFAULT_CONFIG（dict 型键由 fields 组装）"""
+    out: dict[str, Any] = {}
+    for key, spec in CONFIG_SCHEMA.items():
+        if "fields" in spec:
+            out[key] = {
+                sub_key: copy.deepcopy(sub_spec["default"])
+                for sub_key, sub_spec in spec["fields"].items()
+            }
+            continue
+        default = spec.get("default", _NO_DEFAULT)
+        if default is _NO_DEFAULT:
+            continue
+        out[key] = copy.deepcopy(default)
+    return out
+
+
+def _iter_schema_specs():
+    """遍历顶层与嵌套键（嵌套键名为 "父.子"）"""
+    for key, spec in CONFIG_SCHEMA.items():
+        yield key, spec
+        for sub_key, sub_spec in spec.get("fields", {}).items():
+            yield f"{key}.{sub_key}", sub_spec
+
+
+DEFAULT_CONFIG = _build_default_config()
+
+# 脱敏 / 禁写 / 忽略三张 key 元组由 schema 派生（core 直接引用，不再维护副本）
+REDACTED_CONFIG_KEYS = tuple(k for k, s in CONFIG_SCHEMA.items() if s.get("redact"))
+CONFIG_WRITE_BLOCKED_KEYS = tuple(k for k, s in CONFIG_SCHEMA.items() if s.get("write_blocked"))
+CONFIG_IGNORED_KEYS = tuple(k for k, s in CONFIG_SCHEMA.items() if s.get("ignore"))
+
+# 数值范围 / 枚举 / 特殊校验（含嵌套键）
+CONFIG_NUM_RANGES = {
+    name: tuple(spec["range"]) for name, spec in _iter_schema_specs() if "range" in spec
+}
+CONFIG_ENUM_VALUES = {
+    name: tuple(spec["enum"]) for name, spec in _iter_schema_specs() if "enum" in spec
+}
+CONFIG_VALIDATORS = {
+    name: spec["validator"] for name, spec in _iter_schema_specs() if "validator" in spec
 }
 
 CONFIG_PATH = os.environ.get("CONFIG_PATH", "/data/config.yaml")
