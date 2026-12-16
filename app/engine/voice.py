@@ -82,6 +82,9 @@ _COMMAND_PRIORITY: dict[str, int] = {
     "play_artist": 19,
     "play_favorite": 20,
     "play_recent": 21,
+    # R6-B9: 全屋语音（用户自行添加关键词；未开启多房间时 handler 只回提示）
+    "multiroom_play": 2,
+    "multiroom_stop": 3,
 }
 
 

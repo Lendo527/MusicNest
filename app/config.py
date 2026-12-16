@@ -57,6 +57,11 @@ CONFIG_SCHEMA: dict[str, dict] = {
     "preferred_device_id": {"default": ""},  # 播放器优先设备（空=第一个在线且勾选的设备）
     "device_selections": {"default": {}, "write_blocked": True},  # deviceID -> bool
     "device_aliases": {"default": {}},  # R4-11: deviceID -> 本地别名
+    # R6-B9: 多房间同步播放（默认关闭；关闭时单设备行为完全不变）
+    "multiroom_enabled": {"default": False},
+    # 分组结构：["id","devices"] 等结构化数据只能走 /api/multiroom/groups
+    "multiroom_groups": {"default": [], "write_blocked": True},
+    "multiroom_sync_interval": {"default": 5, "range": (2, 60)},  # 设备状态轮询间隔（秒）
     # A9/C2: 事件钩子（可选，默认关闭）
     "webhook_enabled": {"default": False},
     "webhook_url": {"default": "", "validator": "webhook_url"},

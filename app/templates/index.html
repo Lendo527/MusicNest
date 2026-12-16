@@ -1161,6 +1161,39 @@
                 </div>
             </div>
         </div>
+        <!-- R6-B9: 多房间同步（multiroom_enabled=false 时隐藏） -->
+        <div class="card-dark mt-3 d-none" id="multiroomCard">
+            <div class="card-header d-flex justify-content-between align-items-center">
+                <span><i class="bi bi-houses me-1"></i>多房间同步（实验）</span>
+                <span class="d-flex gap-1">
+                    <button class="btn btn-outline-accent btn-sm" onclick="MN.refreshMultiroom()">
+                        <i class="bi bi-arrow-clockwise"></i> 刷新
+                    </button>
+                </span>
+            </div>
+            <div class="card-body">
+                <div class="row g-3">
+                    <div class="col-md-5">
+                        <div class="small text-muted mb-1">新建 / 编辑分组（仅已启用设备）</div>
+                        <input type="hidden" id="multiroomGroupId" value="">
+                        <input type="text" class="form-control form-control-dark mb-2" id="multiroomGroupName"
+                               placeholder="分组名称，如：客厅+餐厅" maxlength="30">
+                        <div id="multiroomDeviceChecks" class="mb-2 small text-muted">加载中...</div>
+                        <button class="btn btn-accent btn-sm" onclick="MN.saveMultiroomGroup()">
+                            <i class="bi bi-plus-lg"></i> 保存分组
+                        </button>
+                        <button class="btn btn-outline-secondary btn-sm ms-1" onclick="MN.resetMultiroomGroupForm()">清空</button>
+                        <div class="text-muted small mt-2">
+                            每台设备只能属于一个分组；同步只对分组内已启用设备下发。
+                            关闭「多房间同步」后本卡片隐藏，单设备播放行为不变。
+                        </div>
+                    </div>
+                    <div class="col-md-7">
+                        <div id="multiroomGroups" class="small">加载中...</div>
+                    </div>
+                </div>
+            </div>
+        </div>
         <!-- R3-10: 拦截诊断卡 -->
         <div class="card-dark mt-3">
             <div class="card-header d-flex justify-content-between align-items-center">
@@ -1586,6 +1619,19 @@
                     <label class="form-label">媒体状态轮询间隔（秒）<span class="settings-eff now">保存后即时</span></label>
                     <input type="number" class="form-control form-control-dark" id="cfgMediaWatcherInterval"
                            min="0.5" max="10" step="0.5" value="1.5" oninput="MN.onConfigFieldChanged()">
+                </div>
+                <!-- R6-B9: 多房间同步（实验，默认关闭） -->
+                <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfgMultiroomEnabled" onchange="MN.onConfigFieldChanged()">
+                    <label class="form-check-label" for="cfgMultiroomEnabled">
+                        启用多房间同步（实验）<span class="settings-eff now">即时生效</span>
+                        <span style="font-size:11px;color:#c8ccd4;margin-left:8px;">默认关闭；开启后设备页出现分组与同步控制，关闭时单设备播放/拦截/语音行为不变</span>
+                    </label>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">多房间状态轮询间隔（秒）<span class="settings-eff now">保存后即时</span></label>
+                    <input type="number" class="form-control form-control-dark" id="cfgMultiroomSyncInterval"
+                           min="2" max="60" step="1" value="5" oninput="MN.onConfigFieldChanged()">
                 </div>
                 <div class="mb-3">
                     <label class="form-label">原生播放识别模式（第二轮 B 档）<span class="settings-eff now">即时生效</span></label>

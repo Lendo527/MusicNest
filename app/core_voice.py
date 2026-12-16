@@ -817,6 +817,9 @@ VOICE_TYPE_META: dict[str, dict] = {
     "play_style": {"label": "按年代/风格播放(正则)", "params": []},
     "play_favorite": {"label": "播放我喜欢的", "params": []},
     "play_recent": {"label": "播放最近播放", "params": []},
+    # R6-B9: 全屋语音（默认无关键词，需在语音指令页自行添加；多房间未开启时只提示）
+    "multiroom_play": {"label": "全屋播放(多房间)", "params": []},
+    "multiroom_stop": {"label": "全屋停止(多房间)", "params": []},
 }
 
 

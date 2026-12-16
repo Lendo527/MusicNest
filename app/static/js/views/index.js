@@ -6,7 +6,7 @@
  */
 import { registerView } from '../core/views.js';
 import { refreshDashboard } from './dashboard.js';
-import { checkAuthStatus, refreshDiagnostics } from './devices.js';
+import { checkAuthStatus, refreshDiagnostics, refreshMultiroom } from './devices.js';
 import { refreshMusicStats } from './music.js';
 import { loadPlaylists, loadSmartPlaylists } from './playlist.js';
 import { refreshDownloadTasks, refreshPlaylistSync, startDownloadPolling } from './download.js';
@@ -27,6 +27,7 @@ registerView({
     init: () => {
         checkAuthStatus();
         refreshDiagnostics();
+        refreshMultiroom();
     },
 });
 

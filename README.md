@@ -81,6 +81,9 @@ MusicNest 是一个运行在 NAS / 服务器上的 Docker 化音乐管理服务�
 - **MQTT 双向（R6-C6）**：默认关闭；连接**内网 broker** 发布播放/闹钟/下载/事件状态，
   订阅 `musicnest/command/#` 执行 播放/暂停/切歌/音量/扫描/查询状态。
   `paho-mqtt` 是可选依赖，未安装时功能禁用并记一条 warning，不影响主功能。
+- **多房间同步（R6-B9，实验，默认关闭）**：`multiroom_enabled=true` 后按分组（zone）同步
+  play/pause/stop/seek/volume，每台设备独立播放队列/进度/音量/模式与拦截状态；
+  关闭时保持单设备行为完全不变。真机同步时序需按 README 手工回归。
 
 ### 🔐 安全 & 健壮性
 - **路径校验**：所有文件操作通过 `_is_safe_path` 校验，防路径遍历；多根目录仍逐项限制在
@@ -244,6 +247,7 @@ docker compose up -d --build
 | 设备 | `GET /api/devices` `POST /api/devices/select` `POST /api/devices/alias` `POST /api/devices/test_play` `POST /api/devices/auth` | 设备列表/勾选/别名/试播/扫码登录（首次登录或换账号自动启用首台设备） |
 | 音乐库 | `GET /api/music/songs` `GET /api/music/artists` `GET /api/music/albums` `POST /api/music/scan` `POST /api/music/scan/cancel` | 扫描/浏览本地音乐（`GET /api/music/scan` 只读返回进度） |
 | 播放控制 | `POST /api/player/play` `POST /api/player/next` `POST /api/player/volume` `GET /api/player/state` | 播放/切歌/音量/状态（state 默认只返回当前索引附近 60 首，`playlist_limit=0` 只要状态） |
+| 多房间 | `GET /api/multiroom/status` `POST /api/multiroom/groups` `POST /api/multiroom/play` `POST /api/multiroom/pause` `POST /api/multiroom/stop` `POST /api/multiroom/seek` `POST /api/multiroom/volume` | R6-B9：分组（zone）与组内同步播控（默认关闭；关闭时全部返回“未开启”） |
 | 播放列表 | `POST /api/player/playlist` `GET /api/player/playlist` `GET /api/player/progress` `POST /api/player/seek` | 列表（`action=move_next` 去重移动，当前播放曲不会被移走）/完整队列/进度/拖动 |
 | 流媒体 | `GET /api/music/play/{idx}` `GET /api/music/play/key/{key}` `GET /api/music/proxy/{hash}` `GET /api/music/cover/{idx}` | 流式播放（稳定 key 路由 O(1) 反查）/代理/封面（`no-cache` + mtime 失效） |
 | 在线搜索 | `GET /api/search/online` `GET /api/search/providers` `GET /api/search/plugins` `GET /api/artist/{src}/{id}` `GET /api/album/{src}/{id}` | 酷我/网易云/插件音源搜索，返回 `errors`（`level=error/info`）与音源能力表；`providers` 含 `label/color/kind`，`plugins` 供设置页启停与健康展示 |
@@ -299,6 +303,11 @@ playlist_sync_interval: 1800         # 同步间隔（秒）
 # 设备勾选
 device_selections: {}                # deviceID -> bool
 device_aliases: {}                   # deviceID -> 本地别名（不写回 MiOT）
+
+# 多房间同步（R6-B9，实验，默认关闭；关闭时单设备状态/接口/拦截/语音完全不变）
+multiroom_enabled: false
+multiroom_groups: []                 # [{id, name, devices:[deviceID]}]；只走 /api/multiroom/groups
+multiroom_sync_interval: 5           # 多房间设备状态轮询间隔（秒，2-60）
 
 # 歌词（R4-15）
 online_lyrics_enabled: false         # 无 .lrc 时在线取歌词（默认关，命中后缓存到 /data/lyrics）
@@ -1303,6 +1312,94 @@ Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secre
 
 > 沙箱无小爱音箱、无小米账号、无内网 MQTT broker：真机出声与 broker 联调需在设备侧回归；
 > MQTT 用例全部使用假 client，未建立任何网络连接。
+
+---
+
+## 🧱 第七轮第三批 D（2026-12-16，v0.1.2）
+
+按第六轮报告的 **R6-B9（多房间同步播放）** 落地。立项级、风险最高的一项，
+**默认关闭**；关闭时单设备播放状态、接口、拦截与语音行为完全不变，UI 隐藏。
+
+### 默认关闭与边界
+
+- `multiroom_enabled: false`（默认）：`/api/multiroom/*` 控制接口统一返回
+  `{"code":1,"msg":"多房间同步未开启（multiroom_enabled=false）"}`，
+  `/api/multiroom/status` 只回 `enabled=false`，设备页多房间卡片隐藏；
+- 关闭时**不创建**任何后台任务、不读写全局 `play_state`、不改变 MediaWatcher 拦截链路；
+- 不做鉴权体系、不做公网暴露（C7/C8 继续守边界）。
+
+### 分组与每设备独立状态
+
+- 配置：`multiroom_enabled`、`multiroom_groups`（结构化数据，只走 `/api/multiroom/groups`）、
+  `multiroom_sync_interval`（2-60 秒，默认 5）。
+- 分组（zone）：`{id, name, devices[]}`，最多 8 组、每组最多 16 台；设备必须**已启用**，
+  且一台设备只能属于一个分组。
+- 每台设备独立 `PlayState`：队列、`current_index`、进度原点/暂停偏移、音量、播放模式、
+  下发曲目指纹与拦截状态全部按设备分片，与单设备的全局 `play_state` 互不影响。
+- **起播 best-effort 对齐**：组内并发下发，成功设备统一进度原点；落后超过 1 秒的设备
+  补发一次 `seek(落后秒数)`（失败只记日志，不回滚其它设备）。
+- **每设备独立锁**：同设备的组内指令串行，跨设备并行；`stop` 指定 `device_id` 时只停该设备，
+  不会误停同组另一台，也不改写全局播放状态。
+- **拦截状态按设备记录**：MediaWatcher 注册 `multiroom` 观察回调，只更新该设备的
+  拦截次数/时间/查询并清除指纹，不改变“是否 stop、是否回调语音”的既有判定。
+- 后台只读轮询：开启后按 `multiroom_sync_interval` 逐设备读取 `player_get_play_status`，
+  更新进度/时长/播放状态（不自动补播）。
+- **可选语音「全屋播放/停止」**：`multiroom_play` / `multiroom_stop` 已注册到现有语音
+  handler 注册表（`/api/voice/types` 可见），但**不加入默认关键词**——用户需要在
+  「语音指令」页自行新增（如关键词“全屋播放”“全屋停止”）；未开启多房间时只回提示、
+  不向设备发任何指令，因此默认配置下语音行为与上一版完全一致。
+
+### API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/multiroom/status` | 分组 + 每设备状态（关闭时仅 `enabled=false`） |
+| GET | `/api/multiroom/groups` | 分组列表（关闭时为空） |
+| POST | `/api/multiroom/groups` | 新建/更新分组 `{id?, name, devices[]}` |
+| POST | `/api/multiroom/groups/delete` | 删除分组 `{id}`（不向设备下发停止） |
+| POST | `/api/multiroom/play` | `{group_id, songs?, index?, device_id?, mode?}`；省略 songs/index 且已有队列时为“恢复播放” |
+| POST | `/api/multiroom/pause` | `{group_id, device_id?}` |
+| POST | `/api/multiroom/stop` | `{group_id, device_id?}`；带 device_id 只停该设备 |
+| POST | `/api/multiroom/seek` | `{group_id, position, device_id?}`，按每设备时长 clamp |
+| POST | `/api/multiroom/volume` | `{group_id, volume, device_id?}` |
+
+### 前端
+
+- 设置页「播放与拦截」新增：启用多房间同步（默认关）+ 状态轮询间隔；
+- 设备页新增多房间卡片（关闭时隐藏）：分组新建/编辑/删除、组内播放/暂停/停止、
+  同步音量/跳转、逐设备状态（歌名/音量/进度/拦截次数）与“只停这台设备”按钮。
+
+### 新增护栏
+
+`tests/test_multiroom.py`（16 条，全部离线，假 MIoT client）：
+
+- 关闭时 status/控制接口/分组 CRUD 全部无副作用，全局 `play_state` 不被触碰；
+- 分组校验：未启用设备拒绝、一台设备不能属于两个分组、更新自身分组可用；
+- 组内 play 逐设备下发且每设备 `PlayState` 独立（单设备覆盖索引不影响其它设备）；
+- pause → 恢复播放 → 音量 → seek → 停止全链路断言假设备收到的调用；
+- 单设备 stop 只停该设备（另一台仍在播放且未收到 stop）；
+- 部分失败 best-effort（成功设备照常播放，失败设备记录 `last_error`）；
+- 慢设备落后补发 seek（对齐）；拦截观察只更新该设备；seek 按 duration clamp；
+- 语音「全屋播放/停止」：关闭时只回提示、类型注册到 VOICE_TYPE_META/执行注册表、
+  开启后一次覆盖全部分组。
+
+### 本版手工验证步骤（真机同步时序无法在沙箱验证，必须手工回归）
+
+1. `pytest -q tests`（246 passed）、`pyflakes app tests`（0 行）、
+   逐模块 `node --input-type=module --check`。
+2. 关闭态回归：保持 `multiroom_enabled=false`，确认 `/api/multiroom/status.enabled=false`、
+   设备页无多房间卡片；单设备播放/暂停/切歌/音量/语音指令与上一版一致。
+3. 开启并分组：设置页打开开关并保存 → 设备页出现卡片 → 勾选 2 台已启用设备建组。
+4. 同步控制：组内「播放」（先在播放器选好队列）→ 两台音箱应先后起播；记录起播时间差，
+   确认状态卡进度接近；「暂停/停止/音量/跳转」两台同时生效。
+5. 隔离回归：对其中一台点“只停这台设备”→ 另一台继续播放；单设备播放器操作不受影响。
+6. 拦截回归：对组内一台说原生点播（如“播放 XX”）→ 只该台被拦截停止，另一台不受影响，
+   状态卡该设备出现“拦截 N 次”。
+7. 关闭回归：关掉开关并保存 → 卡片隐藏，`/api/multiroom/*` 返回“未开启”，
+   单设备播放/拦截/语音恢复正常。
+
+> 沙箱无小爱音箱、无小米账号：所有“设备收到什么调用”均为假对象逻辑级断言；
+> 真机起播时序、seek 对齐误差、跨设备音量一致性需在上述步骤中实测记录，不伪造实测结论。
 
 ---
 

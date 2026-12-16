@@ -127,6 +127,8 @@ async def api_status() -> dict:
         "mqtt_enabled": mqtt_status["enabled"],
         "mqtt_available": mqtt_status["available"],
         "mqtt_connected": mqtt_status["connected"],
+        # R6-B9: 多房间同步（默认关闭）
+        "multiroom_enabled": bool(config.get("multiroom_enabled", False)),
     }
 
 
@@ -973,6 +975,16 @@ async def _apply_config_side_effects(updates: dict, old_music_path: str) -> None
             await asyncio.to_thread(_restart_mqtt)
         except Exception as e:
             logger.warning(f"[MQTT] 应用配置失败: {e}")
+
+    # R6-B9: 多房间开关/分组/轮询间隔变更后收敛运行状态
+    if any(k in updates for k in (
+        "multiroom_enabled", "multiroom_groups", "multiroom_sync_interval",
+    )):
+        try:
+            from app.multiroom import multiroom
+            await multiroom.on_config_changed()
+        except Exception as e:
+            logger.warning(f"[MultiRoom] 应用配置失败: {e}")
 
 
 @router.post("/api/config")

@@ -215,11 +215,13 @@ self.addEventListener('fetch', (event) => {
 from app.routers import config as config_router  # noqa: E402
 from app.routers import download as download_router  # noqa: E402
 from app.routers import library as library_router  # noqa: E402
+from app.routers import multiroom as multiroom_router  # noqa: E402
 from app.routers import player as player_router  # noqa: E402
 from app.routers import voice as voice_router  # noqa: E402
 
 app.include_router(config_router.router)
 app.include_router(download_router.router)
 app.include_router(library_router.router)
+app.include_router(multiroom_router.router)
 app.include_router(player_router.router)
 app.include_router(voice_router.router)

@@ -2,7 +2,7 @@
 import { addPlaylistSync, backToSearch, cancelDownloadTask, cancelOnlineSearch, clearDownloadTasks, clearSearchHistory, deleteDownloadTask, downloadAlbumTrack, downloadAllAlbumTracks, downloadAllArtistSongs, downloadArtistSong, downloadGroup, downloadGroupItem, filterDownloadTasks, hideSearchHistoryDelayed, loadMoreOnlineSearch, openAlbum, openArtist, previewDownloadTask, previewOnlineSong, refreshDownloadTasks, refreshPlaylistSync, removePlaylistSync, retryAllFailed, retryDownload, searchOnline, selectGroupVersion, selectSongSource, setDownloadSourceFilter, setDownloadTitleFilter, showSearchHistory, switchSearchType, syncPlaylistNow, toggleCookieHelp, useOnlySource, useSearchHistory, verifyNeteaseCookie } from './views/download.js';
 import { dismissIntranetTip, navTo, showIntranetTip, toggleMobilePlayerMore, toggleMobileSidebar } from './core/ui.js';
 import { refreshDashboard } from './views/dashboard.js';
-import { copyDiagnostics, getQRCode, logoutMiot, refreshDevices, refreshDiagnostics, refreshEvents, renameDevice, rescanDevices, stopTestPlay, testPlayDevice, toggleAllDevices, toggleDeviceSelect } from './views/devices.js';
+import { copyDiagnostics, getQRCode, logoutMiot, refreshDevices, refreshDiagnostics, refreshEvents, renameDevice, rescanDevices, stopTestPlay, testPlayDevice, toggleAllDevices, toggleDeviceSelect, refreshMultiroom, saveMultiroomGroup, resetMultiroomGroupForm, editMultiroomGroup, deleteMultiroomGroup, multiroomPlay, multiroomPause, multiroomStop, multiroomStopDevice, multiroomSetVolume, multiroomSetSeek } from './views/devices.js';
 import { nudgeLyricsOffset, showSongLyrics, toggleLyrics } from './views/lyrics.js';
 import { cancelScan, changeAlbumPageSize, changePageSize, changePreferredDevice, clearSearch, deleteAlbum, deleteArtist, deleteSong, filterSongs, goOnlineDownload, goToAlbumPage, goToSongPage, loadDuplicates, playArtistSongs, playSongFromList, renderAlbumGrid, renderArtistList, saveMetadata, scanMusic, setMusicView, setSongView, showAlbumSongs, showArtistSongs, showMetadataEditor, sortSongs, toggleFavoriteEntity, toggleMusicMore } from './views/music.js';
 import { playAlbumSongs, playAllFiltered, playPlaylistSongs, playSong, playerCycleMode, playerNext, playerPrev, playerSetVolume, playerToggle, playlistClear, playlistInsertNext, playlistPlaySong, playlistRemoveAt, seekProgress, shuffleFiltered, startSeekDrag, toggleFavoriteCurrent, toggleFavoriteRow, toggleLocalPlayback, togglePlaylist } from './views/player.js';
@@ -175,6 +175,18 @@ export const MN = {
     // ===== 第七轮第三批 C（R6-B8 多音乐根目录）=====
     addMusicRoot,
     removeMusicRoot,
+    // ===== 第七轮第三批 D（R6-B9 多房间同步）=====
+    refreshMultiroom,
+    saveMultiroomGroup,
+    resetMultiroomGroupForm,
+    editMultiroomGroup,
+    deleteMultiroomGroup,
+    multiroomPlay,
+    multiroomPause,
+    multiroomStop,
+    multiroomStopDevice,
+    multiroomSetVolume,
+    multiroomSetSeek,
 };
 MN.setDownloadSourceFilter = function (v) { setDownloadSourceFilter(v); };
 window.MN = MN;

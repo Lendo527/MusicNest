@@ -48,6 +48,8 @@ __all__ = [
     "_exec_download",
     "_enrich_playlist_metadata",
     "_download_via_kuwo",
+    "_exec_multiroom_play",
+    "_exec_multiroom_stop",
 ]
 
 
@@ -950,3 +952,39 @@ async def _download_via_kuwo(keyword: str) -> str:
     except Exception as e:
         logger.error(f"[VoiceCmd] 加入下载队列失败: {e}", exc_info=True)
         return f"下载失败: {e}"
+
+
+# ===== R6-B9: 全屋语音（可选，默认无关键词，需用户在语音指令页自行添加） =====
+
+async def _exec_multiroom_play(device_id: str, query: str, result) -> str:
+    """语音「全屋播放」：对全部已配置分组下发同步播放
+
+    该类型默认不注册关键词（`_default_commands` 不含），用户可在「语音指令」页
+    新增 type=multiroom_play 的指令；未开启多房间时只回提示、不做任何设备操作。
+    """
+    from app.multiroom import MultiRoomError, multiroom
+    if not multiroom.enabled():
+        return "多房间同步未开启"
+    try:
+        data = await multiroom.play_all_rooms()
+    except MultiRoomError as e:
+        return f"全屋播放失败: {e}"
+    started = set(data.get("started") or [])
+    if not started:
+        return "全屋播放失败：没有可用设备"
+    return f"已向 {len(started)} 台设备下发全屋播放"
+
+
+async def _exec_multiroom_stop(device_id: str, query: str, result) -> str:
+    """语音「全屋停止」：停止全部已配置分组的设备（逐设备独立）"""
+    from app.multiroom import MultiRoomError, multiroom
+    if not multiroom.enabled():
+        return "多房间同步未开启"
+    try:
+        data = await multiroom.stop_all_rooms()
+    except MultiRoomError as e:
+        return f"全屋停止失败: {e}"
+    stopped = set(data.get("stopped") or [])
+    if not stopped:
+        return "全屋停止失败：没有可用设备"
+    return f"已停止 {len(stopped)} 台设备"

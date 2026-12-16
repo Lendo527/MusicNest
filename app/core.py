@@ -554,6 +554,8 @@ from app.core_voice_exec import (
     _exec_download,
     _enrich_playlist_metadata,
     _download_via_kuwo,
+    _exec_multiroom_play,
+    _exec_multiroom_stop,
 )
 
 from app.core_playback import (
@@ -693,7 +695,8 @@ __all__ = [
     "_exec_play_style", "_exec_play_song", "_exec_next", "_exec_previous",
     "_exec_stop", "_exec_play_playlist", "_exec_play_favorite", "_exec_play_recent",
     "_exec_set_play_mode", "_exec_set_volume", "_exec_create_alarm", "_exec_download_current",
-    "_exec_download", "_enrich_playlist_metadata", "_download_via_kuwo", "_song_key",
+    "_exec_download", "_enrich_playlist_metadata", "_download_via_kuwo", "_exec_multiroom_play",
+    "_exec_multiroom_stop", "_song_key",
     "_play_with_verify", "_play_on_device", "_parse_player_info", "_detect_lan_server_host",
     "_ensure_server_host", "_init_miot_client", "_monitor_lifecycle_lock", "_start_media_watcher",
     "_start_media_watcher_locked", "_stop_media_watcher", "_stop_media_watcher_locked", "_stop_monitor",
@@ -760,4 +763,7 @@ _VOICE_EXEC_HANDLERS = {
     "create_alarm": _exec_create_alarm,
     "download_current": _exec_download_current,
     "download": _exec_download,
+    # R6-B9: 全屋语音（默认无关键词，需用户自行添加；未开启多房间时只提示不动作）
+    "multiroom_play": _exec_multiroom_play,
+    "multiroom_stop": _exec_multiroom_stop,
 }

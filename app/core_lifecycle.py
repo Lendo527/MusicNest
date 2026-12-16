@@ -216,6 +216,13 @@ async def lifespan(app: FastAPI):
 
         # token 刷新采用纯被动 401 模式（v0.0.47 起），无需启动主动刷新循环
 
+    # R6-B9: 多房间状态轮询（默认关闭；关闭时 start() 直接返回，不创建任务）
+    try:
+        from app.multiroom import multiroom
+        multiroom.start()
+    except Exception as e:
+        logger.debug(f"[MultiRoom] 启动状态轮询失败（忽略）: {e}")
+
     yield
 
     # 关闭
@@ -277,6 +284,12 @@ async def lifespan(app: FastAPI):
     _core._alarm_tasks.clear()
     # V-6: 成对停止轨道1/轨道2
     await _core._stop_monitor()
+    # R6-B9: 停止多房间状态轮询（不影响设备当前播放）
+    try:
+        from app.multiroom import multiroom
+        await multiroom.stop_task()
+    except Exception as e:
+        logger.debug(f"[MultiRoom] 停止状态轮询失败（忽略）: {e}")
     if _core.miot_client:
         await _core.miot_client.close()
     await _core.miauth.close()
@@ -355,6 +368,13 @@ async def _start_media_watcher_locked(devices: Optional[list[dict]] = None) -> N
     watcher_interval = config.get("media_watcher_interval", 0.2)
     watcher = _core.MediaWatcher(_core.miot_client, _core.monitor, watcher_interval)
     watcher.register_intercept_callback("voice", _core._on_native_playback_intercept)
+    # R6-B9: 拦截观察者（只记录该设备的多房间拦截状态，不改变拦截行为）
+    from app.multiroom import multiroom as _multiroom
+
+    async def _multiroom_intercept_observer(device_id: str, query=None) -> None:
+        _multiroom.note_intercept(device_id, query)
+
+    watcher.register_intercept_callback("multiroom", _multiroom_intercept_observer)
     await watcher.start(devices or [])
     _core.media_watcher = watcher
     logger.info(f"[MediaWatcher] 轨道2 已启动 (interval={watcher_interval}s, mode={watcher.get_status().get('native_guard_mode')})")

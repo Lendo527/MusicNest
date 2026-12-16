@@ -143,6 +143,9 @@ export async function loadConfig() {
         document.getElementById('cfgNamingPreset').value = (r.data.download || {}).naming_preset || 'artist_album_title';
         document.getElementById('cfgMediaWatcher').checked = r.data.media_watcher_enabled !== false;
         document.getElementById('cfgMediaWatcherInterval').value = r.data.media_watcher_interval ?? 1.5;
+        // R6-B9: 多房间同步（默认关闭）
+        document.getElementById('cfgMultiroomEnabled').checked = r.data.multiroom_enabled === true;
+        document.getElementById('cfgMultiroomSyncInterval').value = r.data.multiroom_sync_interval ?? 5;
         document.getElementById('cfgVoiceFeedback').checked = !!r.data.voice_feedback_enabled;
         document.getElementById('cfgNativeGuardMode').value = r.data.native_guard_mode || 'enforce';
         document.getElementById('cfgTtsDuck').checked = !!r.data.tts_duck_enabled;
@@ -187,6 +190,9 @@ export async function saveConfig() {
         online_only_voice: document.getElementById('cfgOnlineOnlyVoice').checked,
         media_watcher_enabled: document.getElementById('cfgMediaWatcher').checked,
         media_watcher_interval: parseFloat(document.getElementById('cfgMediaWatcherInterval').value) || 1.5,
+        // R6-B9: 多房间同步
+        multiroom_enabled: document.getElementById('cfgMultiroomEnabled').checked,
+        multiroom_sync_interval: parseInt(document.getElementById('cfgMultiroomSyncInterval').value) || 5,
         voice_feedback_enabled: document.getElementById('cfgVoiceFeedback').checked,
         native_guard_mode: document.getElementById('cfgNativeGuardMode').value,
         tts_duck_enabled: document.getElementById('cfgTtsDuck').checked,
@@ -288,6 +294,7 @@ export function _configFields() {
         'cfgAutoMusicApi', 'cfgPlaylistSyncInterval', 'cfgLogLines',
         'cfgNativeGuardMode', 'cfgTtsDuck', 'cfgTtsDuckVolume', 'cfgOnlineLyrics',
         'cfgWebhookEnabled', 'cfgWebhookUrl', 'cfgNeteaseEnabled',
+        'cfgMultiroomEnabled', 'cfgMultiroomSyncInterval',
         'cfgEventTtsEnabled', 'cfgEventTtsEvents', 'cfgEventTtsMinPriority',
         'cfgEventTtsQuietHours', 'cfgEventTtsTargetDevice', 'cfgEventTtsCooldown',
         'cfgEventTtsSkipPlaying',

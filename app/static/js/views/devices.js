@@ -227,6 +227,8 @@ export async function refreshDevices() {
         allCb.checked = selected > 0 && selected === r.data.length;
         allCb.indeterminate = selected > 0 && selected < r.data.length;
     }
+    // R6-B9: 设备启停变化会影响多房间分组可用设备
+    refreshMultiroom();
 }
 
 // R4-11: 设备试播 / 停止 / 重命名
@@ -305,6 +307,8 @@ export async function toggleDeviceSelect(cb) {
         if (d) d.selected = selected;
         updateDeviceEnableBanner(window._devices);
     }
+    // R6-B9: 勾选变化后刷新多房间可用设备
+    refreshMultiroom();
 }
 
 // A9: 最近事件时间线（拦截/下载/异常）
@@ -463,3 +467,238 @@ export async function copyDiagnostics() {
 export function setQrPollTimer(v) { qrPollTimer = v; }
 
 export function setQrPollData(v) { qrPollData = v; }
+
+// ===== R6-B9: 多房间同步（multiroom_enabled=false 时整卡隐藏） =====
+export let mrEditing = null;  // {id, name, devices}
+
+function _mrDeviceName(deviceId, alias) {
+    const d = (window._devices || []).find(x => x.deviceID === deviceId);
+    return (d && (d.display_name || d.name)) || alias || (String(deviceId || '').slice(0, 12) + '...');
+}
+
+function _mrGroupDevices(groups, exceptId) {
+    const used = new Set();
+    (groups || []).forEach(g => {
+        if (exceptId && g.id === exceptId) return;
+        (g.devices || []).forEach(d => used.add(d));
+    });
+    return used;
+}
+
+function _renderMultiroomDeviceChecks(groups) {
+    const box = document.getElementById('multiroomDeviceChecks');
+    if (!box) return;
+    let list = (window._devices || []).filter(d => d.selected);
+    if (!list.length) {
+        // 设备页列表尚未加载时，用状态接口返回的已启用设备兜底
+        list = ((window._multiroom || {}).devices || []).map(d => ({
+            deviceID: d.device_id,
+            display_name: d.alias || String(d.device_id || '').slice(0, 12),
+            selected: true
+        }));
+    }
+    if (!list.length) {
+        box.innerHTML = '<span class="text-warning">暂无已启用设备（请先在上方勾选设备）</span>';
+        return;
+    }
+    const used = _mrGroupDevices(groups, mrEditing && mrEditing.id);
+    const checked = new Set((mrEditing && mrEditing.devices) || []);
+    box.innerHTML = list.map(d => {
+        const did = d.deviceID;
+        const taken = used.has(did);
+        return '<label class="form-check form-check-inline mb-0">'
+            + '<input class="form-check-input mr-device-check" type="checkbox" value="' + escAttr(did) + '"'
+            + ((checked.has(did) || (!mrEditing && !taken)) ? ' checked' : '')
+            + (taken ? ' disabled' : '') + '>'
+            + '<span class="form-check-label">' + escHtml(d.display_name || d.name || did.slice(0, 12)) + '</span>'
+            + '</label>';
+    }).join('');
+}
+
+function _mrStateRow(groupId, st) {
+    const playing = !!st.is_playing;
+    const badge = playing
+        ? '<span class="badge bg-success">播放中</span>'
+        : '<span class="badge bg-secondary">' + (st.current_index !== null && st.current_index !== undefined ? '暂停' : '空闲') + '</span>';
+    const song = st.title
+        ? escHtml(st.title) + (st.artist ? ' · ' + escHtml(st.artist) : '')
+        : '<span class="text-muted">未播放</span>';
+    const dur = st.duration > 0 ? (st.position + '/' + st.duration + 's') : (st.position + 's');
+    const intercept = st.intercept_count
+        ? '<span class="text-warning">拦截 ' + st.intercept_count + ' 次'
+            + (st.last_intercept_at ? '（' + _fmtClock(st.last_intercept_at) + '）' : '') + '</span>'
+        : '';
+    return '<div class="d-flex flex-wrap align-items-center gap-2 py-1" style="border-bottom:1px solid var(--border-color);">'
+        + '<span class="text-truncate" style="min-width:90px;">' + escHtml(_mrDeviceName(st.device_id, st.alias)) + '</span>'
+        + badge
+        + '<span class="text-truncate flex-grow-1">' + song + '</span>'
+        + '<span class="text-muted">音量 ' + (st.volume ?? '-') + '</span>'
+        + '<span class="text-muted">' + dur + '</span>'
+        + intercept
+        + '<button class="btn btn-outline-secondary btn-sm" onclick="MN.multiroomStopDevice(\''
+            + escAttr(groupId) + '\',\'' + escAttr(st.device_id) + '\')" title="只停这台设备">'
+            + '<i class="bi bi-stop-fill"></i></button>'
+        + (st.last_error ? '<span class="text-danger small">' + escHtml(st.last_error) + '</span>' : '')
+        + '</div>';
+}
+
+function _renderMultiroomGroups(groups) {
+    const el = document.getElementById('multiroomGroups');
+    if (!el) return;
+    if (!groups.length) {
+        el.innerHTML = '<span class="text-muted">暂无分组（左侧勾选设备并保存即可创建）</span>';
+        return;
+    }
+    el.innerHTML = groups.map(g => {
+        const states = g.states || [];
+        const vol = (states.find(s => s.volume !== undefined && s.volume !== null) || {}).volume ?? 50;
+        return '<div class="card-dark p-2 mb-2" style="background:var(--bg-tertiary);">'
+            + '<div class="d-flex justify-content-between align-items-center flex-wrap gap-1 mb-1">'
+            + '<strong>' + escHtml(g.name) + '</strong>'
+            + '<span class="d-flex flex-wrap gap-1">'
+            + '<button class="btn btn-accent btn-sm" onclick="MN.multiroomPlay(\'' + escAttr(g.id) + '\')"><i class="bi bi-play-fill"></i> 播放</button>'
+            + '<button class="btn btn-outline-accent btn-sm" onclick="MN.multiroomPause(\'' + escAttr(g.id) + '\')"><i class="bi bi-pause-fill"></i> 暂停</button>'
+            + '<button class="btn btn-outline-secondary btn-sm" onclick="MN.multiroomStop(\'' + escAttr(g.id) + '\')"><i class="bi bi-stop-fill"></i> 停止</button>'
+            + '<button class="btn btn-outline-secondary btn-sm" onclick="MN.editMultiroomGroup(\'' + escAttr(g.id) + '\')"><i class="bi bi-pencil"></i></button>'
+            + '<button class="btn btn-outline-danger btn-sm" onclick="MN.deleteMultiroomGroup(\'' + escAttr(g.id) + '\')"><i class="bi bi-trash"></i></button>'
+            + '</span></div>'
+            + '<div class="d-flex flex-wrap gap-1 align-items-center mb-2">'
+            + '<input type="number" class="form-control form-control-dark form-control-sm" style="width:80px;" id="mrVol_' + escAttr(g.id) + '" min="0" max="100" step="1" value="' + vol + '">'
+            + '<button class="btn btn-outline-accent btn-sm" onclick="MN.multiroomSetVolume(\'' + escAttr(g.id) + '\')">同步音量</button>'
+            + '<input type="number" class="form-control form-control-dark form-control-sm" style="width:90px;" id="mrSeek_' + escAttr(g.id) + '" min="0" step="1" value="0">'
+            + '<button class="btn btn-outline-accent btn-sm" onclick="MN.multiroomSetSeek(\'' + escAttr(g.id) + '\')">同步跳转（秒）</button>'
+            + '</div>'
+            + states.map(st => _mrStateRow(g.id, st)).join('')
+            + '</div>';
+    }).join('');
+}
+
+export async function refreshMultiroom() {
+    const card = document.getElementById('multiroomCard');
+    if (!card) return;
+    let r = null;
+    try {
+        r = await api('/api/multiroom/status');
+    } catch (e) {
+        return;
+    }
+    const data = (r && r.code === 0 && r.data) ? r.data : null;
+    if (!data || !data.enabled) {
+        card.classList.add('d-none');
+        return;
+    }
+    card.classList.remove('d-none');
+    window._multiroom = data;
+    _renderMultiroomDeviceChecks(data.groups || []);
+    _renderMultiroomGroups(data.groups || []);
+}
+
+export function resetMultiroomGroupForm() {
+    mrEditing = null;
+    const idEl = document.getElementById('multiroomGroupId');
+    const nameEl = document.getElementById('multiroomGroupName');
+    if (idEl) idEl.value = '';
+    if (nameEl) nameEl.value = '';
+    const data = window._multiroom || {};
+    _renderMultiroomDeviceChecks(data.groups || []);
+}
+
+export function editMultiroomGroup(groupId) {
+    const data = window._multiroom || {};
+    const group = (data.groups || []).find(g => g.id === groupId);
+    if (!group) return;
+    mrEditing = {id: group.id, name: group.name, devices: (group.devices || []).slice()};
+    const idEl = document.getElementById('multiroomGroupId');
+    const nameEl = document.getElementById('multiroomGroupName');
+    if (idEl) idEl.value = group.id;
+    if (nameEl) nameEl.value = group.name;
+    _renderMultiroomDeviceChecks(data.groups || []);
+}
+
+export async function saveMultiroomGroup() {
+    const idEl = document.getElementById('multiroomGroupId');
+    const nameEl = document.getElementById('multiroomGroupName');
+    const name = ((nameEl && nameEl.value) || '').trim();
+    const devices = Array.from(document.querySelectorAll('.mr-device-check:checked'))
+        .map(b => b.value)
+        .filter(v => v);
+    if (!name) { showToast('请填写分组名称', 'danger'); return; }
+    if (!devices.length) { showToast('请至少勾选一台已启用设备', 'danger'); return; }
+    const payload = {name: name, devices: devices};
+    const gid = ((idEl && idEl.value) || '').trim();
+    if (gid) payload.id = gid;
+    const r = await api('/api/multiroom/groups', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+    });
+    if (r.code !== 0) {
+        showToast('保存分组失败: ' + (r.msg || '未知错误'), 'danger');
+        return;
+    }
+    showToast(gid ? '分组已更新' : '分组已创建');
+    mrEditing = null;
+    if (idEl) idEl.value = '';
+    if (nameEl) nameEl.value = '';
+    await refreshMultiroom();
+}
+
+export async function deleteMultiroomGroup(groupId) {
+    if (!confirm('删除该分组？（不会停止设备当前播放）')) return;
+    const r = await api('/api/multiroom/groups/delete', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({id: groupId})
+    });
+    if (r.code !== 0) {
+        showToast('删除分组失败: ' + (r.msg || '未知错误'), 'danger');
+        return;
+    }
+    showToast('分组已删除');
+    await refreshMultiroom();
+}
+
+async function _mrPost(path, payload, okText) {
+    const r = await api(path, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+    });
+    if (r.code !== 0) {
+        showToast('操作失败: ' + (r.msg || '未知错误'), 'danger');
+        return null;
+    }
+    if (okText) showToast(okText);
+    await refreshMultiroom();
+    return r.data;
+}
+
+export function multiroomPlay(groupId) {
+    return _mrPost('/api/multiroom/play', {group_id: groupId}, '已下发同步播放');
+}
+
+export function multiroomPause(groupId) {
+    return _mrPost('/api/multiroom/pause', {group_id: groupId}, '已下发同步暂停');
+}
+
+export function multiroomStop(groupId) {
+    return _mrPost('/api/multiroom/stop', {group_id: groupId}, '已下发同步停止');
+}
+
+export function multiroomStopDevice(groupId, deviceId) {
+    return _mrPost('/api/multiroom/stop', {group_id: groupId, device_id: deviceId}, '已停止该设备');
+}
+
+export function multiroomSetVolume(groupId) {
+    const el = document.getElementById('mrVol_' + groupId);
+    const vol = el ? parseInt(el.value) : 50;
+    if (!Number.isFinite(vol)) { showToast('请输入 0-100 的音量', 'danger'); return; }
+    return _mrPost('/api/multiroom/volume', {group_id: groupId, volume: vol}, '已同步音量');
+}
+
+export function multiroomSetSeek(groupId) {
+    const el = document.getElementById('mrSeek_' + groupId);
+    const pos = el ? parseInt(el.value) : 0;
+    if (!Number.isFinite(pos) || pos < 0) { showToast('请输入不小于 0 的秒数', 'danger'); return; }
+    return _mrPost('/api/multiroom/seek', {group_id: groupId, position: pos}, '已同步跳转');
+}

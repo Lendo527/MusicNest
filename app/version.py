@@ -7,6 +7,19 @@ app/main.py 和 build_oci.py 也从本文件读取；
 每次发版只需修改本文件的 __version__ 和下方版本历史注释。
 
 版本历史：
+  0.1.2 - 第七轮第三批 D(立项级, R6-B9 多房间同步播放, 默认关闭):
+            multiroom_enabled=false 为默认值，关闭时单设备播放状态/接口/拦截/
+              语音行为完全不变；开启后新增分组(zone)管理, 每设备独立 PlayState
+              (队列/current_index/进度原点/音量/模式/指纹/拦截状态), 与全局
+              play_state 隔离; 组内 play/pause/stop/seek/volume 逐设备下发,
+              起播统一进度原点 + 落后设备补发 seek 做 best-effort 对齐;
+              每设备独立锁, 单设备 stop 只停该设备; MediaWatcher 增加拦截观察
+              回调(只记录该设备多房间状态, 不改变拦截链路); 新增
+              /api/multiroom/status|groups|play|pause|stop|seek|volume;
+              设置页开关 + 设备页分组/同步控制(关闭时隐藏); 语音「全屋播放/
+              停止」注册为可选类型(默认无关键词, 未开启时只提示不动作); 假 MIoT
+              单测覆盖关闭无副作用/分组校验/同步/设备隔离/落后对齐/拦截记录;
+              无鉴权与公网暴露不做, 真机同步时序需按 README 手工回归;
   0.1.1 - 第七轮第三批 C(立项级, 两条可独立落地):
             R6-B8 多音乐根目录: 新增 music_paths[](保留 music_path 兼容,
               非空时 music_path 同步第一项); 旧配置加载时自动迁移并落盘;
@@ -1247,4 +1260,4 @@ app/main.py 和 build_oci.py 也从本文件读取；
 # F14: 语音指令自然语言增强 — "这是什么歌"(播报当前歌曲)、"快进30秒"/"后退10秒"(seek)、
 #   "回到开头"(重播)、"播放XX的歌"(按歌手搜索本地库播放)。
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
