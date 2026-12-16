@@ -140,9 +140,18 @@ def init_db():
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_ph_played_at ON play_history(played_at DESC)
             """)
+            # R6-B5: 收藏扩展——专辑/歌手（歌曲收藏仍在 favorite 表，保持主键语义不变）
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS favorite_entity (
+                    kind TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (kind, name)
+                )
+            """)
 
             # ==== 数据库迁移：基于 PRAGMA user_version 的递进式升级 ====
-            # 当前 schema 版本：2。未来新增列时递增并在此追加 ALTER TABLE。
+            # 当前 schema 版本：4。未来新增列时递增并在此追加 ALTER TABLE。
             current_version = conn.execute("PRAGMA user_version").fetchone()[0]
             if current_version < 1:
                 # 版本 1：初始迁移点（表结构已由上方 CREATE TABLE IF NOT EXISTS 建立）
@@ -169,6 +178,9 @@ def init_db():
                 if "duration" not in cols:
                     conn.execute("ALTER TABLE play_history ADD COLUMN duration INTEGER DEFAULT 0")
                 conn.execute("PRAGMA user_version = 3")
+            if current_version < 4:
+                # R6-B5: 专辑/歌手收藏表（表结构已由上方 CREATE TABLE IF NOT EXISTS 建立）
+                conn.execute("PRAGMA user_version = 4")
 
             conn.commit()
         finally:
@@ -294,9 +306,19 @@ def update_task_status(task_id: str, status: str, error_msg: str = "", file_path
             pass  # 线程局部连接复用，不主动关闭
     # A9: 终态变更发出事件（Webhook 可选）；emit 内部有界入队，不阻塞下载线程
     if status in ("success", "upgraded", "skipped", "error", "canceled"):
+        title = artist = ""
+        try:
+            row = conn.execute(
+                "SELECT title, artist FROM download_queue WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if row:
+                title, artist = row["title"], row["artist"]
+        except Exception:
+            pass
         try:
             from app.events import emit
             emit("download", task_id=task_id, status=status,
+                 title=title, artist=artist,
                  file_path=file_path, error=error_msg)
         except Exception:
             pass
@@ -573,6 +595,62 @@ def is_favorite(filepath: str) -> bool:
     return row is not None
 
 
+# ===== R6-B5: 专辑/歌手收藏 =====
+
+_FAVORITE_ENTITY_KINDS = ("album", "artist")
+
+
+@_async_wrap
+def toggle_favorite_entity(kind: str, name: str) -> bool:
+    """切换专辑/歌手收藏，返回切换后是否为收藏；非法类型直接抛 ValueError"""
+    if kind not in _FAVORITE_ENTITY_KINDS:
+        raise ValueError(f"不支持的收藏类型: {kind}")
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("收藏名称不能为空")
+    now = time.time()
+    with _lock:
+        conn = _get_conn()
+        row = conn.execute(
+            "SELECT 1 FROM favorite_entity WHERE kind = ? AND name = ?", (kind, name)
+        ).fetchone()
+        if row:
+            conn.execute("DELETE FROM favorite_entity WHERE kind = ? AND name = ?", (kind, name))
+            conn.commit()
+            return False
+        conn.execute(
+            "INSERT INTO favorite_entity (kind, name, created_at) VALUES (?, ?, ?)",
+            (kind, name, now),
+        )
+        conn.commit()
+        return True
+
+
+@_async_wrap
+def get_favorite_entities(kind: str = "") -> list[dict]:
+    """获取专辑/歌手收藏（最近收藏在前）；kind 为空时返回全部"""
+    conn = _get_conn()
+    if kind:
+        rows = conn.execute(
+            "SELECT kind, name, created_at FROM favorite_entity WHERE kind = ? "
+            "ORDER BY created_at DESC", (kind,)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT kind, name, created_at FROM favorite_entity ORDER BY created_at DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@_async_wrap
+def get_favorite_entity_names(kind: str) -> List[str]:
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT name FROM favorite_entity WHERE kind = ? ORDER BY created_at DESC", (kind,)
+    ).fetchall()
+    return [r["name"] for r in rows]
+
+
 @_async_wrap
 def record_play_history(filepath: str, max_rows: int = 2000,
                         device_id: str = "", source: str = "", duration: int = 0) -> None:
@@ -761,3 +839,55 @@ def set_playlist_sync_anchor(source: str, playlist_id: str,
             conn.commit()
         finally:
             pass  # 线程局部连接复用，不主动关闭
+
+
+# ===== R6-B6: 备份 / 恢复（sqlite 在线备份 API，不直接拷 WAL 文件） =====
+
+def get_schema_version() -> int:
+    """当前数据库 schema 版本（供备份 manifest 做版本兼容校验）"""
+    conn = _get_conn()
+    return int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+
+
+@_async_wrap
+def backup_db(dest_path: str) -> str:
+    """把当前库在线备份到 dest_path（兼容 WAL，备份期间不阻塞读）"""
+    with _lock:
+        src = _get_conn()
+        try:
+            src.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except Exception:
+            pass
+        dst = sqlite3.connect(str(dest_path))
+        try:
+            src.backup(dst)
+            dst.commit()
+        finally:
+            dst.close()
+    return str(dest_path)
+
+
+@_async_wrap
+def restore_db(src_path: str) -> int:
+    """用备份文件覆盖当前库（调用方必须先停写），返回恢复后的 schema 版本
+
+    恢复后立刻跑一次 init_db 完成旧版本 → 当前版本的迁移，保证版本兼容。
+    """
+    src = sqlite3.connect(str(src_path))
+    try:
+        # 备份文件必须是可用的 sqlite 库，损坏时抛 sqlite3.DatabaseError
+        check = src.execute("PRAGMA integrity_check").fetchone()
+        if not check or str(check[0]).lower() != "ok":
+            raise sqlite3.DatabaseError("备份数据库完整性校验失败")
+        with _lock:
+            conn = _get_conn()
+            src.backup(conn)
+            conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+    finally:
+        src.close()
+    return version

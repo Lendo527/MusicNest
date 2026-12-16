@@ -7,6 +7,28 @@ app/main.py 和 build_oci.py 也从本文件读取；
 每次发版只需修改本文件的 __version__ 和下方版本历史注释。
 
 版本历史：
+  0.0.98 - 第七轮第二批 B(下版功能/集成 8 项):
+             R6-B3 在线搜索分页: /api/search/online 新增 offset/has_more
+                    (单页上限 50、单源前 100 条), 前端「加载更多」;
+             R6-B4 重复歌曲视图: /api/music/duplicates 按 歌名+歌手+时长±2s
+                    聚类, 无损/体积优先给保留建议, 只读不自动删除; 音乐库新增
+                    「重复歌曲」视图;
+             R6-B5 收藏扩展: favorite_entity 表(schema v4)支持专辑/歌手收藏,
+                    专辑卡片/歌手卡片可直接收藏; 智能歌单规则引擎
+                    (app/music/smart_playlist.py) + /api/smart-playlists CRUD;
+             R6-B6 备份/恢复: /api/backup/export 导出 zip(manifest+完整配置+
+                    sqlite 在线备份), /api/backup/import 恢复前校验 zip 成员/
+                    版本兼容/schema 兼容, 停下载派发→覆盖→迁移→恢复, 覆盖前
+                    自动留 *.pre-restore-* 备份;
+             R6-B7 语音 play_album / 年代风格: 两条新 probe 接入 A6 注册表并排在
+                    play_artist 之前, 避免「播放80年代的歌」被误判成歌手;
+             R6-C2 事件面补全: alarm_trigger / volume_change / cookie_invalid /
+                    transcode_failed / tts_failed / backup_restore, download 事件
+                    补 title/artist;
+             R6-C4 事件→音箱 TTS: app/notify.py 独立 worker + 有界队列, 开关/
+                    优先级/静音时段/冷却/播放中跳过, 失败发 tts_failed 防循环;
+             R6-C5 HA 模板扩展: 闹钟/下载/音量实体与 automation, 事件 TTS 配置,
+                    docs/HA-INTEGRATION.md 更新;
   0.0.97 - 第七轮第二批 A(架构/Provider/DB 5 项):
              R6-A6 语音执行链 handler 注册表: _on_voice_message 785 行 if/elif
                     拆为正则前置表 _VOICE_REGEX_HANDLERS + 引擎指令表
@@ -1181,4 +1203,4 @@ app/main.py 和 build_oci.py 也从本文件读取；
 # F14: 语音指令自然语言增强 — "这是什么歌"(播报当前歌曲)、"快进30秒"/"后退10秒"(seek)、
 #   "回到开头"(重播)、"播放XX的歌"(按歌手搜索本地库播放)。
 
-__version__ = "0.0.97"
+__version__ = "0.0.98"

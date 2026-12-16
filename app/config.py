@@ -64,6 +64,16 @@ CONFIG_SCHEMA: dict[str, dict] = {
     "webhook_allow_loopback": {"default": False},
     # B2: 睡眠定时淡出时长（秒，0=直接停止）
     "sleep_fade_seconds": {"default": 10, "range": (0, 60)},
+    # R6-C4: 事件 → 音箱 TTS 播报（默认关闭；quiet_hours 形如 "23:00-08:00"）
+    "event_tts_enabled": {"default": False},
+    "event_tts_events": {"default": []},
+    "event_tts_min_priority": {"default": "normal", "enum": ("low", "normal", "high")},
+    "event_tts_quiet_hours": {"default": ""},
+    "event_tts_target_device": {"default": ""},
+    "event_tts_cooldown": {"default": 20, "range": (0, 3600)},
+    "event_tts_skip_when_playing": {"default": True},
+    # R6-B5: 智能歌单规则（结构化业务数据，只能走专用接口写入）
+    "smart_playlists": {"default": [], "write_blocked": True},
     # R5-A1: 启用的插件音源列表（空=自动启用插件目录下全部插件）
     "search_sources": {"default": []},
     # R4-15: 无 .lrc 时是否按 title+artist 在线取歌词
@@ -94,6 +104,9 @@ CONFIG_SCHEMA: dict[str, dict] = {
         {"type": "seek_backward", "keywords": ["后退", "倒退"], "enabled": True},
         {"type": "seek_start", "keywords": ["回到开头", "从头开始", "重新开始"], "enabled": True},
         {"type": "play_artist", "keywords": ["播放的歌"], "enabled": True},
+        # R6-B7: 正则匹配，关键词只用于前端展示/启停
+        {"type": "play_album", "keywords": ["播放专辑", "播放唱片"], "enabled": True},
+        {"type": "play_style", "keywords": ["播放80年代", "来点摇滚"], "enabled": True},
         {"type": "play_favorite", "keywords": ["播放我喜欢的", "播放收藏", "我的收藏", "我喜欢的歌"], "enabled": True},
         {"type": "play_recent", "keywords": ["播放最近播放", "最近听的歌", "播放最近添加"], "enabled": True},
     ], "write_blocked": True},

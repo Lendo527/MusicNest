@@ -145,17 +145,20 @@ def _provider_enabled(name: str) -> bool:
 
 
 @router.get("/api/search/online")
-async def api_search_online(keyword: str = "", search_type: str = "song", source: str = "all", limit: int = 20) -> dict:
+async def api_search_online(keyword: str = "", search_type: str = "song", source: str = "all",
+                            limit: int = 20, offset: int = 0) -> dict:
     """在线音乐搜索（酷我 + 网易云）
     search_type: song(歌曲), artist(歌手), album(专辑)
 
     R4-01: 走 Provider 注册中心 + 单源并发竞速 + 8s 总预算 + 5 分钟关键词缓存，
     返回 `errors` 说明每个失败音源的具体原因，不再让单源超时阻塞整体响应。
+    R6-B3: 支持 offset/limit 分页（单页上限 50，可翻到单源前 100 条），返回 has_more。
     """
     # N-17: docstring 必须在函数首行，limit 归一化放在其之后，/docs 才有接口说明
     limit = min(max(limit, 1), 50)
+    offset = max(offset, 0)
     if not keyword:
-        return {"code": 1, "msg": "缺少 keyword", "data": []}
+        return {"code": 1, "msg": "缺少 keyword", "data": [], "offset": offset, "has_more": False}
 
     # A1: 一律走 Provider 注册中心（新增音源只需注册/放插件目录）
     # R6-A5: 插件加载已收敛到注册中心入口，端点不再各自 load_all()
@@ -172,6 +175,8 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
                 "msg": "所有在线音源均已停用（请在设置页启用网易云，或使用酷我）",
                 "data": [],
                 "errors": [{"source": "", "reason": "所有在线音源均已停用", "level": "error"}],
+                "offset": offset,
+                "has_more": False,
             }
     else:
         targets = [source]
@@ -190,38 +195,41 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
             "errors": [{"source": source, "reason": f"{source} 已停用（设置页可重新启用）", "level": "error"}],
         }
     cookie = (config.get("netease", {}) or {}).get("cookie", "")
+    # R6-B3: 分页靠"多取一条再切片"，Provider 接口本身无需支持 offset
+    fetch_limit = min(offset + limit + 1, 100)
 
-    async def _run(name: str) -> tuple[str, list, str]:
+    async def _run(name: str) -> tuple[str, list, str, bool]:
         # R5-08/R5-10: 缓存键带音源配置指纹；失败结果不进缓存
-        key = (name, keyword, search_type, limit, _config_fingerprint(name))
+        key = (name, keyword, search_type, fetch_limit, _config_fingerprint(name))
         cached = _search_cache_get(key)
         if cached is not None:
-            return name, cached[0], cached[1]
+            full = cached[0]
+            return name, full[offset:offset + limit], cached[1], len(full) > offset + limit
         provider = providers.get(name)
         if provider is None:
-            return name, [], f"未知音源: {name}"
+            return name, [], f"未知音源: {name}", False
         try:
             results = await asyncio.wait_for(
                 provider.search(
-                    keyword, limit=limit, search_type=search_type,
+                    keyword, limit=fetch_limit, search_type=search_type,
                     skip_formats=True, cookie=cookie,
                 ),
                 timeout=_SEARCH_BUDGET_SEC,
             )
             data = [r.to_dict() for r in results]
             _search_cache_put(key, data)
-            return name, data, ""
+            return name, data[offset:offset + limit], "", len(data) > offset + limit
         except asyncio.TimeoutError:
             err = f"{name} 搜索超时（>{int(_SEARCH_BUDGET_SEC)}s）"
-            return name, [], err
+            return name, [], err, False
         except ProviderUnavailable as e:
             # R5-02(优化): 音源不可用 → 给出"为什么失败"，而不是"未找到"
             logger.warning(f"[Search] {name} 不可用: {e.reason}")
-            return name, [], _search_error_reason(name, e.reason)
+            return name, [], _search_error_reason(name, e.reason), False
         except Exception as e:
             err = f"{name} 搜索失败: {_sanitize_reason_detail(e)}"
             logger.warning(f"[Search] {name} 搜索异常: {e}")
-            return name, [], err
+            return name, [], err, False
 
     # R4-01: 硬预算——即使某个 Provider 内部超时实现有误，整体也在 8s 内返回已完成的源
     tasks = {asyncio.create_task(_run(n)): n for n in targets}
@@ -235,22 +243,27 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
     for task in pending:
         task.cancel()
         name = tasks[task]
-        results_lists.append((name, [], f"{name} 搜索超时（>{int(_SEARCH_BUDGET_SEC)}s）"))
+        results_lists.append((name, [], f"{name} 搜索超时（>{int(_SEARCH_BUDGET_SEC)}s）", False))
 
     all_results: list = []
     errors: list = []
+    has_more = False
     for item in results_lists:
         if isinstance(item, Exception):
             errors.append({"source": "", "reason": str(item), "level": "error"})
             continue
-        name, data, err = item
+        name, data, err, more = item
         all_results.extend(data)
+        has_more = has_more or more
         if err:
             errors.append({"source": name, "reason": err or _search_error_reason(name), "level": "error"})
-        elif not data:
+        elif not data and not more:
             errors.append({"source": name, "reason": f"{name} 未找到匹配结果", "level": "info"})
 
-    return {"code": 0, "data": all_results, "errors": errors}
+    return {
+        "code": 0, "data": all_results, "errors": errors,
+        "limit": limit, "offset": offset, "has_more": has_more,
+    }
 
 
 @router.get("/api/search/providers")

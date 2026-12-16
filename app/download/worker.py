@@ -101,6 +101,17 @@ async def _record_sync_if_needed(task_id: str) -> None:
 
 RUNNING = False
 
+# R6-B6: 备份恢复期间暂停派发新任务（已运行的任务自然结束），避免恢复过程中 DB 被写入
+PAUSED = False
+
+
+def set_paused(value: bool) -> None:
+    """R6-B6: 暂停/恢复下载派发（备份恢复用；不中断已在下载的任务）"""
+    global PAUSED
+    PAUSED = bool(value)
+    logger.info("[Download] Worker %s", "已暂停" if PAUSED else "已恢复")
+
+
 # 并发下载上限（semaphore 真正限流，DB 查询 limit 放大以避免饿死后排任务）
 MAX_CONCURRENT = 2
 
@@ -913,6 +924,10 @@ async def download_worker(poll_interval: float = 5.0):
 
     while RUNNING:
         try:
+            # R6-B6: 备份恢复期间不派发新任务
+            if PAUSED:
+                await asyncio.sleep(poll_interval)
+                continue
             # N-13: 每轮重读并发配置，设置页修改后无需重启容器即可生效
             try:
                 _fresh = int(config.get("download", {}).get("max_concurrent", _max_concurrent) or _max_concurrent)

@@ -2,15 +2,21 @@
 
 from fastapi import APIRouter
 from fastapi import HTTPException, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pathlib import Path
 import asyncio
+import base64
 import copy
 import httpx
+import io
 import json
 import os
+import re
 import time
 import yaml
+import zipfile
+
+from starlette.background import BackgroundTask
 
 import app.core as core
 from app.config import (
@@ -249,6 +255,257 @@ async def api_config_import(body: dict) -> dict:
     # Q-8: 导入配置同样触发热更新（扫描/语音/监控/日志/轮询间隔）
     await _apply_config_side_effects(updates, old_music_path)
     return {"code": 0, "msg": "配置已导入", "data": _redact_config(config.get_all())}
+
+
+# ===== R6-B6: 备份 / 恢复（配置 + DB + 歌单） =====
+
+_BACKUP_FORMAT = "musicnest-backup"
+_BACKUP_FORMAT_VERSION = 1
+_BACKUP_MAX_BYTES = 200 * 1024 * 1024
+_BACKUP_MEMBERS = {"manifest.json", "config.yaml", "musicnest.db"}
+
+
+def _version_parts(text: str) -> list[int]:
+    nums = [int(x) for x in re.findall(r"\d+", str(text or ""))][:3]
+    return nums + [0] * (3 - len(nums))
+
+
+def _backup_compatible(manifest: dict, schema_version: int) -> tuple[str, list[str]]:
+    """版本兼容校验，返回 (错误, 警告)
+
+    规则：格式版本必须一致；备份的主版本不能高于当前主版本；
+    备份的 DB schema 不能高于当前 schema（旧库允许，恢复后自动迁移）。
+    """
+    warnings: list[str] = []
+    try:
+        fmt = int(manifest.get("format_version") or 0)
+    except (TypeError, ValueError):
+        return "备份 manifest.format_version 非法", warnings
+    if fmt != _BACKUP_FORMAT_VERSION:
+        return f"备份格式版本不支持: {fmt}（当前 {_BACKUP_FORMAT_VERSION}）", warnings
+    backup_ver = _version_parts(str(manifest.get("app_version") or "0.0.0"))
+    current_ver = _version_parts(__version__)
+    if backup_ver[0] > current_ver[0]:
+        return (f"备份来自更高主版本 {manifest.get('app_version')}"
+                f"（当前 {__version__}），拒绝恢复"), warnings
+    if backup_ver[:2] > current_ver[:2]:
+        warnings.append(
+            f"备份版本 {manifest.get('app_version')} 高于当前 {__version__}，"
+            f"未知配置项会被忽略"
+        )
+    try:
+        backup_schema = int(manifest.get("schema_version") or 0)
+    except (TypeError, ValueError):
+        return "备份 manifest.schema_version 非法", warnings
+    if backup_schema > schema_version:
+        return (f"备份数据库版本 v{backup_schema} 高于当前 v{schema_version}，拒绝恢复"), warnings
+    return "", warnings
+
+
+def _backup_manifest(schema_version: int, counts: dict) -> dict:
+    return {
+        "format": _BACKUP_FORMAT,
+        "format_version": _BACKUP_FORMAT_VERSION,
+        "app_version": __version__,
+        "schema_version": int(schema_version),
+        "created_at": time.time(),
+        "counts": counts,
+    }
+
+
+@router.get("/api/backup/export")
+async def api_backup_export() -> Response:
+    """R6-B6: 导出备份 zip（manifest + 完整配置 + sqlite 在线备份）
+
+    备份包含小米凭据与网易云 Cookie，请只保存在自己的 NAS/内网。
+    """
+    from app.download.tracker import backup_db, get_schema_version
+
+    schema_version = await asyncio.to_thread(get_schema_version)
+    counts = {
+        "alarms": len(config.get("alarms", []) or []),
+        "playlists": len(config.get("playlists", []) or []),
+        "smart_playlists": len(config.get("smart_playlists", []) or []),
+        "playlist_sync": len(config.get("playlist_sync", []) or []),
+    }
+    import tempfile
+    fd, zip_path = tempfile.mkstemp(prefix="musicnest-backup-", suffix=".zip")
+    os.close(fd)
+    db_tmp = f"{zip_path}.db"
+    try:
+        await backup_db(db_tmp)
+        manifest = _backup_manifest(schema_version, counts)
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            zf.writestr(
+                "config.yaml",
+                yaml.safe_dump(config.get_all(), allow_unicode=True, default_flow_style=False),
+            )
+            zf.write(db_tmp, "musicnest.db")
+    finally:
+        if os.path.exists(db_tmp):
+            try:
+                os.remove(db_tmp)
+            except OSError:
+                pass
+    filename = f"musicnest-backup-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+    logger.info(f"[Backup] 导出备份: {filename} schema=v{schema_version} {counts}")
+    return FileResponse(
+        zip_path,
+        media_type="application/zip",
+        filename=filename,
+        background=BackgroundTask(lambda: os.path.exists(zip_path) and os.remove(zip_path)),
+    )
+
+
+@router.post("/api/backup/import")
+async def api_backup_import(body: dict) -> dict:
+    """R6-B6: 从备份 zip 恢复（恢复前校验 → 停写 → 覆盖前自动备份 → 迁移）
+
+    body: {"data": "<base64 zip>"}；返回恢复摘要与告警。
+    """
+    from app.download.tracker import DB_PATH, get_schema_version, init_db, restore_db
+
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    raw_data = str(body.get("data", "") or "")
+    if not raw_data.strip():
+        raise HTTPException(status_code=400, detail="缺少备份数据（data 为 base64 zip）")
+    if len(raw_data) > _BACKUP_MAX_BYTES * 2:
+        return {"code": 1, "msg": "备份文件过大（上限 200MB）"}
+    try:
+        raw = base64.b64decode(raw_data, validate=True)
+    except Exception:
+        return {"code": 1, "msg": "备份数据不是合法的 base64"}
+    if len(raw) > _BACKUP_MAX_BYTES:
+        return {"code": 1, "msg": "备份文件过大（上限 200MB）"}
+
+    schema_version = await asyncio.to_thread(get_schema_version)
+    warnings: list[str] = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            names = set(zf.namelist())
+            extra = names - _BACKUP_MEMBERS
+            if extra:
+                return {"code": 1, "msg": f"备份包含非法文件: {', '.join(sorted(extra))[:120]}"}
+            if "manifest.json" not in names:
+                return {"code": 1, "msg": "备份缺少 manifest.json，拒绝恢复"}
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            if manifest.get("format") != _BACKUP_FORMAT:
+                return {"code": 1, "msg": "不是 MusicNest 备份文件"}
+            err, warnings = _backup_compatible(manifest, schema_version)
+            if err:
+                return {"code": 1, "msg": err}
+            updates: dict = {}
+            if "config.yaml" in names:
+                loaded = yaml.safe_load(zf.read("config.yaml").decode("utf-8")) or {}
+                if not isinstance(loaded, dict):
+                    return {"code": 1, "msg": "备份中的配置不是 YAML 对象"}
+                for key, value in loaded.items():
+                    if key not in DEFAULT_CONFIG:
+                        continue
+                    if key in _CONFIG_IGNORED_KEYS or key.endswith("_set"):
+                        continue
+                    default_val = DEFAULT_CONFIG[key]
+                    # 版本兼容：旧/新版本多出来的子键丢弃，只保留当前 schema 认识的
+                    if isinstance(default_val, dict) and isinstance(value, dict):
+                        unknown_sub = sorted(set(value) - set(default_val))
+                        if unknown_sub:
+                            value = {k: v for k, v in value.items() if k in default_val}
+                            warnings.append(
+                                f"配置项 {key} 中不认识的子键已忽略: {', '.join(unknown_sub)}"
+                            )
+                    updates[key] = value
+                try:
+                    _validate_config_updates(updates)
+                except HTTPException as e:
+                    return {"code": 1, "msg": f"备份配置校验失败: {e.detail}"}
+                if "music_path" in updates:
+                    try:
+                        updates["music_path"] = _validate_music_path(updates["music_path"])
+                    except HTTPException:
+                        updates.pop("music_path", None)
+                        warnings.append("备份中的 music_path 在本机不可用，已保留当前设置")
+            db_bytes = zf.read("musicnest.db") if "musicnest.db" in names else b""
+    except zipfile.BadZipFile:
+        return {"code": 1, "msg": "备份文件已损坏（不是合法 zip）"}
+    except Exception as e:
+        return {"code": 1, "msg": f"备份解析失败: {str(e)[:120]}"}
+
+    # 覆盖前自动备份（配置 + 当前 DB），出问题可人工回滚
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    db_path = Path(DB_PATH)
+    pre_db = db_path.with_name(f"{db_path.name}.pre-restore-{stamp}.db")
+    pre_cfg = Path(config._config_path).with_name(f"config.yaml.pre-restore-{stamp}")
+    pre_paths: list[str] = []
+    try:
+        from app.download.tracker import backup_db
+        await backup_db(str(pre_db))
+        pre_paths.append(str(pre_db))
+    except Exception as e:
+        warnings.append(f"恢复前数据库备份失败: {str(e)[:80]}")
+    try:
+        pre_cfg.write_text(
+            yaml.safe_dump(config.get_all(), allow_unicode=True, default_flow_style=False),
+            encoding="utf-8",
+        )
+        pre_paths.append(str(pre_cfg))
+    except Exception as e:
+        warnings.append(f"恢复前配置备份失败: {str(e)[:80]}")
+
+    # 停写：暂停下载派发，等正在处理的任务收尾后覆盖 DB
+    from app.download.worker import set_paused
+    set_paused(True)
+    restored_db = False
+    restored_schema = schema_version
+    try:
+        await asyncio.sleep(0.5)
+        if db_bytes:
+            tmp_db = str(db_path.with_name(f"{db_path.name}.restore-{stamp}.tmp"))
+            try:
+                Path(tmp_db).write_bytes(db_bytes)
+                restored_schema = await restore_db(tmp_db)
+                # 旧版本备份 → 立刻跑迁移到当前 schema
+                await init_db()
+                restored_db = True
+            finally:
+                try:
+                    os.remove(tmp_db)
+                except OSError:
+                    pass
+        if updates:
+            old_music_path = config.get("music_path", "/music")
+            config.update(_merge_config_updates(config.get_all(), updates))
+            await _apply_config_side_effects(updates, old_music_path)
+    except Exception as e:
+        logger.error(f"[Backup] 恢复失败: {e}", exc_info=True)
+        return {"code": 1, "msg": f"恢复失败: {str(e)[:120]}", "data": {"pre_restore_files": pre_paths}}
+    finally:
+        set_paused(False)
+
+    try:
+        from app.events import emit
+        emit("backup_restore", db_restored=restored_db,
+             config_keys=len(updates), schema_version=restored_schema)
+    except Exception:
+        pass
+    logger.info(
+        f"[Backup] 恢复完成: db={restored_db} schema=v{restored_schema} "
+        f"config_keys={len(updates)} pre={pre_paths}"
+    )
+    return {
+        "code": 0,
+        "msg": "备份已恢复",
+        "data": {
+            "db_restored": restored_db,
+            "config_keys": len(updates),
+            "schema_version": restored_schema,
+            "backup_app_version": manifest.get("app_version", ""),
+            "pre_restore_files": pre_paths,
+            "warnings": warnings,
+            "restart_recommended": True,
+        },
+    }
 
 
 @router.get("/api/logs")
@@ -734,4 +991,10 @@ async def api_netease_verify_cookie(body: dict) -> dict:
     valid = await netease_verify_cookie(cookie)
     if valid:
         return {"code": 0, "msg": "Cookie 有效", "data": {"valid": True}}
+    # R6-C2: Cookie 失效事件（HA/通知可据此提醒重新登录）
+    try:
+        from app.events import emit
+        emit("cookie_invalid", source="netease", reason="验证未通过")
+    except Exception:
+        pass
     return {"code": 1, "msg": "Cookie 无效，请重新获取", "data": {"valid": False}}

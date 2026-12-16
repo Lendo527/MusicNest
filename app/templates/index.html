@@ -1220,6 +1220,8 @@
                     <button class="btn btn-outline-accent" data-view="history" onclick="MN.setMusicView('history')">最近播放</button>
                     <button class="btn btn-outline-accent" data-view="recent" onclick="MN.setMusicView('recent')">最近添加</button>
                     <button class="btn btn-outline-accent" data-view="suspects" onclick="MN.setMusicView('suspects')">待整理</button>
+                    <!-- R6-B4: 重复歌曲检测（只建议不自动删） -->
+                    <button class="btn btn-outline-accent" data-view="duplicates" onclick="MN.setMusicView('duplicates')">重复歌曲</button>
                 </div>
             </div>
             <!-- R3-14: 窄屏第二行横向滚动筛选 pill -->
@@ -1232,6 +1234,7 @@
                 <button class="btn btn-outline-accent btn-sm" data-musicview="history" onclick="MN.setMusicView('history')">最近播放</button>
                 <button class="btn btn-outline-accent btn-sm" data-musicview="recent" onclick="MN.setMusicView('recent')">最近添加</button>
                 <button class="btn btn-outline-accent btn-sm" data-musicview="suspects" onclick="MN.setMusicView('suspects')">待整理</button>
+                <button class="btn btn-outline-accent btn-sm" data-musicview="duplicates" onclick="MN.setMusicView('duplicates')">重复</button>
             </div>
             <!-- R3-16: 窄屏「更多」里的批量播放 -->
             <div class="d-md-none w-100 d-none mt-2" id="musicMorePanel">
@@ -1337,6 +1340,18 @@
             </div>
         </div>
         </div>
+        <!-- R6-B4: 重复歌曲分组视图（只建议保留项，不自动删除） -->
+        <div id="duplicatesContainer" class="d-none">
+        <div class="card-dark">
+            <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <span>重复歌曲 <span class="text-info small" id="dupCount"></span></span>
+                <span class="small text-muted">按 歌名+歌手+时长 分组，仅建议保留项，不会自动删除任何文件</span>
+            </div>
+            <div class="card-body" id="duplicatesBody" style="max-height:calc(100vh - 200px);overflow-y:auto;">
+                <div class="text-muted small">加载中...</div>
+            </div>
+        </div>
+        </div>
     </section>
 
     <!-- ===== 歌单管理 ===== -->
@@ -1365,6 +1380,86 @@
         </div>
         <!-- 歌单列表 -->
         <div id="playlistCards"></div>
+        <!-- R6-B5: 智能歌单（规则实时计算，不落盘歌曲列表） -->
+        <div class="card-dark mt-3" style="max-width:760px;">
+            <div class="card-header d-flex justify-content-between align-items-center">
+                <span>智能歌单 <small class="text-muted" style="font-size:11px;">按规则实时选歌</small></span>
+                <button class="btn btn-accent btn-sm" onclick="MN.showSmartPlaylistEditor()">
+                    <i class="bi bi-plus-lg"></i> 新建规则
+                </button>
+            </div>
+            <div class="card-body">
+                <div id="smartPlaylistList" class="small text-muted">加载中...</div>
+                <div id="smartPlaylistEditor" class="mt-3 d-none" style="border-top:1px solid var(--border-color);padding-top:10px;">
+                    <input type="hidden" id="smartPlaylistId">
+                    <div class="row g-2 mb-2">
+                        <div class="col-md-6">
+                            <label class="form-label">名称</label>
+                            <input type="text" class="form-control form-control-dark form-control-sm" id="smartPlaylistName" maxlength="40" placeholder="例如：最近添加的 FLAC">
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label">排序</label>
+                            <select class="form-select form-select-sm form-select-dark" id="smartPlaylistOrder">
+                                <option value="added_desc">最近入库</option>
+                                <option value="title">歌名</option>
+                                <option value="artist">歌手</option>
+                                <option value="random">随机</option>
+                            </select>
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label">最多 (1-500)</label>
+                            <input type="number" class="form-control form-control-dark form-control-sm" id="smartPlaylistLimit" min="1" max="500" value="100">
+                        </div>
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-md-6">
+                            <label class="form-label">歌手包含（逗号分隔）</label>
+                            <input type="text" class="form-control form-control-dark form-control-sm" id="smartPlaylistArtists" placeholder="周杰伦, 陈奕迅">
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label">专辑包含（逗号分隔）</label>
+                            <input type="text" class="form-control form-control-dark form-control-sm" id="smartPlaylistAlbums" placeholder="叶惠美">
+                        </div>
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-md-3">
+                            <label class="form-label">格式</label>
+                            <input type="text" class="form-control form-control-dark form-control-sm" id="smartPlaylistFormats" placeholder="flac,mp3">
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label">时长下限(秒)</label>
+                            <input type="number" class="form-control form-control-dark form-control-sm" id="smartPlaylistMinDur" min="0" max="86400" value="0">
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label">最近 N 天入库</label>
+                            <input type="number" class="form-control form-control-dark form-control-sm" id="smartPlaylistAddedDays" min="0" max="3650" value="0">
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label">最近 N 天听过</label>
+                            <input type="number" class="form-control form-control-dark form-control-sm" id="smartPlaylistPlayedDays" min="0" max="3650" value="0">
+                        </div>
+                    </div>
+                    <div class="d-flex flex-wrap gap-3 mb-2">
+                        <div class="form-check form-switch mb-0">
+                            <input class="form-check-input" type="checkbox" id="smartPlaylistFavoriteOnly">
+                            <label class="form-check-label small" for="smartPlaylistFavoriteOnly">只看歌曲收藏</label>
+                        </div>
+                        <div class="form-check form-switch mb-0">
+                            <input class="form-check-input" type="checkbox" id="smartPlaylistFavAlbums">
+                            <label class="form-check-label small" for="smartPlaylistFavAlbums">只看收藏专辑</label>
+                        </div>
+                        <div class="form-check form-switch mb-0">
+                            <input class="form-check-input" type="checkbox" id="smartPlaylistFavArtists">
+                            <label class="form-check-label small" for="smartPlaylistFavArtists">只看收藏歌手</label>
+                        </div>
+                    </div>
+                    <button class="btn btn-accent btn-sm" onclick="MN.saveSmartPlaylist()">
+                        <i class="bi bi-check-lg"></i> 保存规则
+                    </button>
+                    <button class="btn btn-sm btn-outline-secondary ms-2" onclick="MN.hideSmartPlaylistEditor()">取消</button>
+                </div>
+            </div>
+        </div>
     </section>
 
     <!-- ===== 语音指令 ===== -->
@@ -1633,6 +1728,14 @@
                         <i class="bi bi-upload"></i> 导入配置
                         <input type="file" accept=".yaml,.yml" style="display:none;" onchange="MN.importConfig(this)">
                     </label>
+                    <!-- R6-B6: 全量备份（配置 + DB + 歌单） -->
+                    <button class="btn btn-outline-accent btn-sm" onclick="MN.exportBackup()">
+                        <i class="bi bi-archive"></i> 导出备份(zip)
+                    </button>
+                    <label class="btn btn-outline-warning btn-sm mb-0">
+                        <i class="bi bi-arrow-counterclockwise"></i> 恢复备份
+                        <input type="file" accept=".zip" style="display:none;" onchange="MN.importBackup(this)">
+                    </label>
                     <button class="btn btn-outline-accent btn-sm" onclick="MN.showLogs()">
                         <i class="bi bi-file-text"></i> 查看日志
                     </button>
@@ -1645,6 +1748,56 @@
                     <span class="small text-muted align-self-center" id="opsStatusText"></span>
                 </div>
                 <pre class="mt-2 d-none" id="logViewer" style="max-height:320px;overflow:auto;background:var(--bg-tertiary);padding:8px;border-radius:4px;font-size:11px;"></pre>
+            </div>
+        </details>
+
+        <!-- R6-C4: 事件 → 音箱 TTS 播报（默认关闭） -->
+        <details class="settings-group">
+            <summary><i class="bi bi-volume-up"></i> 事件播报（音箱 TTS）</summary>
+            <div class="settings-body">
+                <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfgEventTtsEnabled" onchange="MN.onConfigFieldChanged()">
+                    <label class="form-check-label" for="cfgEventTtsEnabled">
+                        事件发生时让音箱播报<span class="settings-eff now">即时生效</span>
+                        <br><small class="text-muted">默认关闭；播报会打断正在播放的音乐，只有高优先级事件才会穿透静音时段/播放中</small>
+                    </label>
+                </div>
+                <div class="row g-2 mb-2">
+                    <div class="col-md-4">
+                        <label class="form-label">最低优先级</label>
+                        <select class="form-select form-select-sm form-select-dark" id="cfgEventTtsMinPriority" onchange="MN.onConfigFieldChanged()">
+                            <option value="low">低（下载完成等）</option>
+                            <option value="normal">普通（推荐）</option>
+                            <option value="high">仅高（设备离线）</option>
+                        </select>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label">静音时段</label>
+                        <input type="text" class="form-control form-control-dark form-control-sm" id="cfgEventTtsQuietHours"
+                               placeholder="23:00-08:00（留空=不静音）" oninput="MN.onConfigFieldChanged()">
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label">冷却（秒，0=不限）</label>
+                        <input type="number" class="form-control form-control-dark form-control-sm" id="cfgEventTtsCooldown"
+                               min="0" max="3600" value="20" oninput="MN.onConfigFieldChanged()">
+                    </div>
+                </div>
+                <div class="row g-2 mb-2">
+                    <div class="col-md-6">
+                        <label class="form-label">事件白名单（逗号分隔，留空=全部）</label>
+                        <input type="text" class="form-control form-control-dark form-control-sm" id="cfgEventTtsEvents"
+                               placeholder="download, device_offline" oninput="MN.onConfigFieldChanged()">
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">指定播报设备 ID（留空=当前播放/首个勾选设备）</label>
+                        <input type="text" class="form-control form-control-dark form-control-sm" id="cfgEventTtsTargetDevice"
+                               oninput="MN.onConfigFieldChanged()">
+                    </div>
+                </div>
+                <div class="form-check form-switch mb-0">
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfgEventTtsSkipPlaying" checked onchange="MN.onConfigFieldChanged()">
+                    <label class="form-check-label" for="cfgEventTtsSkipPlaying">正在播放音乐时跳过普通播报</label>
+                </div>
             </div>
         </details>
 
@@ -1831,6 +1984,13 @@
                     </thead>
                     <tbody id="onlineSearchTableBody"></tbody>
                 </table>
+            </div>
+            <!-- R6-B3: 分页加载更多（按音源翻页，单页上限 50） -->
+            <div class="card-footer text-center d-none" id="onlineSearchMoreWrap">
+                <button class="btn btn-sm btn-outline-accent" id="onlineSearchMoreBtn" onclick="MN.loadMoreOnlineSearch()">
+                    <i class="bi bi-arrow-down-circle"></i> 加载更多
+                </button>
+                <span class="small text-muted ms-2" id="onlineSearchMoreHint"></span>
             </div>
         </div>
         <!-- 歌手详情 -->

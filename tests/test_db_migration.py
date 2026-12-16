@@ -1,9 +1,9 @@
-"""R6-A13: SQLite 迁移（user_version 0→3）与设备/来源/时长读写护栏（v0.0.97）
+"""R6-A13: SQLite 迁移（user_version 0→4）与设备/来源/时长读写护栏（v0.0.97）
 
 覆盖：
-  * 全新库初始化到 v3；
-  * v1 旧库（无下载进度、无历史设备列）升级到 v3，旧数据保留、缺失列补齐；
-  * v2 旧库（有下载进度、无历史设备列）升级到 v3，进度值保留；
+  * 全新库初始化到 v4（R6-B5 新增 favorite_entity）；
+  * v1 旧库（无下载进度、无历史设备列）升级到 v4，旧数据保留、缺失列补齐；
+  * v2 旧库（有下载进度、无历史设备列）升级到 v4，进度值保留；
   * 二次迁移幂等（版本不回退、行数不变）；
   * 播放历史 device/source/duration 与下载进度真实可读写。
 
@@ -103,20 +103,20 @@ def _user_version(db) -> int:
         conn.close()
 
 
-def test_fresh_db_initializes_to_v3(temp_db):
+def test_fresh_db_initializes_to_v4(temp_db):
     tracker.init_db.__wrapped__()
-    assert _user_version(temp_db) == 3
+    assert _user_version(temp_db) == 4
     assert {"downloaded_bytes", "total_bytes"} <= _columns(temp_db, "download_queue")
     assert {"device_id", "source", "duration"} <= _columns(temp_db, "play_history")
-    for table in ("sync_history", "playlist_sync_anchor", "favorite"):
+    for table in ("sync_history", "playlist_sync_anchor", "favorite", "favorite_entity"):
         assert _columns(temp_db, table), f"{table} 未创建"
 
 
-def test_v1_db_upgrades_to_v3_and_keeps_rows(temp_db):
+def test_v1_db_upgrades_to_v4_and_keeps_rows(temp_db):
     _create_legacy_db(temp_db, version=1, with_progress=False)
     tracker.init_db.__wrapped__()
 
-    assert _user_version(temp_db) == 3
+    assert _user_version(temp_db) == 4
     assert {"downloaded_bytes", "total_bytes"} <= _columns(temp_db, "download_queue")
     assert {"device_id", "source", "duration"} <= _columns(temp_db, "play_history")
 
@@ -131,11 +131,11 @@ def test_v1_db_upgrades_to_v3_and_keeps_rows(temp_db):
     assert entries[0]["duration"] == 0
 
 
-def test_v2_db_upgrades_to_v3_and_keeps_progress(temp_db):
+def test_v2_db_upgrades_to_v4_and_keeps_progress(temp_db):
     _create_legacy_db(temp_db, version=2, with_progress=True)
     tracker.init_db.__wrapped__()
 
-    assert _user_version(temp_db) == 3
+    assert _user_version(temp_db) == 4
     task = tracker.get_task_by_id.__wrapped__("old_task")
     assert task.downloaded_bytes == 1234 and task.total_bytes == 5678
     assert {"device_id", "source", "duration"} <= _columns(temp_db, "play_history")
@@ -146,7 +146,7 @@ def test_migration_is_idempotent(temp_db):
     tracker.init_db.__wrapped__()
     tracker.init_db.__wrapped__()
 
-    assert _user_version(temp_db) == 3
+    assert _user_version(temp_db) == 4
     conn = sqlite3.connect(str(temp_db))
     try:
         assert conn.execute("SELECT COUNT(*) FROM download_queue").fetchone()[0] == 1

@@ -179,12 +179,16 @@ def test_route_table_snapshot():
 
     paths = fastapi_app.openapi().get("paths", {})
     ops = {(m.upper(), p) for p, item in paths.items() for m in item}
-    assert len(ops) == 120, f"路由数量变化（当前 {len(ops)}），请同步更新契约测试"
+    assert len(ops) == 129, f"路由数量变化（当前 {len(ops)}），请同步更新契约测试"
     required = {
         ("GET", "/api/player/state"), ("POST", "/api/player/local-state"),
         ("GET", "/api/events/stream"), ("GET", "/api/search/providers"),
         ("GET", "/api/search/plugins"), ("GET", "/api/sources/health"),
         ("POST", "/api/alarm"), ("GET", "/api/music/preview"), ("GET", "/sw.js"),
+        # R6-B3/B4/B5/B6: 第二批 B 新增端点
+        ("GET", "/api/music/duplicates"), ("GET", "/api/smart-playlists"),
+        ("GET", "/api/music/favorites/entities"), ("GET", "/api/backup/export"),
+        ("POST", "/api/backup/import"),
     }
     assert required <= ops
 

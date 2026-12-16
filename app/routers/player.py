@@ -188,6 +188,13 @@ async def api_device_control(body: dict) -> dict:
         elif action == "volume":
             vol = body.get("value", 50)
             ok = await client.set_volume(device_id, int(vol))
+            if ok:
+                # R6-C2: 音量变化事件
+                try:
+                    from app.events import emit
+                    emit("volume_change", device_id=device_id, volume=int(vol), source="device_api")
+                except Exception:
+                    pass
         elif action == "status":
             status = await client.get_player_status(device_id)
             return {"code": 0, "data": status}
@@ -972,6 +979,12 @@ async def api_player_volume(body: dict) -> dict:
         if ok:
             async with _play_lock:
                 play_state.volume = volume
+            # R6-C2: 音量变化事件
+            try:
+                from app.events import emit
+                emit("volume_change", device_id=device_id, volume=volume, source="api")
+            except Exception:
+                pass
         return {"code": 0, "data": {"success": ok, "volume": volume}}
     except Exception as e:
         logger.error(f"[API] /api/player/volume 设置音量失败: {e}", exc_info=True)

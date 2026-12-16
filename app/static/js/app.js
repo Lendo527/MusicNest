@@ -33,7 +33,7 @@ document.querySelectorAll('.sidebar .nav-link').forEach(link => {
         if (page === 'dashboard') refreshDashboard();
         if (page === 'devices') { checkAuthStatus(); refreshDiagnostics(); }
         if (page === 'music') refreshMusicStats();
-        if (page === 'playlist') loadPlaylists();
+        if (page === 'playlist') { loadPlaylists(); loadSmartPlaylists(); }
         if (page === 'online-download') { /* on-demand */ }
         // R3-15 / R3-20: 在线下载与下载管理需要曲库索引（已在库标记、试听）
         if ((page === 'online-download' || page === 'download-manager') && !songsCache.length) {
@@ -1058,6 +1058,8 @@ async function loadSongList() {
         const fr = await api('/api/music/favorites/ids');
         favoritePaths = new Set((fr.data && fr.data.paths) || []);
     } catch (e) { /* 静默 */ }
+    // R6-B5: 专辑/歌手收藏（专辑卡片/歌手卡片的爱心状态）
+    loadFavoriteEntities();
     songsCache.forEach(s => {
         if (typeof s.favorite !== 'boolean') s.favorite = favoritePaths.has(s.filepath);
     });
@@ -1098,6 +1100,14 @@ async function setMusicView(view) {
         await loadSongList();
         return;
     }
+    if (view === 'duplicates') {
+        // R6-B4: 重复歌曲单独渲染分组视图（只建议不删除）
+        setSongView('list');
+        document.getElementById('songTableContainer').classList.add('d-none');
+        document.getElementById('duplicatesContainer').classList.remove('d-none');
+        await loadDuplicates();
+        return;
+    }
     setSongView('list');
     const urls = {
         favorites: '/api/music/favorites',
@@ -1129,6 +1139,96 @@ async function setMusicView(view) {
     sortOrder = 'asc';
     filterSongs(document.getElementById('searchKeyword').value);
 }
+
+// ===== R6-B4: 重复歌曲检测（按 歌名+歌手+时长 分组，只建议保留项） =====
+function _fmtSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
+    return n + ' B';
+}
+
+async function loadDuplicates() {
+    const body = document.getElementById('duplicatesBody');
+    if (body) body.innerHTML = '<div class="text-muted small">加载中...</div>';
+    const r = await api('/api/music/duplicates?limit=200');
+    if (r.code !== 0) {
+        if (body) body.innerHTML = '<div class="text-danger small">' + escHtml(r.msg || '加载失败') + '</div>';
+        return;
+    }
+    renderDuplicates(r.data || {});
+}
+
+function renderDuplicates(data) {
+    const body = document.getElementById('duplicatesBody');
+    const countEl = document.getElementById('dupCount');
+    if (!body) return;
+    const groups = data.groups || [];
+    if (countEl) {
+        countEl.textContent = groups.length
+            ? `共 ${data.group_count || groups.length} 组，可清理 ${data.duplicate_songs || 0} 首`
+            : '';
+    }
+    if (!groups.length) {
+        body.innerHTML = '<div class="text-muted text-center py-4">没有发现重复歌曲（按歌名+歌手+时长±2秒分组）</div>';
+        return;
+    }
+    body.innerHTML = '<div class="small text-warning mb-2"><i class="bi bi-info-circle"></i> 仅给出保留建议，不会自动删除；删除按钮只删单个文件，请确认后再操作。</div>' +
+        groups.map((g, gi) => `
+        <div class="card-dark mb-2" style="border:1px solid var(--border-color);">
+            <div class="px-3 py-2 d-flex justify-content-between align-items-center flex-wrap gap-2" style="background:var(--bg-tertiary);border-radius:6px 6px 0 0;">
+                <span style="font-size:14px;color:#fff;">${escHtml(g.title || '未知标题')} <span class="text-muted">· ${escHtml(g.artist || '未知歌手')} · ${formatDuration(g.duration)}</span></span>
+                <span class="badge bg-warning text-dark">${g.count} 个版本</span>
+            </div>
+            <div class="px-3 py-2">
+                ${(g.items || []).map(it => `
+                <div class="d-flex align-items-center gap-2 py-1 flex-wrap" style="border-bottom:1px dashed var(--border-color);">
+                    <span class="badge ${it.suggest_keep ? 'bg-success' : 'bg-secondary'}">${it.suggest_keep ? '建议保留' : '建议删除'}</span>
+                    <span class="badge bg-secondary">${escHtml(it.format || '?')}</span>
+                    <span class="small">${_fmtSize(it.size)}</span>
+                    <span class="small text-muted text-truncate" style="max-width:420px;" title="${escAttr(it.filepath || '')}">${escHtml(it.filepath || '')}</span>
+                    <span class="ms-auto d-flex gap-1">
+                        <button class="btn btn-sm btn-outline-accent" onclick="MN.playSong(${Number(it._idx) || 0})" title="播放"><i class="bi bi-play-fill"></i></button>
+                        <button class="btn btn-sm btn-outline-danger" data-filepath="${escAttr(it.filepath || '')}" onclick="MN.deleteSong(this.dataset.filepath)" title="删除该文件"><i class="bi bi-trash"></i></button>
+                    </span>
+                </div>`).join('')}
+            </div>
+        </div>`).join('');
+}
+
+// ===== R6-B5: 专辑/歌手收藏 =====
+let favoriteEntities = {album: new Set(), artist: new Set()};
+
+async function loadFavoriteEntities() {
+    try {
+        const r = await api('/api/music/favorites/entities');
+        const items = (r.data && r.data.items) || [];
+        favoriteEntities = {album: new Set(), artist: new Set()};
+        items.forEach(it => {
+            if (it.kind === 'album' || it.kind === 'artist') favoriteEntities[it.kind].add(it.name);
+        });
+    } catch (e) { /* 忽略 */ }
+}
+
+function _isFavoriteEntity(kind, name) {
+    const set = favoriteEntities[kind];
+    return !!(set && set.has(name));
+}
+
+async function toggleFavoriteEntity(kind, name) {
+    const r = await api('/api/music/favorite/entity', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({kind: kind, name: name})
+    });
+    if (r.code !== 0) { showToast(r.msg || '操作失败', 'danger'); return; }
+    const set = favoriteEntities[kind];
+    if (r.data.favorite) set.add(name); else set.delete(name);
+    showToast(r.data.favorite ? (kind === 'album' ? '已收藏专辑' : '已收藏歌手') : '已取消收藏');
+    if (kind === 'album') renderAlbumGrid(); else renderArtistList(document.getElementById('searchKeyword').value);
+}
+
 let allArtistsCache = []; // 全量歌手缓存（用于前端搜索过滤，避免每次按键都请求 API）
 let _localSongKeys = null;  // R3-15: title+artist 归一化索引，用于在线搜索「已在库」判断
 let currentPage = 1;
@@ -1337,6 +1437,8 @@ function setSongView(view) {
     document.getElementById('songTableContainer').classList.toggle('d-none', view !== 'list');
     document.getElementById('albumGridContainer').classList.toggle('d-none', view !== 'grid');
     document.getElementById('artistGridContainer').classList.toggle('d-none', view !== 'artist');
+    const dupContainer = document.getElementById('duplicatesContainer');
+    if (dupContainer) dupContainer.classList.add('d-none');
 
     // Move search box to the appropriate header slot
     const searchGroup = document.getElementById('searchGroup');
@@ -1418,6 +1520,9 @@ function renderAlbumGrid() {
                     <div class="album-card-artist">${escHtml(a.artist) || '-'} · ${a.songs.length}首</div>
                     <button class="btn btn-sm btn-accent w-100 mt-1" data-album="${escAttr(a.album)}" data-artist="${escAttr(a.artist)}" onclick="event.stopPropagation();MN.playAlbumSongs(this.dataset.album, this.dataset.artist)">
                         <i class="bi bi-play-fill"></i> 播放全部
+                    </button>
+                    <button class="btn btn-sm btn-outline-accent w-100 mt-1" data-album="${escAttr(a.album)}" onclick="event.stopPropagation();MN.toggleFavoriteEntity('album', this.dataset.album)" title="收藏专辑">
+                        <i class="bi ${_isFavoriteEntity('album', a.album) ? 'bi-heart-fill' : 'bi-heart'}" style="${_isFavoriteEntity('album', a.album) ? 'color:#ef4444;' : ''}"></i> 收藏专辑
                     </button>
                     <button class="btn btn-sm btn-outline-danger w-100 mt-1" data-album="${encodeURIComponent(a.album)}" data-artist="${encodeURIComponent(a.artist)}" onclick="event.stopPropagation();MN.deleteAlbum(this.dataset.album, this.dataset.artist)">
                         <i class="bi bi-trash"></i> 删除
@@ -2990,6 +3095,14 @@ async function loadConfig() {
         document.getElementById('cfgNeteaseEnabled').checked = (r.data.netease || {}).enabled !== false;
         document.getElementById('cfgWebhookEnabled').checked = r.data.webhook_enabled === true;
         document.getElementById('cfgWebhookUrl').value = r.data.webhook_url || '';
+        // R6-C4: 事件 → 音箱 TTS 播报
+        document.getElementById('cfgEventTtsEnabled').checked = !!r.data.event_tts_enabled;
+        document.getElementById('cfgEventTtsEvents').value = (r.data.event_tts_events || []).join(',');
+        document.getElementById('cfgEventTtsMinPriority').value = r.data.event_tts_min_priority || 'normal';
+        document.getElementById('cfgEventTtsQuietHours').value = r.data.event_tts_quiet_hours || '';
+        document.getElementById('cfgEventTtsTargetDevice').value = r.data.event_tts_target_device || '';
+        document.getElementById('cfgEventTtsCooldown').value = r.data.event_tts_cooldown ?? 20;
+        document.getElementById('cfgEventTtsSkipPlaying').checked = r.data.event_tts_skip_when_playing !== false;
         refreshEvents();
         loadSearchSources();
         document.getElementById('cfgAutoMusicApi').checked = r.data.auto_music_api !== false;
@@ -3022,6 +3135,14 @@ async function saveConfig() {
         online_lyrics_enabled: document.getElementById('cfgOnlineLyrics').checked,
         webhook_enabled: document.getElementById('cfgWebhookEnabled').checked,
         webhook_url: document.getElementById('cfgWebhookUrl').value.trim(),
+        // R6-C4: 事件播报配置
+        event_tts_enabled: document.getElementById('cfgEventTtsEnabled').checked,
+        event_tts_events: _splitCsv(document.getElementById('cfgEventTtsEvents').value),
+        event_tts_min_priority: document.getElementById('cfgEventTtsMinPriority').value,
+        event_tts_quiet_hours: document.getElementById('cfgEventTtsQuietHours').value.trim(),
+        event_tts_target_device: document.getElementById('cfgEventTtsTargetDevice').value.trim(),
+        event_tts_cooldown: parseInt(document.getElementById('cfgEventTtsCooldown').value) || 0,
+        event_tts_skip_when_playing: document.getElementById('cfgEventTtsSkipPlaying').checked,
         auto_music_api: document.getElementById('cfgAutoMusicApi').checked,
         playlist_sync_interval: parseInt(document.getElementById('cfgPlaylistSyncInterval').value) || 600,
         log_lines: parseInt(document.getElementById('cfgLogLines').value) || 200,
@@ -3106,6 +3227,9 @@ function _configFields() {
         'cfgAutoMusicApi', 'cfgPlaylistSyncInterval', 'cfgLogLines',
         'cfgNativeGuardMode', 'cfgTtsDuck', 'cfgTtsDuckVolume', 'cfgOnlineLyrics',
         'cfgWebhookEnabled', 'cfgWebhookUrl', 'cfgNeteaseEnabled',
+        'cfgEventTtsEnabled', 'cfgEventTtsEvents', 'cfgEventTtsMinPriority',
+        'cfgEventTtsQuietHours', 'cfgEventTtsTargetDevice', 'cfgEventTtsCooldown',
+        'cfgEventTtsSkipPlaying',
     ];
     const out = {};
     for (const id of ids) {
@@ -3224,6 +3348,75 @@ function importConfig(input) {
     reader.readAsText(file);
 }
 
+// ===== R6-B6: 全量备份 / 恢复（配置 + DB + 歌单） =====
+async function exportBackup() {
+    try {
+        const resp = await fetch('/api/backup/export');
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const blob = await resp.blob();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        const cd = resp.headers.get('Content-Disposition') || '';
+        const m = /filename="?([^";]+)"?/.exec(cd);
+        a.download = m ? m[1] : 'musicnest-backup.zip';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+        showToast('备份已导出（含凭据，请妥善保管）');
+    } catch (e) {
+        showToast('导出备份失败: ' + e.message, 'danger');
+    }
+}
+
+function _readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            const result = String(reader.result || '');
+            const idx = result.indexOf(',');
+            resolve(idx >= 0 ? result.slice(idx + 1) : result);
+        };
+        reader.onerror = () => reject(reader.error || new Error('读取文件失败'));
+        reader.readAsDataURL(file);
+    });
+}
+
+async function importBackup(input) {
+    const file = input.files && input.files[0];
+    if (!file) return;
+    if (!confirm('恢复备份会覆盖当前配置/下载记录/歌单，并先自动备份当前状态。确认继续？')) {
+        input.value = '';
+        return;
+    }
+    if (file.size > 200 * 1024 * 1024) {
+        showToast('备份文件过大（上限 200MB）', 'danger');
+        input.value = '';
+        return;
+    }
+    showToast('正在恢复备份，请勿关闭页面...');
+    try {
+        const data = await _readFileAsBase64(file);
+        const r = await api('/api/backup/import', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({data: data}),
+            timeout: 120000
+        });
+        if (r.code !== 0) {
+            showToast('恢复失败: ' + (r.msg || '未知错误'), 'danger');
+        } else {
+            const d = r.data || {};
+            const warn = (d.warnings || []).length ? '（' + d.warnings.join('；') + '）' : '';
+            showToast('恢复完成，建议重启服务' + warn);
+            await loadConfig();
+            await loadAlarms();
+        }
+    } catch (e) {
+        showToast('恢复失败: ' + e.message, 'danger');
+    } finally {
+        input.value = '';
+    }
+}
+
 async function showLogs() {
     const lines = parseInt(document.getElementById('cfgLogLines').value) || 200;
     const el = document.getElementById('logViewer');
@@ -3322,6 +3515,8 @@ let VOICE_TYPE_LABELS = {
     seek_backward: '后退(正则)',
     seek_start: '回到开头(正则)',
     play_artist: '按歌手播放(正则)',
+    play_album: '按专辑播放(正则)',
+    play_style: '按年代/风格播放(正则)',
     play_favorite: '播放我喜欢的',
     play_recent: '播放最近播放',
 };
@@ -4065,6 +4260,127 @@ async function loadPlaylists() {
     }).join('');
 }
 
+// ===== R6-B5: 智能歌单 =====
+let smartPlaylistsCache = [];
+
+function _rulesSummary(rules) {
+    rules = rules || {};
+    const bits = [];
+    if ((rules.artists || []).length) bits.push('歌手: ' + rules.artists.join('/'));
+    if ((rules.albums || []).length) bits.push('专辑: ' + rules.albums.join('/'));
+    if ((rules.formats || []).length) bits.push('格式: ' + rules.formats.join('/'));
+    if (rules.favorite_only) bits.push('仅收藏歌曲');
+    if (rules.favorite_albums) bits.push('仅收藏专辑');
+    if (rules.favorite_artists) bits.push('仅收藏歌手');
+    if (rules.min_duration) bits.push('时长≥' + rules.min_duration + 's');
+    if (rules.max_duration) bits.push('时长≤' + rules.max_duration + 's');
+    if (rules.added_within_days) bits.push('近' + rules.added_within_days + '天入库');
+    if (rules.played_within_days) bits.push('近' + rules.played_within_days + '天听过');
+    bits.push('最多' + (rules.limit || 100) + '首');
+    return bits.join(' · ');
+}
+
+async function loadSmartPlaylists() {
+    const box = document.getElementById('smartPlaylistList');
+    if (!box) return;
+    const r = await api('/api/smart-playlists');
+    smartPlaylistsCache = r.data || [];
+    if (!smartPlaylistsCache.length) {
+        box.innerHTML = '<div class="text-muted">还没有智能歌单，点右上角「新建规则」</div>';
+        return;
+    }
+    box.innerHTML = smartPlaylistsCache.map(pl => `
+        <div class="d-flex align-items-center gap-2 py-1 flex-wrap" style="border-bottom:1px dashed var(--border-color);">
+            <strong style="font-size:13px;">${escHtml(pl.name)}</strong>
+            <span class="text-muted small">${escHtml(_rulesSummary(pl.rules))}</span>
+            <span class="ms-auto d-flex gap-1">
+                <button class="btn btn-sm btn-accent" data-id="${escAttr(pl.id)}" onclick="MN.playSmartPlaylist(this.dataset.id)" title="播放"><i class="bi bi-play-fill"></i></button>
+                <button class="btn btn-sm btn-outline-accent" data-id="${escAttr(pl.id)}" onclick="MN.editSmartPlaylist(this.dataset.id)" title="编辑"><i class="bi bi-pencil"></i></button>
+                <button class="btn btn-sm btn-outline-danger" data-id="${escAttr(pl.id)}" onclick="MN.deleteSmartPlaylist(this.dataset.id)" title="删除"><i class="bi bi-trash"></i></button>
+            </span>
+        </div>`).join('');
+}
+
+function showSmartPlaylistEditor(pl) {
+    const editor = document.getElementById('smartPlaylistEditor');
+    if (!editor) return;
+    editor.classList.remove('d-none');
+    const r = (pl && pl.rules) || {};
+    document.getElementById('smartPlaylistId').value = pl ? pl.id : '';
+    document.getElementById('smartPlaylistName').value = pl ? pl.name : '';
+    document.getElementById('smartPlaylistOrder').value = r.order || 'added_desc';
+    document.getElementById('smartPlaylistLimit').value = r.limit || 100;
+    document.getElementById('smartPlaylistArtists').value = (r.artists || []).join(', ');
+    document.getElementById('smartPlaylistAlbums').value = (r.albums || []).join(', ');
+    document.getElementById('smartPlaylistFormats').value = (r.formats || []).join(',');
+    document.getElementById('smartPlaylistMinDur').value = r.min_duration || 0;
+    document.getElementById('smartPlaylistAddedDays').value = r.added_within_days || 0;
+    document.getElementById('smartPlaylistPlayedDays').value = r.played_within_days || 0;
+    document.getElementById('smartPlaylistFavoriteOnly').checked = !!r.favorite_only;
+    document.getElementById('smartPlaylistFavAlbums').checked = !!r.favorite_albums;
+    document.getElementById('smartPlaylistFavArtists').checked = !!r.favorite_artists;
+}
+
+function hideSmartPlaylistEditor() {
+    const editor = document.getElementById('smartPlaylistEditor');
+    if (editor) editor.classList.add('d-none');
+}
+
+function editSmartPlaylist(plId) {
+    const pl = smartPlaylistsCache.find(p => p.id === plId);
+    if (pl) showSmartPlaylistEditor(pl);
+}
+
+function _splitCsv(value) {
+    return String(value || '').split(',').map(x => x.trim()).filter(Boolean);
+}
+
+async function saveSmartPlaylist() {
+    const body = {
+        id: document.getElementById('smartPlaylistId').value || undefined,
+        name: document.getElementById('smartPlaylistName').value.trim(),
+        rules: {
+            artists: _splitCsv(document.getElementById('smartPlaylistArtists').value),
+            albums: _splitCsv(document.getElementById('smartPlaylistAlbums').value),
+            formats: _splitCsv(document.getElementById('smartPlaylistFormats').value),
+            favorite_only: document.getElementById('smartPlaylistFavoriteOnly').checked,
+            favorite_albums: document.getElementById('smartPlaylistFavAlbums').checked,
+            favorite_artists: document.getElementById('smartPlaylistFavArtists').checked,
+            min_duration: parseInt(document.getElementById('smartPlaylistMinDur').value) || 0,
+            added_within_days: parseInt(document.getElementById('smartPlaylistAddedDays').value) || 0,
+            played_within_days: parseInt(document.getElementById('smartPlaylistPlayedDays').value) || 0,
+            order: document.getElementById('smartPlaylistOrder').value,
+            limit: parseInt(document.getElementById('smartPlaylistLimit').value) || 100,
+        }
+    };
+    const r = await api('/api/smart-playlists', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+    });
+    if (r.code !== 0) { showToast('保存失败: ' + (r.msg || '未知错误'), 'danger'); return; }
+    hideSmartPlaylistEditor();
+    showToast('智能歌单已保存');
+    loadSmartPlaylists();
+}
+
+async function playSmartPlaylist(plId) {
+    const r = await api('/api/smart-playlists/' + encodeURIComponent(plId) + '/songs');
+    if (r.code !== 0) { showToast(r.msg || '加载失败', 'danger'); return; }
+    const songs = (r.data && r.data.songs) || [];
+    if (!songs.length) { showToast('规则没有命中任何歌曲', 'danger'); return; }
+    const list = songs.map((s, i) => ({...s, _idx: (typeof s._idx === 'number' ? s._idx : i)}));
+    await playSongByList(list, 0);
+}
+
+async function deleteSmartPlaylist(plId) {
+    if (!confirm('删除这个智能歌单规则？（不会删除歌曲文件）')) return;
+    const r = await api('/api/smart-playlists/' + encodeURIComponent(plId) + '/delete', {method: 'POST'});
+    if (r.code !== 0) { showToast(r.msg || '删除失败', 'danger'); return; }
+    showToast('已删除');
+    loadSmartPlaylists();
+}
+
 async function createPlaylist() {
     const nameInput = document.getElementById('playlistNameInput');
     const name = nameInput.value.trim();
@@ -4539,16 +4855,25 @@ async function searchOnline() {
     const errors = [];
     let firstRendered = false;
 
-    const fetchSource = async (src) => {
+    // R6-B3: 分页状态（新搜索从 0 开始）
+    onlineSearchKw = kw;
+    onlineSearchSourceValue = source;
+    onlineSearchOffset = 0;
+    onlineSearchHasMore = false;
+    _updateSearchMoreUI(false, 0);
+
+    const fetchSource = async (src, offset) => {
         const r = await api(
             '/api/search/online?keyword=' + encodeURIComponent(kw) +
-            '&search_type=' + onlineSearchType + '&source=' + src + '&limit=30',
+            '&search_type=' + onlineSearchType + '&source=' + src +
+            '&limit=' + ONLINE_SEARCH_PAGE + '&offset=' + offset,
             { signal: controller.signal }
         );
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted) return null;
         if (r.code === 0) {
             onlineSearchResults = onlineSearchResults.concat(r.data || []);
             onlineDownloadResults = onlineSearchResults;
+            if (r.has_more) onlineSearchHasMore = true;
         }
         if (r.errors && r.errors.length) errors.push(...r.errors);
         _renderSearchErrors(errors);
@@ -4557,10 +4882,11 @@ async function searchOnline() {
         else if (onlineSearchType === 'artist') renderArtistResults();
         else renderAlbumResults();
         firstRendered = true;
+        return r;
     };
 
     try {
-        await Promise.all(sources.map(fetchSource));
+        await Promise.all(sources.map(src => fetchSource(src, 0)));
     } finally {
         if (_onlineSearchAbort === controller) {
             _onlineSearchAbort = null;
@@ -4570,8 +4896,62 @@ async function searchOnline() {
         }
     }
     if (controller.signal.aborted) return;
+    _updateSearchMoreUI(onlineSearchHasMore, onlineSearchResults.length);
     _pushSearchHistory(kw);  // R3-19: 记录搜索历史
     if (!firstRendered) _renderSearchErrors(errors.length ? errors : [{ source: '', reason: '搜索失败，请稍后重试' }]);
+}
+
+// ===== R6-B3: 在线搜索分页 / 加载更多 =====
+const ONLINE_SEARCH_PAGE = 30;
+let onlineSearchOffset = 0;
+let onlineSearchHasMore = false;
+let onlineSearchKw = '';
+let onlineSearchSourceValue = 'all';
+
+function _updateSearchMoreUI(hasMore, loaded) {
+    const wrap = document.getElementById('onlineSearchMoreWrap');
+    const btn = document.getElementById('onlineSearchMoreBtn');
+    const hint = document.getElementById('onlineSearchMoreHint');
+    if (!wrap) return;
+    wrap.classList.toggle('d-none', !hasMore && !loaded);
+    if (btn) btn.classList.toggle('d-none', !hasMore);
+    if (hint) hint.textContent = loaded ? '已加载 ' + loaded + ' 条' : '';
+}
+
+async function loadMoreOnlineSearch() {
+    if (!onlineSearchHasMore || !onlineSearchKw) return;
+    const btn = document.getElementById('onlineSearchMoreBtn');
+    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> 加载中...'; }
+    const nextOffset = onlineSearchOffset + ONLINE_SEARCH_PAGE;
+    const sources = onlineSearchSourceValue === 'all' ? ['kuwo', 'netease'] : [onlineSearchSourceValue];
+    onlineSearchHasMore = false;
+    let appended = false;
+    try {
+        for (const src of sources) {
+            const r = await api(
+                '/api/search/online?keyword=' + encodeURIComponent(onlineSearchKw) +
+                '&search_type=' + onlineSearchType + '&source=' + src +
+                '&limit=' + ONLINE_SEARCH_PAGE + '&offset=' + nextOffset
+            );
+            if (r.code === 0 && (r.data || []).length) {
+                onlineSearchResults = onlineSearchResults.concat(r.data);
+                onlineDownloadResults = onlineSearchResults;
+                appended = true;
+            }
+            if (r.has_more) onlineSearchHasMore = true;
+        }
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="bi bi-arrow-down-circle"></i> 加载更多'; }
+    }
+    if (appended) {
+        onlineSearchOffset = nextOffset;
+        if (onlineSearchType === 'song') renderSongResults();
+        else if (onlineSearchType === 'artist') renderArtistResults();
+        else renderAlbumResults();
+    } else if (!onlineSearchHasMore) {
+        showToast('没有更多结果了');
+    }
+    _updateSearchMoreUI(onlineSearchHasMore, onlineSearchResults.length);
 }
 
 let onlineSongGroups = [];
@@ -5686,6 +6066,7 @@ async function renderArtistList(kw) {
             + '<small class="text-muted">' + a.song_count + ' 首歌曲</small>'
             + '<div class="mt-2 d-flex gap-1 justify-content-center align-items-center">'
             + '<button class="btn btn-sm btn-accent" data-name="' + escAttr(a.name) + '" onclick="event.stopPropagation();MN.playArtistSongs(this.dataset.name)" title="播放该歌手所有歌曲"><i class="bi bi-play-fill"></i> 播放全部</button>'
+            + '<button class="btn btn-sm btn-outline-accent" data-name="' + escAttr(a.name) + '" onclick="event.stopPropagation();MN.toggleFavoriteEntity(\'artist\', this.dataset.name)" title="收藏歌手"><i class="bi ' + (_isFavoriteEntity('artist', a.name) ? 'bi-heart-fill' : 'bi-heart') + '" style="' + (_isFavoriteEntity('artist', a.name) ? 'color:#ef4444;' : '') + '"></i></button>'
             + '<button class="btn btn-sm btn-outline-danger" data-name="' + escAttr(a.name) + '" onclick="event.stopPropagation();MN.deleteArtist(this.dataset.name)"><i class="bi bi-trash"></i></button>'
             + '</div></div></div>';
     }).join('');
@@ -5891,6 +6272,18 @@ const MN = {
     downloadGroupItem,
     editVoiceCmd,
     exportConfig,
+    exportBackup,
+    importBackup,
+    loadDuplicates,
+    loadMoreOnlineSearch,
+    loadSmartPlaylists,
+    showSmartPlaylistEditor,
+    hideSmartPlaylistEditor,
+    saveSmartPlaylist,
+    editSmartPlaylist,
+    playSmartPlaylist,
+    deleteSmartPlaylist,
+    toggleFavoriteEntity,
     filterDownloadTasks,
     filterSongs,
     getQRCode,

@@ -17,7 +17,7 @@ import json
 import logging
 import time
 from collections import deque
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlsplit
 
 import httpx
@@ -33,6 +33,9 @@ _loop: Optional[asyncio.AbstractEventLoop] = None
 # R5-C3: SSE 订阅者（每个订阅者一个有界队列）
 _subscribers: set[asyncio.Queue] = set()
 SUBSCRIBER_MAX = 100
+
+# R6-C4: 进程内监听者（事件 → 音箱 TTS 播报等），回调必须是非阻塞的入队操作
+_listeners: set[Callable[[dict], None]] = set()
 
 QUEUE_MAX = 100
 
@@ -122,6 +125,13 @@ def emit(event: str, **data) -> None:
     item = {"event": event, "ts": time.time(), **data}
     _recent.append(item)
 
+    # R6-C4: 进程内监听者（只做入队，不阻塞主链）
+    for listener in list(_listeners):
+        try:
+            listener(item)
+        except Exception as e:
+            logger.debug("[Events] 监听者处理失败: %s", e)
+
     cfg = _webhook_config()
     want_webhook = bool(
         cfg["enabled"] and cfg["url"]
@@ -149,6 +159,15 @@ def subscribe() -> asyncio.Queue:
 
 def unsubscribe(q: asyncio.Queue) -> None:
     _subscribers.discard(q)
+
+
+def add_listener(fn: Callable[[dict], None]) -> None:
+    """R6-C4: 注册进程内事件监听者（回调必须立即返回，不能做 IO）"""
+    _listeners.add(fn)
+
+
+def remove_listener(fn: Callable[[dict], None]) -> None:
+    _listeners.discard(fn)
 
 
 async def _broadcast(item: dict) -> None:

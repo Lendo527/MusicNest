@@ -461,6 +461,233 @@ async def api_music_suspects(limit: int = 200) -> dict:
     return {"code": 0, "data": {"songs": suspects, "total": len(suspects)}}
 
 
+# ===== R6-B5: 专辑/歌手收藏 =====
+
+@router.get("/api/music/favorites/entities")
+async def api_music_favorite_entities(kind: str = "") -> dict:
+    """获取专辑/歌手收藏（kind=album|artist，留空=全部）"""
+    from app.download.tracker import get_favorite_entities
+    if kind and kind not in ("album", "artist"):
+        return {"code": 1, "msg": "kind 仅支持 album/artist"}
+    items = await get_favorite_entities(kind)
+    return {"code": 0, "data": {"items": items, "total": len(items)}}
+
+
+@router.post("/api/music/favorite/entity")
+async def api_music_favorite_entity(body: dict) -> dict:
+    """切换专辑/歌手收藏 {kind, name}"""
+    from app.download.tracker import toggle_favorite_entity
+    kind = str(body.get("kind", "") or "")
+    name = str(body.get("name", "") or "").strip()
+    if kind not in ("album", "artist"):
+        return {"code": 1, "msg": "kind 仅支持 album/artist"}
+    if not name:
+        return {"code": 1, "msg": "缺少 name"}
+    try:
+        state = await toggle_favorite_entity(kind, name)
+    except ValueError as e:
+        return {"code": 1, "msg": str(e)}
+    return {"code": 0, "data": {"kind": kind, "name": name, "favorite": state}}
+
+
+# ===== R6-B4: 重复歌曲检测（只给建议，不自动删除） =====
+
+@router.get("/api/music/duplicates")
+async def api_music_duplicates(limit: int = 200, duration_tolerance: int = 2) -> dict:
+    """按 (title, artist, duration) 分组列出重复歌曲，并给出保留建议
+
+    只读接口：不删除任何文件，也不写配置。建议保留"体积最大/无损优先"的一份，
+    其余标记为建议删除，由用户在页面上逐条决定。
+    """
+    limit = min(max(limit, 1), 2000)
+    tolerance = min(max(duration_tolerance, 0), 10)
+    snapshot = await asyncio.to_thread(scanner.iter_songs)
+
+    def _norm(text: str) -> str:
+        return re.sub(r"[\s\-_·.,，。'’\"“”()（）\[\]【】]", "", str(text or "").lower())
+
+    buckets: dict[tuple, list[dict]] = {}
+    order: list[tuple] = []
+    for idx, s in enumerate(snapshot):
+        title = _norm(s.get("title"))
+        artist = _norm(s.get("artist"))
+        if not title:
+            continue
+        key = (title, artist)
+        item = dict(s)
+        item["_idx"] = idx
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(item)
+
+    def _quality(item: dict) -> tuple:
+        fmt = str(item.get("format") or "").upper()
+        lossless = fmt in ("FLAC", "APE", "WAV", "AIFF", "ALAC")
+        return (lossless, int(item.get("size") or 0))
+
+    groups = []
+    duplicate_songs = 0
+    for key in order:
+        items = sorted(buckets[key], key=lambda x: int(x.get("duration") or 0))
+        # 时长聚类：同 (title,artist) 下时长差在容差内的分到同一组
+        clusters: list[list[dict]] = []
+        for item in items:
+            duration = int(item.get("duration") or 0)
+            if clusters and abs(duration - int(clusters[-1][0].get("duration") or 0)) <= tolerance:
+                clusters[-1].append(item)
+            else:
+                clusters.append([item])
+        for cluster in clusters:
+            if len(cluster) < 2:
+                continue
+            cluster.sort(key=_quality, reverse=True)
+            keep = cluster[0]
+            groups.append({
+                "title": keep.get("title") or "",
+                "artist": keep.get("artist") or "",
+                "duration": int(keep.get("duration") or 0),
+                "count": len(cluster),
+                "items": [{
+                    **{k: it.get(k) for k in (
+                        "title", "artist", "album", "duration", "format",
+                        "filepath", "size", "mtime", "_idx",
+                    )},
+                    "suggest_keep": it is keep,
+                } for it in cluster],
+            })
+            duplicate_songs += len(cluster) - 1
+            if len(groups) >= limit:
+                break
+        if len(groups) >= limit:
+            break
+
+    await _apply_favorites([it for g in groups for it in g["items"]])
+    return {
+        "code": 0,
+        "data": {
+            "groups": groups,
+            "group_count": len(groups),
+            "duplicate_songs": duplicate_songs,
+            "auto_delete": False,
+            "note": "仅建议保留项，不会自动删除任何文件",
+        },
+    }
+
+
+# ===== R6-B5: 智能歌单（规则实时计算，不落盘歌曲列表） =====
+
+def _smart_playlist_public(pl: dict) -> dict:
+    return {
+        "id": pl.get("id", ""),
+        "name": pl.get("name", ""),
+        "rules": pl.get("rules", {}),
+        "created_at": pl.get("created_at", ""),
+        "updated_at": pl.get("updated_at", ""),
+    }
+
+
+@router.get("/api/smart-playlists")
+async def api_smart_playlists() -> dict:
+    """列出智能歌单规则"""
+    return {"code": 0, "data": [_smart_playlist_public(p) for p in config.get("smart_playlists", [])]}
+
+
+@router.post("/api/smart-playlists")
+async def api_smart_playlist_save(body: dict) -> dict:
+    """创建/更新智能歌单 {id?, name, rules}"""
+    import uuid as _uuid
+    from datetime import datetime as _dt
+    from app.music.smart_playlist import normalize_rules
+
+    if not isinstance(body, dict):
+        return {"code": 1, "msg": "请求体必须是 JSON 对象"}
+    name = str(body.get("name", "") or "").strip()
+    if not name:
+        return {"code": 1, "msg": "歌单名称不能为空"}
+    if len(name) > 40:
+        return {"code": 1, "msg": "歌单名称最多 40 个字符"}
+    rules, err = normalize_rules(body.get("rules"))
+    if err:
+        return {"code": 1, "msg": err}
+    playlists = config.get("smart_playlists", []) or []
+    now = _dt.now().isoformat()
+    pl_id = str(body.get("id", "") or "").strip()
+    if pl_id:
+        for pl in playlists:
+            if pl.get("id") == pl_id:
+                pl["name"] = name
+                pl["rules"] = rules
+                pl["updated_at"] = now
+                config.set("smart_playlists", playlists)
+                return {"code": 0, "data": _smart_playlist_public(pl)}
+        return {"code": 1, "msg": "智能歌单不存在"}
+    for pl in playlists:
+        if pl.get("name") == name:
+            return {"code": 1, "msg": "同名智能歌单已存在"}
+    pl = {
+        "id": str(_uuid.uuid4())[:8], "name": name, "rules": rules,
+        "created_at": now, "updated_at": now,
+    }
+    playlists.append(pl)
+    config.set("smart_playlists", playlists)
+    logger.info(f"[SmartPlaylist] 创建: {pl['id']} {name}")
+    return {"code": 0, "data": _smart_playlist_public(pl)}
+
+
+@router.post("/api/smart-playlists/{pl_id}/delete")
+async def api_smart_playlist_delete(pl_id: str) -> dict:
+    """删除智能歌单"""
+    playlists = config.get("smart_playlists", []) or []
+    remain = [p for p in playlists if p.get("id") != pl_id]
+    if len(remain) == len(playlists):
+        return {"code": 1, "msg": "智能歌单不存在"}
+    config.set("smart_playlists", remain)
+    return {"code": 0, "msg": "已删除"}
+
+
+async def _smart_playlist_songs(rules: dict) -> list[dict]:
+    """按规则实时取歌（含收藏/历史条件时读 DB）"""
+    from app.music.smart_playlist import build_songs
+    from app.download.tracker import get_favorite_entity_names, get_favorite_filepaths
+
+    snapshot = await asyncio.to_thread(scanner.iter_songs)
+    favorite_paths = await get_favorite_filepaths() if rules.get("favorite_only") else []
+    favorite_albums = await get_favorite_entity_names("album") if rules.get("favorite_albums") else []
+    favorite_artists = await get_favorite_entity_names("artist") if rules.get("favorite_artists") else []
+    history_paths = []
+    if rules.get("played_within_days"):
+        entries = await get_history_entries(2000)
+        cutoff = time.time() - int(rules["played_within_days"]) * 86400
+        history_paths = [e.get("filepath") for e in entries if float(e.get("played_at") or 0) >= cutoff]
+    return build_songs(
+        rules, snapshot,
+        favorite_paths=favorite_paths,
+        favorite_albums=favorite_albums,
+        favorite_artists=favorite_artists,
+        history_paths=history_paths,
+    )
+
+
+@router.get("/api/smart-playlists/{pl_id}/songs")
+async def api_smart_playlist_songs(pl_id: str) -> dict:
+    """按规则实时计算智能歌单曲目"""
+    playlists = config.get("smart_playlists", []) or []
+    pl = next((p for p in playlists if p.get("id") == pl_id), None)
+    if not pl:
+        return {"code": 1, "msg": "智能歌单不存在"}
+    songs = await _smart_playlist_songs(pl.get("rules", {}))
+    # 补 _idx 便于前端复用歌曲行操作（找不到索引时保持 None）
+    index_by_path = {s.get("filepath"): i for i, s in enumerate(await asyncio.to_thread(scanner.iter_songs))}
+    for s in songs:
+        s["_idx"] = index_by_path.get(s.get("filepath"), 0)
+    await _apply_favorites(songs)
+    return {
+        "code": 0,
+        "data": {"playlist": _smart_playlist_public(pl), "songs": songs, "total": len(songs)},
+    }
+
+
 @router.get("/api/music/recent")
 async def api_music_recent(limit: int = 100) -> dict:
     """获取最近添加（按文件 mtime 倒序）"""

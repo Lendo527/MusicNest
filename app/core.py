@@ -1081,6 +1081,16 @@ async def _alarm_loop(alarm_id: str, hour: int, minute: int, days: list[int],
                         await client.set_volume(alarm_device_id, alarm_volume)
                     except Exception:
                         pass
+                # R6-C2: 闹钟触发事件（HA/通知/前端 toast 的公共地基）
+                try:
+                    from app.events import emit
+                    emit(
+                        "alarm_trigger", alarm_id=alarm_id, hour=hour, minute=minute,
+                        playlist_id=playlist_id or "", song_index=song_index,
+                        device_id=alarm_device_id, ok=bool(ok),
+                    )
+                except Exception:
+                    pass
             except Exception as e:
                 logger.error(f"[Alarm] 闹钟触发失败: {e}", exc_info=True)
     except asyncio.CancelledError:
@@ -1449,6 +1459,12 @@ async def _voice_speak(device_id: str, text: str) -> None:
         await client.text_to_speech(device_id, text[:40])
     except Exception as e:
         logger.debug(f"[VoiceCmd] TTS 反馈失败: {e}")
+        # R6-C2: TTS 失败事件（播报链路异常不再只留在 debug 日志里）
+        try:
+            from app.events import emit
+            emit("tts_failed", device_id=device_id, reason=str(e)[:120])
+        except Exception:
+            pass
 
 
 def _match_playlist_by_name(name: str) -> Optional[dict]:
@@ -1637,6 +1653,138 @@ def _probe_play_artist(query: str):
     return None
 
 
+# ===== R6-B7: 按专辑 / 按年代风格播放（走 A6 注册表，不再复制 if/elif） =====
+
+# 年代/风格关键词（命中后按 title/album/artist 文本匹配；曲库无 genre/year tag 时只能文本推断）
+_STYLE_KEYWORDS = (
+    "摇滚", "民谣", "流行", "爵士", "古典", "电子", "说唱", "嘻哈", "轻音乐", "纯音乐",
+    "儿歌", "钢琴曲", "钢琴", "粤语", "国语", "英文", "日语", "韩语", "古风", "金属",
+    "朋克", "乡村", "蓝调", "R&B", "DJ", "舞曲", "怀旧", "经典老歌",
+)
+
+_DECADE_CN = {
+    "五十": 1950, "六十": 1960, "七十": 1970, "八十": 1980,
+    "九十": 1990, "零零": 2000, "一零": 2010, "二零": 2020,
+}
+
+_QUERY_PREFIX_RE = re.compile(
+    r'^(?:请|帮我|麻烦)?\s*(?:播放|放一首|放首|来一首|来首|来点|听点|放点|整点|放)\s*'
+)
+
+
+def _album_tracks(album_name: str, artist_name: str = "") -> list[dict]:
+    """按专辑名（可选歌手）在本地曲库取曲目；专辑名支持包含匹配"""
+    album_kw = (album_name or "").strip().lower()
+    artist_kw = (artist_name or "").strip().lower()
+    if not album_kw:
+        return []
+    songs = scanner.get_songs(limit=20000)
+    out = []
+    for s in songs:
+        album = (s.get("album") or "").lower()
+        if album_kw not in album:
+            continue
+        if artist_kw and artist_kw not in (s.get("artist") or "").lower():
+            continue
+        out.append(s)
+    return out
+
+
+def _decade_range(word: str) -> Optional[tuple[int, int]]:
+    """把 "80年代"/"1980年代"/"八十年代" 解析成 (start_year, end_year)"""
+    word = word.strip()
+    m = re.search(r'(\d{4})\s*年代', word)
+    if m:
+        start = int(m.group(1))
+        return start, start + 9
+    m = re.search(r'(\d{2})\s*年代', word)
+    if m:
+        two = int(m.group(1))
+        start = 1900 + two if two >= 30 else 2000 + two
+        return start, start + 9
+    for cn, start in _DECADE_CN.items():
+        if f"{cn}年代" in word:
+            return start, start + 9
+    return None
+
+
+def _style_tracks(keyword: str) -> list[dict]:
+    """按年代/风格取本地曲目（文本推断：专辑/标题/歌手包含关键词或年份）"""
+    songs = scanner.get_songs(limit=20000)
+    decade = _decade_range(keyword)
+    if decade:
+        start, end = decade
+        out = []
+        for s in songs:
+            text = f"{s.get('album') or ''} {s.get('title') or ''}"
+            years = [int(y) for y in re.findall(r'(19\d{2}|20\d{2})', text)]
+            if any(start <= y <= end for y in years):
+                out.append(s)
+        return out
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return []
+    return [
+        s for s in songs
+        if kw in (s.get("album") or "").lower()
+        or kw in (s.get("title") or "").lower()
+        or kw in (s.get("artist") or "").lower()
+    ]
+
+
+def _probe_play_album(query: str):
+    """识别"播放专辑 X" / "播放周杰伦的范特西"（后者要求专辑名在曲库真实存在）"""
+    if not _is_voice_cmd_enabled("play_album"):
+        return None
+    # 1) 显式带"专辑/唱片"：播放专辑 范特西 / 播放周杰伦的专辑 范特西
+    m = re.search(r'(?:播放|放)(?:一下|一张|整张)?\s*(?:专辑|唱片)\s*(.+)$', query)
+    if m:
+        name = m.group(1).strip()
+        if name and _album_tracks(name):
+            return {"album": name, "artist": ""}
+        return None
+    m = re.search(r'(?:播放|放)(.+?)的(?:专辑|唱片)\s*(.*)$', query)
+    if m:
+        artist = m.group(1).strip()
+        name = m.group(2).strip()
+        if name and _album_tracks(name, artist):
+            return {"album": name, "artist": artist}
+        return None
+    # 2) "播放A的B"：仅当 B 命中曲库专辑名时才认为是专辑，否则交给 play_song
+    m = re.search(r'^(?:请|帮我|麻烦)?\s*(?:播放|放)\s*(.+?)的(.+)$', query)
+    if m:
+        artist = m.group(1).strip()
+        name = m.group(2).strip()
+        if name and artist and _album_tracks(name, artist):
+            return {"album": name, "artist": artist}
+    return None
+
+
+def _probe_play_style(query: str):
+    """识别"播放80年代的歌" / "来点摇滚"（命中不到曲目时返回 None 继续走后续指令）"""
+    if not _is_voice_cmd_enabled("play_style"):
+        return None
+    tail = _QUERY_PREFIX_RE.sub("", query).strip()
+    if not tail:
+        return None
+    # 去掉尾部的"的歌/歌曲/的音乐/的"
+    core_tail = re.sub(r'的?(?:歌曲|歌|音乐|曲子)$', '', tail).strip()
+    if not core_tail:
+        return None
+    if re.search(r'\d{2,4}\s*年代', core_tail) or any(
+        f"{cn}年代" in core_tail for cn in _DECADE_CN
+    ):
+        if _style_tracks(core_tail):
+            return {"keyword": core_tail, "kind": "decade"}
+        return None
+    for kw in _STYLE_KEYWORDS:
+        if kw.lower() in core_tail.lower():
+            if _style_tracks(kw):
+                return {"keyword": kw, "kind": "style"}
+            return None
+    return None
+
+
 async def _exec_sleep_timer(device_id: str, query: str, minutes: int) -> None:
     """X 分钟后停止播放"""
     global _sleep_timer_task, _sleep_timer_mode
@@ -1781,6 +1929,55 @@ async def _exec_play_artist(device_id: str, query: str, artist_name: str) -> Non
         monitor.mark_query_handled(device_id, query)
 
 
+async def _play_voice_song_list(device_id: str, songs: list[dict], label: str) -> None:
+    """R6-B7: 按专辑/年代风格起播（压制窗口与按歌手播放保持一致）"""
+    if not songs:
+        logger.info(f"[VoiceCmd] 本地无匹配曲目: {label}")
+        return
+    playlist = [{
+        "title": s.get("title", ""),
+        "artist": s.get("artist", ""),
+        "album": s.get("album", ""),
+        "filepath": s.get("filepath", ""),
+        "duration": s.get("duration", 0),
+    } for s in songs[:200]]
+    async with _play_lock:
+        play_state.playlist = playlist
+        play_state.current_index = 0
+        play_state.device_id = device_id
+    if miot_client:
+        # R5-02: 压制循环必须在 play 之前结束
+        async with _suppress_native(device_id) as suppressor:
+            await suppressor.stop()
+            ok = await _play_on_device(device_id, 0)
+            if ok:
+                async with _play_lock:
+                    play_state.is_playing = True
+                    play_state._play_start_time = time.monotonic()
+                logger.info(f"[VoiceCmd] {label} ({len(playlist)} 首)")
+
+
+async def _exec_play_album(device_id: str, query: str, payload: dict) -> None:
+    """R6-B7: 播放专辑（payload: {album, artist?}）"""
+    album = str(payload.get("album", "") or "")
+    artist = str(payload.get("artist", "") or "")
+    songs = _album_tracks(album, artist)
+    await _play_voice_song_list(
+        device_id, songs, f"按专辑播放: {artist + ' - ' if artist else ''}{album}"
+    )
+    if monitor:
+        monitor.mark_query_handled(device_id, query)
+
+
+async def _exec_play_style(device_id: str, query: str, payload: dict) -> None:
+    """R6-B7: 播放年代/风格（payload: {keyword, kind}）"""
+    keyword = str(payload.get("keyword", "") or "")
+    songs = _style_tracks(keyword)
+    await _play_voice_song_list(device_id, songs, f"按年代/风格播放: {keyword}")
+    if monitor:
+        monitor.mark_query_handled(device_id, query)
+
+
 # 顺序即匹配优先级（与拆分前完全一致）
 _VOICE_REGEX_HANDLERS = (
     ("sleep_timer", _probe_sleep_timer, _exec_sleep_timer),
@@ -1792,6 +1989,10 @@ _VOICE_REGEX_HANDLERS = (
     ("seek_forward", _probe_seek_forward, _exec_seek),
     ("seek_backward", _probe_seek_backward, _exec_seek),
     ("seek_start", _probe_seek_start, _exec_seek),
+    # R6-B7: 专辑 / 年代风格必须排在 play_artist 之前——"播放80年代的歌"会被
+    # "播放(.+)的歌" 误当成歌手名；专辑 probe 只在曲库真实存在该专辑时命中
+    ("play_album", _probe_play_album, _exec_play_album),
+    ("play_style", _probe_play_style, _exec_play_style),
     ("play_artist", _probe_play_artist, _exec_play_artist),
 )
 
@@ -2184,6 +2385,12 @@ async def _exec_set_volume(device_id: str, query: str, result) -> str:
         await miot_client.set_volume(device_id, vol)
     async with _play_lock:
         play_state.volume = vol
+    # R6-C2: 音量变化事件（来源 voice，便于 HA/面板同步）
+    try:
+        from app.events import emit
+        emit("volume_change", device_id=device_id, volume=vol, source="voice")
+    except Exception:
+        pass
     logger.info(f"[VoiceCmd] 音量设置为: {vol} (arg={arg!r})")
     if parsed is not None and parsed > 100:
         return f"音量已调到{vol}（最大100）"
@@ -2703,6 +2910,13 @@ async def lifespan(app: FastAPI):
         bind_loop(asyncio.get_running_loop())
     except Exception as e:
         logger.debug(f"[Events] 事件循环绑定失败: {e}")
+
+    # R6-C4: 事件 → 音箱 TTS 播报（默认关闭，监听者只做入队）
+    try:
+        from app.notify import register as _register_notify
+        _register_notify()
+    except Exception as e:
+        logger.debug(f"[Notify] 事件播报注册失败（忽略）: {e}")
 
     # uvicorn 启动时会重新配置日志（dictConfig），可能覆盖我们在 _setup_debug_logging
     # 中设置的 propagate。此处重新确保 uvicorn/fastapi logger 传播到 root logger，
@@ -3415,6 +3629,13 @@ async def _ensure_transcode_cached(filepath: str) -> None:
                 os.remove(tmp_part)
             prev = _transcode_status.get(file_hash, {})
             _transcode_status[file_hash] = {"status": "failed", "filepath": filepath, "started_at": prev.get("started_at", 0), "completed_at": time.time()}
+            # R6-C2: 转码失败事件（前端/HA 可提示"这首歌放不了"）
+            try:
+                from app.events import emit
+                emit("transcode_failed", filepath=filepath, code=proc.returncode,
+                     error=stderr_text[:120])
+            except Exception:
+                pass
             return
         # 原子 rename：.part → .mp3（rename 后 xxx.mp3 才存在，保证读到的是完整文件）
         os.replace(tmp_part, tmp_path)
@@ -4145,6 +4366,8 @@ VOICE_TYPE_META: dict[str, dict] = {
     "seek_backward": {"label": "后退(正则)", "params": []},
     "seek_start": {"label": "回到开头(正则)", "params": []},
     "play_artist": {"label": "按歌手播放(正则)", "params": []},
+    "play_album": {"label": "按专辑播放(正则)", "params": []},
+    "play_style": {"label": "按年代/风格播放(正则)", "params": []},
     "play_favorite": {"label": "播放我喜欢的", "params": []},
     "play_recent": {"label": "播放最近播放", "params": []},
 }
