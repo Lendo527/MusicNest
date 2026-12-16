@@ -135,7 +135,7 @@ async def service_worker() -> Response:
     断网时才回退缓存。
     """
     js = r"""
-const CACHE_NAME = 'musicnest-shell-v1';
+const CACHE_NAME = 'musicnest-shell-__MN_VERSION__';
 const SHELL_ASSETS = [
   '/',
   '/static/js/app.js',
@@ -182,6 +182,8 @@ self.addEventListener('fetch', (event) => {
   );
 });
 """
+    # R6-11: 缓存名带版本指纹，发版后 activate 会清掉旧 shell，避免长期离线命中过期资源
+    js = js.replace("__MN_VERSION__", __version__)
     return Response(
         js,
         media_type="application/javascript",

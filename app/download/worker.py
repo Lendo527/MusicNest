@@ -620,28 +620,35 @@ async def _process_task(task) -> bool:
         if source == "kuwo":
             from app.search.kuwo import query_song_by_id, _get_music_formats
 
-            # 优先用 music_id 精确查询，避免搜索匹配到错误歌曲
-            matched = await query_song_by_id(f"kuwo_{music_id}")
-            if not matched:
-                # 退回到搜索匹配
+            # R6-12: music_id 是主键——有 ID 就以 ID 为准，标题只用于无 ID 的老调用
+            music_id = str(music_id or "").strip()
+            matched = None
+            if music_id:
+                matched = await query_song_by_id(f"kuwo_{music_id}")
+                if not matched:
+                    # 回退搜索时只按 ID 匹配，绝不接受"标题恰好相同"的其它歌曲
+                    results = await kuwo_search(title, limit=10) if title else []
+                    for r in results:
+                        if r.id.replace("kuwo_", "") == music_id:
+                            matched = r
+                            break
+                if not matched:
+                    await update_task_status(
+                        task_id, "error",
+                        error_msg="歌曲 ID 解析失败，可稍后重试或重新搜索下载",
+                    )
+                    return False
+            else:
+                # 无 ID（旧脚本/手工任务）才退回标题精确匹配
                 results = await kuwo_search(title, limit=5)
+                norm_title = re.sub(r'\s+', '', title)
                 for r in results:
-                    rid = r.id.replace("kuwo_", "")
-                    if rid == music_id:
+                    if re.sub(r'\s+', '', r.title) == norm_title:
                         matched = r
                         break
                 if not matched:
-                    # 标题归一化比较（去掉空格和特殊字符后精确匹配）
-                    norm_title = re.sub(r'\s+', '', title)
-                    for r in results:
-                        if re.sub(r'\s+', '', r.title) == norm_title:
-                            matched = r
-                            break
-                # 不再 fallback 到 results[0]：避免下载到错误歌曲
-
-            if not matched:
-                await update_task_status(task_id, "error", error_msg="未找到匹配歌曲")
-                return False
+                    await update_task_status(task_id, "error", error_msg="未找到匹配歌曲")
+                    return False
 
             if not resolved_cover and matched.cover:
                 resolved_cover = matched.cover

@@ -7,6 +7,31 @@ app/main.py 和 build_oci.py 也从本文件读取；
 每次发版只需修改本文件的 __version__ 和下方版本历史注释。
 
 版本历史：
+  0.0.96 - 第七轮第一批(缺陷7+优化7+第二迭代3):
+           缺陷:
+             R6-07 当前播放曲"下一首播放"优先用后端文案, 该行按钮置灰;
+             R6-08 /api/alarm 的 hour/minute 严格整数(拒绝浮点/字符串/布尔);
+             R6-09 playlist set/insert/move_next 过滤非 dict, state.song 不再返回字符串;
+             R6-10 SSE 连接即发 ": connected", keep-alive 25s → 10s;
+             R6-11 sw.js CACHE_NAME 注入版本指纹, 发版自动清旧 shell;
+             R6-12 区分内置音源名与插件文件名(不再误告警), 插件目录签名变化即失效,
+                    删除插件文件后 apply_enabled 回收; search_sources 语义不变;
+             R6-13 conftest 统一临时路径并禁止测试文件覆盖, 路由契约断言 119 个 path+method;
+           优化:
+             R6-05 state 增加 source(device/local), 本机播放不被设备旧状态覆盖,
+                    关闭本机播放切回 device;
+             R6-09 FLAC 试听改"前 30 秒转 128K MP3"(按 URL 缓存, 失败回退截断代理);
+             R6-10 语音音量补"静音/关闭音量"与"音量调大/调小/大点声/小点声",
+                    超范围 clamp 并提示实际值;
+             R6-11 错误条按 URL 前缀清除, 用户失败保留 30s, 后台首次抖动不弹条;
+             R6-12 按 music_id 下载不再退化为标题匹配; 酷我 ID 接口 301/字段变化可解析,
+                    失败给出"ID 解析失败"而非"未找到匹配歌曲";
+             R6-14 歌词偏移键改"相对音乐库路径|文件大小", 先删后写真 LRU, 改名可兜底;
+             R6-15 仪表盘"新增完成" + 跳过/升级/取消摘要, 与下载管理 7 项口径对齐;
+           第二迭代:
+             R6-A5 插件加载收敛到 get_all_providers/ensure_loaded, 去掉 4 处每请求 load_all;
+             R6-C1 前端 EventSource 消费 SSE(下载完成/设备离线 toast + 刷新), 失败回退轮询;
+             R6-B2 睡眠淡出标记与 duck/restore 仲裁(淡出优先), 逻辑级 + 单测;
   0.0.95 - 第六轮（末轮）汇总修复(缺陷13+优化15+可拓展5):
            缺陷:
              R6-01 search: 内置 Provider 缺谁补谁(get_provider 也初始化);
@@ -1137,4 +1162,4 @@ app/main.py 和 build_oci.py 也从本文件读取；
 # F14: 语音指令自然语言增强 — "这是什么歌"(播报当前歌曲)、"快进30秒"/"后退10秒"(seek)、
 #   "回到开头"(重播)、"播放XX的歌"(按歌手搜索本地库播放)。
 
-__version__ = "0.0.95"
+__version__ = "0.0.96"

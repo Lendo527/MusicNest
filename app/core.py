@@ -242,10 +242,13 @@ class PlayState:
         self._play_start_time: float = 0.0           # 当前曲开始时间戳（monotonic秒），用于本地进度估算
         self._pause_elapsed: float = 0.0             # 暂停时已播放的秒数，恢复时用于回退 _play_start_time
         self._loop_zero_count: int = 0               # 连续 position=0 计数，用于单曲循环检测防误判
+        self.source: str = "device"                  # R6-05: 状态来源 device / local（本机播放）
 
     def current_song(self) -> Optional[dict]:
+        # R6-09: 队列可能被脚本写入非 dict 元素，current_song 始终返回 dict/None
         if self.current_index is not None and 0 <= self.current_index < len(self.playlist):
-            return self.playlist[self.current_index]
+            song = self.playlist[self.current_index]
+            return song if isinstance(song, dict) else None
         return None
 
     def _get_next_index(self) -> Optional[int]:
@@ -315,9 +318,13 @@ class PlayState:
             ]
             offset = start
             truncated = True
+        else:
+            # R6-09: 非窗口分支同样过滤非 dict 元素，避免 state.playlist 出现字符串
+            playlist = [s for s in playlist if isinstance(s, dict)]
         return {
             "current_index": self.current_index,
             "song": song,
+            "source": self.source,
             "playlist_length": total,
             "playlist": playlist,
             "playlist_offset": offset,
@@ -599,16 +606,25 @@ _sleep_timer_remaining: int = 0  # 剩余秒数，用于前端轮询（duration 
 _sleep_timer_mode: str = ""  # 当前定时模式：duration / end_of_song / end_of_album
 _sleep_timer_target_album: str = ""  # end_of_album 模式记录目标专辑名
 _sleep_timer_start_song: str = ""  # 记录启动时的歌曲名（避免立即触发）
+_sleep_fade_active: bool = False  # R6-B2: 淡出进行中标志，duck/恢复不得把音量拉回去
+
+
+def is_sleep_fading() -> bool:
+    """R6-B2: 睡眠淡出是否正在执行（供 media_watcher 的 duck 仲裁使用）"""
+    return _sleep_fade_active
 
 
 async def _sleep_fade_out_and_stop(device_id: str) -> None:
     """B2: 睡眠定时到点淡出后停止（sleep_fade_seconds=0 时直接停止）
 
     淡出期间统一走这里设音量，避免其它音量写入把音量拉回去打断淡出。
+    R6-B2: 用 _sleep_fade_active 与 MediaWatcher 的 duck/restore 做仲裁。
     """
+    global _sleep_fade_active
     fade = int(config.get("sleep_fade_seconds", 10) or 0)
     client = await _check_miot()
     if client and device_id and fade > 0:
+        _sleep_fade_active = True
         try:
             start_vol = int(play_state.volume or 0)
             step = max(1, int(start_vol / max(1, fade)))
@@ -619,6 +635,8 @@ async def _sleep_fade_out_and_stop(device_id: str) -> None:
                 await asyncio.sleep(1)
         except Exception as e:
             logger.debug(f"[Timer] 淡出失败（继续停止）: {e}")
+        finally:
+            _sleep_fade_active = False
     if client and device_id:
         await client.stop_all_media(device_id)
 
@@ -1244,8 +1262,16 @@ def _parse_cn_number(text: str) -> Optional[int]:
 _MUTE_WORDS = ("静音", "关掉", "关闭", "关了", "别出声", "没声音")
 
 
+def _volume_from_command(arg: str, keyword: str = "") -> Optional[int]:
+    """R6-10: 从指令参数/命中关键词解析目标音量
+
+    单独说"静音"时 argument 为空，需要回退到关键词本身才能映射到 0。
+    """
+    return _parse_volume_argument(arg if (arg or "").strip() else keyword)
+
+
 def _parse_volume_argument(arg: str) -> Optional[int]:
-    """把音量指令参数解析成 0-100（无法解析返回 None）
+    """把音量指令参数解析成整数（可能超出 0-100，由调用方 clamp/提示）
 
     供语音执行链与 /api/voice/test 的"可执行性"判断共用，避免 dry-run
     说"命中"、真机却不动作。
@@ -1261,9 +1287,7 @@ def _parse_volume_argument(arg: str) -> Optional[int]:
     if val is None:
         nums = re.findall(r"\d+", text)
         val = int(nums[0]) if nums else None
-    if val is None:
-        return None
-    return max(0, min(100, val))
+    return val
 
 
 async def _play_online_song(
@@ -2155,9 +2179,10 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
         elif result.command.type == "set_volume":
             param = result.command.param
             arg = result.argument
+            parsed = None
             if param == "absolute":
-                # 支持中文数字（如"百分之三十" → 30）、阿拉伯数字与"静音/关掉"（R5-16）
-                parsed = _parse_volume_argument(arg)
+                # 支持中文数字（如"百分之三十" → 30）、阿拉伯数字与"静音/关闭音量"
+                parsed = _volume_from_command(arg, result.keyword)
                 vol = parsed if parsed is not None else play_state.volume
             elif param == "up":
                 vol = min(100, play_state.volume + 10)
@@ -2166,12 +2191,20 @@ async def _on_voice_message(device_id: str, msg: dict, _claimed: bool = False) -
             else:
                 vol = play_state.volume
 
+            # R6-10: 超范围明确 clamp，并把实际生效值告诉用户（不再静默）
+            clamped = min(100, max(0, vol))
+            if clamped != vol:
+                logger.info(f"[VoiceCmd] 音量 {vol} 超出 0-100，已限制为 {clamped}")
+                vol = clamped
             if miot_client:
                 await miot_client.set_volume(device_id, vol)
             async with _play_lock:
                 play_state.volume = vol
             logger.info(f"[VoiceCmd] 音量设置为: {vol} (arg={arg!r})")
-            result_text = f"音量已调到{vol}"
+            if parsed is not None and parsed > 100:
+                result_text = f"音量已调到{vol}（最大100）"
+            else:
+                result_text = f"音量已调到{vol}"
 
         elif result.command.type == "create_alarm":
             alarm_text = result.argument

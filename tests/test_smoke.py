@@ -10,20 +10,10 @@
 说明：测试使用临时目录作为 /data 与音乐库，不会触碰真实配置。
 """
 
-import os
-import tempfile
-
 import pytest
 from fastapi.testclient import TestClient
 
-# 必须在导入 app.main 之前设置环境变量（config/scanner 在导入期读取）
-_TMP = tempfile.mkdtemp(prefix="musicnest-test-")
-os.environ["CONFIG_PATH"] = os.path.join(_TMP, "config.yaml")
-os.environ["DB_PATH"] = os.path.join(_TMP, "test.db")
-os.environ["SCANNER_CACHE_FILE"] = os.path.join(_TMP, "songs_cache.json")
-os.environ["MUSIC_PATH"] = os.path.join(_TMP, "music")
-os.makedirs(os.environ["MUSIC_PATH"], exist_ok=True)
-
+# R6-13: 临时目录由 tests/conftest.py 统一定义，本文件不再覆盖环境变量
 from app.main import app  # noqa: E402
 
 

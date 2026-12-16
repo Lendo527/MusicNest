@@ -798,6 +798,10 @@ class MediaWatcher:
             return None
         try:
             from app import core as _core
+            # R6-B2: 睡眠淡出进行中不做 duck，否则会把正在下降的音量抬回 restore_to
+            if _core.is_sleep_fading():
+                logger.debug("[MediaWatcher] 睡眠淡出中，跳过 duck")
+                return None
             restore_to = int(getattr(_core.play_state, "volume", 50) or 50)
         except Exception:
             restore_to = 50
@@ -813,6 +817,14 @@ class MediaWatcher:
         """拦截后恢复音量（best-effort，失败只记日志）"""
         try:
             await asyncio.sleep(2.0)
+            # R6-B2: 淡出已开始/结束后不再恢复音量（淡出优先，避免把音量拉回去）
+            try:
+                from app import core as _core
+                if _core.is_sleep_fading():
+                    logger.debug("[MediaWatcher] 睡眠淡出中，取消音量恢复")
+                    return
+            except Exception:
+                pass
             await asyncio.wait_for(self._client.set_volume(device_id, restore_to), timeout=2.0)
             logger.info("[MediaWatcher] 音量已恢复为 %d", restore_to)
         except Exception as e:

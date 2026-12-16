@@ -10,6 +10,7 @@ import httpx
 import os
 import re
 import time
+from typing import Optional
 
 import app.core as core
 from app.core import (
@@ -47,6 +48,119 @@ from app.core import (
 
 
 router = APIRouter()
+
+
+# ===== R6-09: 在线 FLAC 试听 = "前 30 秒转 128K MP3" =====
+# 旧实现只透传前 3MB：2000kbps 的 FLAC 约 12 秒就"播完"，浏览器会当整首结束。
+# 这里按 URL 缓存转码结果，返回长度自洽的 audio/mpeg；MP3 源行为不变。
+PREVIEW_CACHE_DIR = Path(os.environ.get("DB_PATH", "/data/musicnest.db")).parent / "musicnest_preview"
+_PREVIEW_SOURCE_MAX = 12 * 1024 * 1024  # FLAC 前 12MB 足够覆盖 30 秒（含高码率）
+_PREVIEW_SECONDS = 30
+_preview_locks: dict[str, asyncio.Lock] = {}
+
+
+def _preview_cache_path(url: str) -> Path:
+    key = hashlib.md5(url.encode("utf-8")).hexdigest()[:16]
+    return PREVIEW_CACHE_DIR / f"{key}_30s.mp3"
+
+
+def _looks_like_flac(url: str, content_type: str = "") -> bool:
+    if "flac" in (content_type or "").lower():
+        return True
+    return url.split("?", 1)[0].lower().endswith(".flac")
+
+
+def _cleanup_preview_cache(max_age_days: int = 7) -> None:
+    """回收过期的试听转码缓存（失败忽略，不影响播放）"""
+    try:
+        cutoff = time.time() - max_age_days * 86400
+        for f in PREVIEW_CACHE_DIR.glob("*_30s.mp3"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+async def _transcode_preview_mp3(url: str, resp) -> Optional[Path]:
+    """把已打开的 FLAC 响应流截取前 12MB，转成 30 秒 128K MP3 并按 URL 缓存
+
+    返回缓存文件路径；失败返回 None（调用方回退到截断代理）。
+    """
+    target = _preview_cache_path(url)
+    if target.is_file():
+        with contextlib.suppress(OSError):
+            os.utime(target, None)
+        await resp.aclose()
+        return target
+
+    lock = _preview_locks.setdefault(target.name, asyncio.Lock())
+    async with lock:
+        if target.is_file():
+            await resp.aclose()
+            return target
+        PREVIEW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        src = target.with_name(target.name + ".part.src")
+        out = target.with_name(target.name + ".part")
+        try:
+            written = 0
+            with open(src, "wb") as fh:
+                async for chunk in resp.aiter_bytes():
+                    fh.write(chunk)
+                    written += len(chunk)
+                    if written >= _PREVIEW_SOURCE_MAX:
+                        break
+        except Exception as e:
+            logger.warning(f"[Preview] 读取 FLAC 源失败: {e}")
+            with contextlib.suppress(FileNotFoundError):
+                src.unlink()
+            await resp.aclose()
+            return None
+        finally:
+            await resp.aclose()
+
+        if not src.is_file() or src.stat().st_size == 0:
+            with contextlib.suppress(FileNotFoundError):
+                src.unlink()
+            return None
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(src), "-t", str(_PREVIEW_SECONDS), "-vn",
+                "-codec:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", str(out),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError:
+            logger.warning("[Preview] 未安装 ffmpeg，无法转码 FLAC 试听")
+            with contextlib.suppress(FileNotFoundError):
+                src.unlink()
+            return None
+        stderr = b""
+        try:
+            _, stderr = await proc.communicate()
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+        with contextlib.suppress(FileNotFoundError):
+            src.unlink()
+        if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+            logger.warning(
+                "[Preview] FLAC 30s 转码失败: code=%s stderr=%s",
+                proc.returncode, (stderr or b"")[-500:].decode("utf-8", errors="replace"),
+            )
+            with contextlib.suppress(FileNotFoundError):
+                out.unlink()
+            return None
+        os.replace(out, target)  # 原子替换：存在即完整
+        logger.info(f"[Preview] FLAC 30s 试听已转码: {target.name} size={target.stat().st_size}")
+        _cleanup_preview_cache()
+        return target
 
 
 @router.post("/api/search")
@@ -515,7 +629,10 @@ async def api_music_preview(request: Request, url: str = "") -> Response:
         return JSONResponse({"code": 1, "msg": "试听 URL 不在白名单"}, status_code=403)
     headers = dict(KUWO_HEADERS)
     range_header = request.headers.get("range")
-    if range_header:
+    # R6-09: FLAC 走"前 30 秒转 MP3"，从头拉取，不能带 Range（否则只拿到中段无法转码）
+    url_is_flac = _looks_like_flac(url)
+    range_from_zero = bool(range_header) and range_header.strip().startswith("bytes=0-")
+    if range_header and not url_is_flac:
         headers["Range"] = range_header
     client = await _get_proxy_client()
     resp = None
@@ -527,6 +644,21 @@ async def api_music_preview(request: Request, url: str = "") -> Response:
             return JSONResponse({"code": 1, "msg": f"音源返回{resp.status_code}"}, status_code=502)
 
         media_type = resp.headers.get("content-type", "audio/mpeg")
+        # R6-09: FLAC（含 FLAC-only 曲目）先转 30 秒 128K MP3；失败再回退截断代理
+        if _looks_like_flac(url, media_type) and (not range_header or range_from_zero):
+            cached = await _transcode_preview_mp3(url, resp)
+            if cached:
+                return FileResponse(
+                    str(cached), media_type="audio/mpeg",
+                    headers={"Cache-Control": "private, max-age=3600"},
+                )
+            logger.info("[Preview] FLAC 转码不可用，回退截断代理: %s", url.split("?", 1)[0])
+            req = client.build_request("GET", url, headers=dict(KUWO_HEADERS))
+            resp = await client.send(req, stream=True)
+            if resp.status_code not in (200, 206):
+                await resp.aclose()
+                return JSONResponse({"code": 1, "msg": f"音源返回{resp.status_code}"}, status_code=502)
+            media_type = resp.headers.get("content-type", "audio/flac")
         # R5-15: 只透传与"实际发送字节"自洽的头。
         # 旧实现把源站 content-range（整首 55MB）原样透传、content-length 却改成 3MB，
         # 浏览器会按 55MB 等待/seek，FLAC 试听必然中断。

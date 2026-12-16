@@ -41,20 +41,38 @@ class PluginManager:
         self._provider_source: dict[str, str] = {}  # provider.name -> 插件文件名
         self._loaded: set[str] = set()  # 已尝试加载的插件文件名（避免重复 import）
         self._available: Optional[list[str]] = None  # discover() 进程级缓存
+        self._available_mtime: Optional[tuple] = None  # R6-12: 目录签名，变化时失效缓存
+        self._initialized = False  # R6-A5: 启动/配置后只自动加载一次
         self._empty_logged = False
 
     def discover(self) -> list[str]:
-        """扫描插件目录，返回可用的插件名称列表（结果缓存）"""
-        if self._available is not None:
-            return list(self._available)
-        available = []
+        """扫描插件目录，返回可用的插件名称列表（R6-12: 目录/文件变化时自动失效）"""
         plugins_path = Path(self._plugins_dir)
-        if plugins_path.exists():
-            for py_file in plugins_path.glob("*.py"):
-                if py_file.name.startswith("_"):
-                    continue
-                available.append(py_file.stem)
+        try:
+            exists = plugins_path.exists()
+            dir_mtime = plugins_path.stat().st_mtime_ns if exists else 0
+        except OSError:
+            exists, dir_mtime = False, 0
+        files = []
+        if exists:
+            try:
+                files = [
+                    p for p in plugins_path.glob("*.py")
+                    if not p.name.startswith("_")
+                ]
+            except OSError:
+                files = []
+        # 目录 mtime 在部分文件系统上不可靠，签名同时纳入文件数与文件 mtime
+        try:
+            max_file_mtime = max((p.stat().st_mtime_ns for p in files), default=0)
+        except OSError:
+            max_file_mtime = 0
+        signature = (dir_mtime, len(files), max_file_mtime)
+        if self._available is not None and signature == self._available_mtime:
+            return list(self._available)
+        available = sorted(p.stem for p in files)
         self._available = available
+        self._available_mtime = signature
         return list(available)
 
     def load_plugin(self, plugin_name: str) -> bool:
@@ -134,7 +152,13 @@ class PluginManager:
             to_load = [n for n in configured if n in available] if configured else available
         else:
             to_load = [n for n in enabled_list if n in available]
-            unknown = [n for n in enabled_list if n not in available]
+            # R6-12: search_sources 里可能同时写内置音源名（kuwo/netease）和插件文件名，
+            # 内置名不是"缺失的插件"，不能再对它们打 WARNING。
+            from app.search import BUILTIN_PROVIDER_NAMES
+            unknown = [
+                n for n in enabled_list
+                if n not in available and n not in BUILTIN_PROVIDER_NAMES
+            ]
             if unknown:
                 logger.warning(f"[Plugins] 插件不在可用列表中: {unknown}（可用: {available}）")
 
@@ -157,14 +181,23 @@ class PluginManager:
         enabled = set(enabled_list or []) or available
         for name in list(self._providers):
             source_file = self._provider_source.get(name, name)
-            if source_file not in enabled:
+            # R6-12: 插件文件被删除后也要回收，不能只处理 available & enabled
+            if source_file not in available or source_file not in enabled:
                 self._providers.pop(name, None)
                 self._provider_source.pop(name, None)
                 unregister_provider(name)
                 logger.info(f"[Plugins] 音源已停用: {name}")
         for plugin_name in available & enabled:
             self._loaded.discard(plugin_name)
+        self._initialized = True
         self.load_all(list(enabled))
+
+    def ensure_loaded(self) -> dict[str, SearchProvider]:
+        """R6-A5: 幂等初始化入口（启动/首次读取注册中心时各只走一次）"""
+        if self._initialized:
+            return self._providers
+        self._initialized = True
+        return self.load_all()
 
     def get_provider(self, name: str) -> Optional[SearchProvider]:
         """获取指定音源的 provider"""
@@ -192,8 +225,8 @@ plugin_manager = PluginManager()
 
 
 def ensure_plugins_loaded() -> None:
-    """R5-A1: 启动期加载一次插件音源（失败降级为内置两源，不影响服务启动）"""
+    """R5-A1/R6-A5: 启动期加载一次插件音源（失败降级为内置两源，不影响服务启动）"""
     try:
-        plugin_manager.load_all()
+        plugin_manager.ensure_loaded()
     except Exception as e:
         logger.warning(f"[Plugins] 启动期加载失败（忽略）: {e}")

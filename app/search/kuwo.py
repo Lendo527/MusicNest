@@ -62,6 +62,7 @@ async def _get_client(timeout: float = 10.0) -> httpx.AsyncClient:
         if _shared_client is None or _shared_client.is_closed:
             _shared_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(timeout),
+                follow_redirects=True,  # R6-12: 酷我部分接口返回 301，跟随跳转避免误判失败
                 headers={"User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36",
                          "Referer": "http://www.kuwo.cn/"}
             )
@@ -422,11 +423,20 @@ async def query_song_by_id(song_id: str, timeout: float = 10.0) -> Optional[Sear
         url = f"https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId={safe_id}&httpsStatus=1"
         resp = await client.get(url, timeout=httpx.Timeout(timeout))
         data = resp.json()
-        if data.get("status") != 200:
-            logger.warning(f"[Kuwo] query_song_by_id 失败: id={pure_id}, status={data.get('status')}")
+        if not isinstance(data, dict):
             return None
-        song_data = data.get("data", {})
+        song_data = data.get("data") or {}
+        if not isinstance(song_data, dict):
+            song_data = {}
         song_name = (song_data.get("songName") or "").strip()
+        # R6-12: 部分歌曲 ID 返回 status=301（重定向/字段变更），只要 data 里有歌名就照常使用
+        status = data.get("status")
+        if not song_name and status not in (200, "200"):
+            logger.warning(f"[Kuwo] query_song_by_id 失败: id={pure_id}, status={status}")
+            return None
+        if not song_name:
+            logger.warning(f"[Kuwo] query_song_by_id 返回空歌曲信息: id={pure_id}, status={status}")
+            return None
         artist_name = (song_data.get("artist") or "").strip()
         album_name = (song_data.get("album") or "").strip()
         cover_url = song_data.get("pic") or song_data.get("albumPic") or ""

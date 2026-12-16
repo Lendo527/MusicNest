@@ -787,6 +787,7 @@ Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secre
   - 未做：A5（`load_all()` 已是幂等 + `_loaded` 缓存，移除会破坏设置页即时启停，不改）、
     C1（前端 EventSource 实时事件：现有 5s 轮询 + SSE 接口并存，改造收益低且需真机联调）、
     B2（静音淡出/duck 仲裁：需要真机验证音量曲线与 TTS 抢占，避免把闹钟淡出做成哑音）。
+  - 后续：以上 A5/C1/B2 已在第七轮第一批（v0.0.96）以"收敛加载 / 前端 SSE / 逻辑级仲裁"落地。
 
 ### 本轮手工验证步骤
 
@@ -803,6 +804,88 @@ Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secre
 7. 酷我歌曲下载后 `.lrc` 首行为 `[00:00.00]`，播放页歌词能滚动。
 
 > 说明：本版仍无鉴权，仅限内网单用户使用；所有新增接口不改变该安全边界。
+
+---
+
+## 🔧 第七轮第一批（2026-12-16，v0.0.96）
+
+按第六轮三份报告的遗留项，落地 7 个缺陷 + 7 个优化 + 3 个第二迭代项，共 17 项。
+仍保持"个人内网自用"边界：不引入鉴权/多用户/公网暴露，`search_sources` 与插件
+启停语义不变（设置页保存后仍即时生效）。
+
+### 缺陷（R6-07 ~ R6-13）
+
+- **R6-07 当前播放曲"下一首播放"文案**：前端优先使用后端 `msg`（当前曲会提示
+  "当前播放歌曲无需移动"），并把该行按钮置灰，不再出现"提示已加入但队列没变"。
+- **R6-08 闹钟参数严格化**：`POST /api/alarm` 的 `hour/minute` 改为 `type(...) is int`，
+  浮点 `7.9`、字符串 `"7"`、布尔值一律返回"必须是整数"，不再静默截断。
+- **R6-09 播放队列元素类型**：`/api/player/playlist` 的 `set/insert/move_next` 统一过滤
+  非 dict 元素；`current_song()` 与非窗口 `state.playlist` 也只返回对象，`state.song`
+  不再可能变成字符串（避免前端"未知歌曲"与设备播放 `AttributeError`）。
+- **R6-10 SSE 首帧/心跳**：订阅后立即 `yield ": connected"`，keep-alive 25s → **10s**，
+  反向代理/HA REST 传感器不再把"首事件前 0 字节"判为空响应。
+- **R6-11 Service Worker 指纹**：`/sw.js` 的 `CACHE_NAME` 注入 `__version__`
+  （`musicnest-shell-0.0.96`），发版即换名，`activate` 会清掉旧 shell。
+- **R6-12 `search_sources` 边界**：
+  - `load_all()` 区分"内置音源名（kuwo/netease）"与"插件文件名"，
+    按 README 写 `["kuwo","netease"]` 不再打"插件不在可用列表"WARNING；
+  - `discover()` 缓存签名纳入目录 mtime、文件数与文件 mtime，插件目录变化即失效；
+  - `apply_enabled()` 同时回收"插件文件已被删除"的 Provider，无需重启。
+- **R6-13 测试隔离与契约**：`tests/conftest.py` 成为唯一临时路径来源（不再 `setdefault`，
+  且 session 级 fixture 发现其它测试覆盖即失败）；新增路由契约断言（119 个 path+method）。
+
+### 优化（R6-05、R6-09、R6-10、R6-11、R6-12、R6-14、R6-15）
+
+- **R6-05 本机播放状态回写**：`/api/player/state` 增加 `source`（`device`/`local`），
+  本机播放时回写 `current_index/is_playing/volume`；前端本机播放中忽略
+  `source!=local` 的设备旧状态（避免封面/歌名跳变），关闭本机播放回到 `device`。
+  仪表盘、HA、多端因此看到同一首歌。
+- **R6-09 FLAC 30 秒试听**：`/api/music/preview` 对 FLAC 源改为"拉前 12MB → ffmpeg
+  转 30 秒 128K MP3 并按 URL 缓存"，返回 `audio/mpeg`，长度/`Range` 自洽；
+  128K/320K MP3 行为不变；转码失败自动回退原有截断代理；`.part` 文件不残留。
+- **R6-10 语音音量短语**：新增"静音/静音模式/别出声/关闭音量"映射 0；
+  "音量调大/调小、大点声/小点声、增大/减小"走 `up/down`；`音量调到150`
+  试说提示"将限制为 100"，执行结果说明实际生效音量（不再静默 clamp）。
+- **R6-11 错误条保留**：只有"同 URL 前缀请求成功"或后台轮询恢复才清除；
+  用户操作失败条保留 30s 或手动关闭/重试；后台轮询首次抖动不弹条，连续 2 次才提示；
+  服务恢复用轻量 toast 代替清掉用户错误条。
+- **R6-12 按 `music_id` 下载**：有 ID 就以 ID 为准，ID 查询失败只按 ID 在搜索结果里兜底，
+  不再接受"标题恰好相同"的其它歌曲；酷我 ID 接口返回 301/字段变化时按 `data` 解析；
+  失败明确提示"歌曲 ID 解析失败，可稍后重试"，不会下载错误歌曲。
+- **R6-14 歌词偏移**：键改为"相对音乐库路径|文件大小"，写入时先 delete 再赋值（真 LRU），
+  超 300 条按最近使用淘汰；同文件大小唯一命中时改名后仍可恢复偏移；旧绝对路径键自动迁移。
+- **R6-15 仪表盘下载统计**：卡片改为"新增完成"，下方补一行
+  "另：已跳过 X · 已升级 Y · 已取消 Z"，与下载管理页 7 项口径可对账。
+
+### 第二迭代（R6-A5、R6-C1、R6-B2）
+
+- **R6-A5 插件加载收敛**：`get_all_providers()` 内部调用 `plugin_manager.ensure_loaded()`
+  （幂等），删除 `routers/download.py` 中 4 处每请求 `load_all()`；启动期
+  `ensure_plugins_loaded()` 与配置变更 `apply_enabled()` 仍是仅有的两条加载路径，
+  设置页即时启停与 A1 的内置 Provider 初始化不受影响。
+- **R6-C1 前端消费 SSE**：`initEventStream()` 订阅 `/api/events/stream`，
+  下载完成/失败、设备离线即时 toast 并刷新对应列表；连续 3 次断线后关闭，
+  保留现有 3~5s 轮询兜底。
+- **R6-B2 睡眠淡出与 duck 仲裁**：`_sleep_fade_out_and_stop()` 期间置
+  `_sleep_fade_active`，MediaWatcher 的 `_duck_volume`/`_restore_volume_later`
+  检测到淡出中直接跳过，避免把音量抬回去打断淡出；duck 仍由
+  `tts_duck_enabled/tts_duck_volume` 开关控制。无真机，本项为**逻辑级 + 单测**。
+
+### 本版手工验证步骤
+
+1. `pytest -q tests --cov=app --cov-fail-under=30`（136 passed，覆盖率 34%）、
+   `pyflakes app tests`（0 行）、`node --check app/static/js/app.js`。
+2. 启动服务冒烟：`/api/status`、`/api/player/state`（含 `source`）、
+   `/api/player/local-state`、`/api/search/providers`、`/api/events/stream`
+   （首包 `: connected`）、`/sw.js`（缓存名含版本）、`/api/alarm`（浮点 hour → code 1）。
+3. 语音试说：`静音`、`关闭音量`、`音量调大`、`音量调小`、`音量调到150`
+   → `executable:true`，150 带"限制为 100"提示；真机执行音量为实际值。
+4. FLAC-only 曲目试听 ≥30 秒；MP3 试听行为不变；试听停止后无 `.part` 残留。
+5. 队列面板对当前曲点"下一首播放" → 提示"当前播放歌曲无需移动"且按钮置灰。
+6. 本机播放时另一标签页看到同一首歌；有设备时标题/封面不再跳变；关闭本机播放回设备模式。
+
+> 真机/外网无法验证的项：FLAC 实际出声、语音音量真机生效、duck 音量曲线、
+> 小爱设备离线事件均为**逻辑级**验证（假对象/单测），需在真实设备上回归。
 
 ---
 

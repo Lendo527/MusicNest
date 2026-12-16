@@ -52,16 +52,13 @@ async def api_monitor_messages(limit: int = 50) -> dict:
 async def api_alarm_create(body: dict) -> dict:
     """创建闹钟"""
     alarm_id = str(uuid.uuid4())[:8]
-    # M-5/R5-12: 非法或布尔型 hour/minute 不再 500，也不再被 int() 静默变成 1
+    # M-5/R5-12/R6-08: 严格整数——布尔/浮点/字符串不再被 int() 静默截断
     raw_hour = body.get("hour", 8)
     raw_minute = body.get("minute", 0)
-    if isinstance(raw_hour, bool) or isinstance(raw_minute, bool):
+    if type(raw_hour) is not int or type(raw_minute) is not int:
         return {"code": 1, "msg": "hour/minute 必须是整数"}
-    try:
-        hour = int(raw_hour)
-        minute = int(raw_minute)
-    except (TypeError, ValueError):
-        return {"code": 1, "msg": "hour/minute 必须是整数"}
+    hour = raw_hour
+    minute = raw_minute
     days = body.get("days", [])  # 0=Mon ... 6=Sun
     song_index = body.get("song_index")
     song_hint = body.get("song_hint", "")
@@ -479,8 +476,13 @@ def _dry_run_executable(match) -> tuple[bool, str]:
     cmd_type = match.command.type
     arg = (match.argument or "").strip()
     if cmd_type == "set_volume" and (match.command.param or "absolute") == "absolute":
-        if core._parse_volume_argument(arg) is None:
+        parsed = core._volume_from_command(arg, match.keyword)
+        if parsed is None:
             return False, "命中但参数无法解析为 0-100 音量（可加“静音/百分之三十”等说法）"
+        if parsed > 100:
+            return True, "音量将限制为 100"
+        if parsed < 0:
+            return True, "音量将限制为 0"
     if cmd_type == "create_alarm":
         if not core._parse_alarm_from_query(arg):
             return False, "命中但未解析出具体时间（可加“早上七点半”等说法）"

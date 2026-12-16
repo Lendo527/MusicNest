@@ -1029,9 +1029,10 @@
                         <div class="d-flex justify-content-around text-center">
                             <div><div class="stat-value" id="dashDlWaiting" style="font-size:1.3rem;">-</div><div class="stat-label">等待</div></div>
                             <div><div class="stat-value text-info" id="dashDlLoading" style="font-size:1.3rem;">-</div><div class="stat-label">进行中</div></div>
-                            <div><div class="stat-value text-success" id="dashDlSuccess" style="font-size:1.3rem;">-</div><div class="stat-label">已完成</div></div>
+                            <div><div class="stat-value text-success" id="dashDlSuccess" style="font-size:1.3rem;" title="仅统计新增成功的任务（跳过/升级见下方摘要）">-</div><div class="stat-label">新增完成</div></div>
                             <div><div class="stat-value text-danger" id="dashDlError" style="font-size:1.3rem;">-</div><div class="stat-label">失败</div></div>
                         </div>
+                        <div class="small text-muted mt-2" id="dashDlExtra"></div>
                     </div>
                 </div>
             </div>

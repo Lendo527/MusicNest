@@ -31,6 +31,16 @@ from app.core import (
 
 router = APIRouter()
 
+
+def _coerce_song_list(value):
+    """R6-09: 队列元素必须是 dict；脚本/第三方传入字符串等直接过滤掉
+
+    返回 None 表示"不是数组"，返回 [] 表示"数组里没有合法元素"。
+    """
+    if not isinstance(value, list):
+        return None
+    return [s for s in value if isinstance(s, dict)]
+
 # N-9: 外部播放匹配缓存（song_name -> (ts, matched_song, matched_index)）
 _external_match_cache: dict[str, tuple[float, object, object]] = {}
 
@@ -291,6 +301,10 @@ async def api_player_local_state(body: dict) -> dict:
             volume = min(max(int(raw_volume), 0), 100)
         except (TypeError, ValueError):
             return {"code": 1, "msg": "volume 必须是 0-100 的整数"}
+    # R6-05: 关闭本机播放时前端传 source=device，状态回到设备模式
+    source = body.get("source", None)
+    if source is not None and source not in ("local", "device"):
+        return {"code": 1, "msg": "source 只能是 local 或 device"}
 
     async with _play_lock:
         playlist = play_state.playlist or []
@@ -320,6 +334,10 @@ async def api_player_local_state(body: dict) -> dict:
             play_state._play_start_time = time.monotonic() if is_playing else 0.0
         if volume is not None:
             play_state.volume = volume
+        if source is not None:
+            play_state.source = source
+        elif raw_idx is not None or filepath:
+            play_state.source = "local"
         core._schedule_play_state_save()
     return {"code": 0, "data": play_state.get_state_dict(0)}
 
@@ -332,12 +350,12 @@ async def api_player_play(body: dict) -> dict:
     避免阻塞 /api/player/state 等读接口。
     """
     song_index = body.get("song_index", 0)
-    songs = body.get("songs", None)
+    songs = _coerce_song_list(body.get("songs", None))
     device_id = body.get("device_id", None)
 
     # 更新歌单（playlist 赋值在锁内，防与语音指令并发修改竞态）
     async with _play_lock:
-        if songs and isinstance(songs, list) and len(songs) > 0:
+        if songs and len(songs) > 0:
             play_state.playlist = songs
         elif not play_state.playlist:
             # 自动加载全部歌曲
@@ -351,6 +369,7 @@ async def api_player_play(body: dict) -> dict:
             return {"code": 1, "msg": f"歌曲索引越界: {song_index}"}
 
         play_state.current_index = song_index
+        play_state.source = "device"
 
         # 确定播放设备
         if device_id:
@@ -472,6 +491,7 @@ async def api_player_next() -> dict:
             return {"code": 0, "data": play_state.get_state_dict(), "msg": "播放列表已结束，可以说「播放XXX」来搜索新歌曲"}
 
         play_state.current_index = next_idx
+        play_state.source = "device"
         device = play_state.device_id
         song = play_state.current_song() or {}
         if device and core.miot_client:
@@ -504,6 +524,7 @@ async def api_player_prev() -> dict:
                 return {"code": 0, "data": play_state.get_state_dict(), "msg": "没有上一曲"}
         else:
             play_state.current_index = prev_idx
+            play_state.source = "device"
             replay_idx = prev_idx
             device = play_state.device_id
             song = play_state.current_song() or {}
@@ -554,8 +575,8 @@ async def api_player_playlist(body: dict) -> dict:
     action = body.get("action", "set")
     async with _play_lock:
         if action == "set":
-            songs = body.get("songs", [])
-            if not isinstance(songs, list):
+            songs = _coerce_song_list(body.get("songs", []))
+            if songs is None:
                 return {"code": 1, "msg": "songs 必须是数组"}
             play_state.playlist = songs
             if play_state.current_index is not None and play_state.current_index >= len(songs):
@@ -563,9 +584,9 @@ async def api_player_playlist(body: dict) -> dict:
                 play_state.stop_playing()
         elif action == "insert":
             # 插入到指定位置（默认插到当前歌曲之后，即"下一首播放"）
-            songs = body.get("songs", [])
-            if not isinstance(songs, list) or not songs:
-                return {"code": 1, "msg": "songs 必须是非空数组"}
+            songs = _coerce_song_list(body.get("songs", []))
+            if not songs:
+                return {"code": 1, "msg": "songs 必须是非空数组（且元素为对象）"}
             # Q-15: 队列为空/未播放时插到 0 号位（旧实现 (None or 0)+1 会插到 1 号位）
             default_index = (play_state.current_index + 1) if isinstance(play_state.current_index, int) else 0
             try:
@@ -582,9 +603,9 @@ async def api_player_playlist(body: dict) -> dict:
         elif action == "move_next":
             # R4-07: 队列中已有该曲时"移动到下一首"（先移除原位置，再插到当前曲之后），
             # 避免同一首歌在队列里出现两份；mode=copy 时保留旧的复制语义。
-            songs = body.get("songs", [])
-            if not isinstance(songs, list) or not songs:
-                return {"code": 1, "msg": "songs 必须是非空数组"}
+            songs = _coerce_song_list(body.get("songs", []))
+            if not songs:
+                return {"code": 1, "msg": "songs 必须是非空数组（且元素为对象）"}
             mode = str(body.get("mode", "move")).lower()
 
             def _key(item: dict) -> str:

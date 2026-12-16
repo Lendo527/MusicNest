@@ -158,12 +158,8 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
         return {"code": 1, "msg": "缺少 keyword", "data": []}
 
     # A1: 一律走 Provider 注册中心（新增音源只需注册/放插件目录）
+    # R6-A5: 插件加载已收敛到注册中心入口，端点不再各自 load_all()
     from app.search import get_all_providers
-    from app.search.plugin_manager import plugin_manager
-    try:
-        plugin_manager.load_all()  # 幂等：已加载的插件重复 load 会覆盖同名 provider
-    except Exception as e:
-        logger.debug(f"[Search] 插件音源加载失败（忽略）: {e}")
     providers = get_all_providers()
 
     # 兼容前端历史参数：source=all/kuwo/netease，也可能是插件名
@@ -261,11 +257,6 @@ async def api_search_online(keyword: str = "", search_type: str = "song", source
 async def api_search_providers() -> dict:
     """A2: 音源能力表（前端音质下拉/徽标由能力表驱动，新增音源无需改前端）"""
     from app.search import get_all_providers
-    from app.search.plugin_manager import plugin_manager
-    try:
-        plugin_manager.load_all()
-    except Exception:
-        pass
     out = []
     for name, provider in get_all_providers().items():
         caps = getattr(provider, "capabilities", {}) or {}
@@ -279,11 +270,6 @@ async def api_artist_detail(source: str, artist_id: str) -> dict:
     try:
         # A1: 走 Provider 注册中心（插件音源同样可用）
         from app.search import get_all_providers
-        from app.search.plugin_manager import plugin_manager
-        try:
-            plugin_manager.load_all()
-        except Exception:
-            pass
         provider = get_all_providers().get(source)
         if provider is None:
             return {"code": 1, "msg": f"不支持的音源: {source}"}
@@ -300,11 +286,6 @@ async def api_album_detail(source: str, album_id: str) -> dict:
     try:
         # A1: 走 Provider 注册中心
         from app.search import get_all_providers
-        from app.search.plugin_manager import plugin_manager
-        try:
-            plugin_manager.load_all()
-        except Exception:
-            pass
         provider = get_all_providers().get(source)
         if provider is None:
             return {"code": 1, "msg": f"不支持的音源: {source}"}

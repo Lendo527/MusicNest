@@ -62,9 +62,22 @@ def get_provider(name: str) -> Optional[SearchProvider]:
 
 
 def get_all_providers() -> dict[str, SearchProvider]:
-    """获取所有已注册的提供者（A2：首次调用时自动初始化内置 Provider）"""
+    """获取所有已注册的提供者（A2/R6-A5：内置 Provider + 插件音源统一在此初始化）"""
     _ensure_init()
+    _ensure_plugins()
     return dict(_PROVIDERS)
+
+
+def _ensure_plugins() -> None:
+    """R6-A5: 插件加载收敛到注册中心入口，调用方不再各自 load_all()
+
+    失败降级为内置音源；ensure_loaded 幂等，不会每个请求都重新扫描插件目录。
+    """
+    try:
+        from app.search.plugin_manager import plugin_manager
+        plugin_manager.ensure_loaded()
+    except Exception as e:
+        logger.debug("[Search] 插件音源初始化失败（忽略）: %s", e)
 
 
 def _init_default_providers() -> None:

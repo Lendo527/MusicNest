@@ -105,12 +105,14 @@ async def api_events_stream():
 
     async def _gen():
         try:
+            # R6-10: 立即发一条注释帧，避免反向代理/HA 传感器把"首事件前无字节"判为空响应
+            yield ": connected\n\n"
             # 先补发最近 20 条，避免订阅后看不到刚发生的事件
             for item in get_recent(20):
                 yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             while True:
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=25)
+                    item = await asyncio.wait_for(queue.get(), timeout=10)
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"
                     continue
