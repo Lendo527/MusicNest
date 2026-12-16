@@ -159,12 +159,15 @@ def test_aclose_all_releases_plugins():
 
 
 def test_settings_page_exposes_source_controls():
-    """R6-A9: 单文件前端无构建链，用源码契约护栏保证设置页入口存在"""
+    """R6-A9: 前端无构建链，用源码契约护栏保证设置页入口存在（R6-A11 后扫全部模块）"""
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
     html = (root / "app" / "templates" / "index.html").read_text(encoding="utf-8")
-    js = (root / "app" / "static" / "js" / "app.js").read_text(encoding="utf-8")
+    js = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((root / "app" / "static" / "js").rglob("*.js"))
+    )
     assert 'id="cfgSearchSources"' in html
     assert 'id="cfgNeteaseEnabled"' in html
     assert "loadSearchSources" in js

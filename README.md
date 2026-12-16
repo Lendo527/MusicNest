@@ -21,7 +21,7 @@
 MusicNest 是一个运行在 NAS / 服务器上的 Docker 化音乐管理服务，把你的本地音乐库（按 `歌手/专辑/歌曲` 多层目录组织）接入小米生态：通过**小爱同学语音指令**或**Web 管理界面**即可在小爱音箱上播放 NAS 上的音乐，并支持**在线搜索下载**（酷我 / 网易云）以补充曲库。
 
 - **后端**：FastAPI + uvicorn + asyncio（Python 3.11+）
-- **前端**：单文件 HTML + Bootstrap 5 + 原生 JS（无构建步骤，零依赖）；Bootstrap CSS/JS/Icons 已内置到 `app/static/vendor/`，NAS 断外网也能正常布局与弹窗
+- **前端**：单页 HTML + Bootstrap 5 + 原生 ESM 模块（无构建步骤，零依赖）；Bootstrap CSS/JS/Icons 已内置到 `app/static/vendor/`，NAS 断外网也能正常布局与弹窗
 - **设备侧**：小米 MiOT / MiNA HTTP API（设备控制、播放、UBus 请求）
 - **运行**：Docker / docker compose（含静态编译 ffmpeg）
 
@@ -388,9 +388,13 @@ musicnest/
 │   │   ├── worker.py        # 下载 worker（封面+歌词+ID3）
 │   │   └── tracker.py       # SQLite 任务追踪
 │   ├── templates/
-│   │   └── index.html       # 单文件前端
+│   │   └── index.html       # 单页前端（9 个视图 section，内联事件走 window.MN）
 │   └── static/
-│       ├── js/app.js        # 前端逻辑（ESM）
+│       ├── js/
+│       │   ├── app.js       # 前端入口（模块装配 + init）
+│       │   ├── bridge.js    # window.MN 内联事件桥接（键集合与拆分前一致）
+│       │   ├── core/        # 基础设施：api / ui / events(SSE) / views(注册表)
+│       │   └── views/       # 按页面与功能拆分的 ESM 视图模块
 │       ├── vendor/          # Bootstrap CSS/JS/Icons + 字体（离线内置，无 CDN 依赖）
 │       ├── musicnest-logo.svg
 │       ├── musicnest-logo.png
@@ -1107,6 +1111,73 @@ Webhook 配置：`webhook_enabled: true`、`webhook_url`、可选 `webhook_secre
 
 > 沙箱无小爱音箱、无小米账号、无法访问酷我/网易云 CDN：真机出声与音源联调需在设备侧回归；
 > 本次为纯搬迁，AST 级逐语句比对 212 条顶层语句（归一化 `_core.X` → `X`）完全一致。
+
+---
+
+## 🧱 第七轮第三批 B（2026-12-16，v0.1.0）
+
+按第六轮报告的 **R6-A11（前端视图注册表 / 拆模块，立项级）** 落地：把
+`app/static/js/app.js`（6406 行）按视图/功能拆成原生 ESM 模块，**不引入构建链**，
+`index.html` 的内联事件继续只认 `window.MN`，业务行为与接口契约不变。
+
+### 模块划分（16 个模块 + 入口）
+
+| 模块 | 职责 |
+|---|---|
+| `app/static/js/app.js` | 入口：导入各模块、启动导航与 `init()`、初始化窄屏卡片表格 |
+| `app/static/js/bridge.js` | `window.MN` 内联事件桥接；键集合与拆分前逐项一致（158 个） |
+| `core/api.js` | `api()` 请求封装、超时/取消、失败分类与重试条 |
+| `core/ui.js` | 通用 UI（Toast、转义、时间格式、窄屏侧栏/播放器面板、卡片化表格、内网提示） |
+| `core/events.js` | SSE 订阅与实时事件 → toast/刷新（断线自动回退轮询） |
+| `core/views.js` | 视图注册表 `{id,title,icon,init}` 的 `registerView/getView/listViews` |
+| `views/index.js` | 注册 9 个视图及其切页刷新函数 |
+| `views/nav.js` | 侧边栏导航：注册表驱动切页（未保存确认、设备横幅、曲库预热、下载轮询开关不变） |
+| `views/dashboard.js` | 仪表盘、状态点、最近事件 |
+| `views/devices.js` | 设备管理、扫码/密码登录、拦截诊断 |
+| `views/music.js` | 音乐库：歌曲/歌手/专辑视图、扫描、分页、重复歌曲、收藏实体、删歌 |
+| `views/player.js` | 播放控制、进度/拖动、播放队列、本机播放、收藏、批量播放 |
+| `views/lyrics.js` | 歌词面板、偏移持久化与同步 |
+| `views/playlist.js` | 歌单与智能歌单 CRUD |
+| `views/download.js` | 在线搜索/试听/下载、下载管理、歌单监听、Cookie 校验 |
+| `views/voice.js` | 语音指令 CRUD、语音测试、睡眠定时、闹钟 |
+| `views/settings.js` | 设置读写、导入导出、备份恢复、日志、更新检查 |
+
+### 关键约束
+
+- **无构建链**：浏览器直接加载 ES Module，模块之间 `import/export`；`index.html`
+  仍是唯一页面，只把 `<script type="module" src="/static/js/app.js">` 作为入口。
+- **内联事件不变**：`onclick="MN.xxx(...)"` 全部保留；`bridge.js` 定义 158 个键，
+  `index.html` 与各模块引用的 `MN.xxx` 缺失为 **0**。
+- **共享状态只有一份**：`songsCache` / `filteredCache` / `favoritePaths` / `_localSongKeys`
+  / `_musicRootCache` / `qrPollTimer` 等可变状态仍只在所属模块声明，跨模块写入走
+  `setXxx()`，读侧用 ESM live binding，避免"两份状态"。
+- **切页刷新不变**：9 个 `page-*` section 与侧边栏 `data-page` 一一对应，注册表的
+  `init` 保持原有刷新顺序；下载管理页启动轮询、其他页停止轮询的逻辑不变。
+- **PWA 离线壳**：`/sw.js` 的预缓存清单补齐所有 JS 模块（仍为 network-first，
+  `/api/` 直连），避免升级后离线只缓存了入口导致模块 404。
+
+### 新增护栏
+
+- `tests/test_frontend_modules.py`（5 条）：`MN` 桥接覆盖 index.html + 模块内引用；
+  视图注册表 id 与 `page-<id>` section、`data-page` 完全一致；入口行数上限
+  （<=120 行，防止回涨）；所有 `import` 相对路径存在且无 CommonJS 写法；
+  逐模块用 `node --input-type=module --check` 做 ESM 语法检查。
+- CI 的 JS 检查从"只 check app.js"改为**逐模块按 ESM 解析**。
+
+### 本版手工验证步骤
+
+1. `pytest -q tests`（209 passed）、`pyflakes app tests`（0 行）、
+   逐模块 `node --input-type=module --check`。
+2. 接口冒烟：`/healthz`、`/api/status`、`/api/config`、`/api/player/state`、
+   `/api/music/songs`、`/api/search/providers`、`/api/alarm`、`/api/voice/commands`。
+3. Headless Chrome 走查：仪表盘 / 音乐库（歌曲、歌手、专辑、歌手弹窗、专辑弹窗）/
+   在线下载 / 下载管理 / 语音指令 / 设置 / 歌单 / 歌单监听 / 设备管理，
+   浏览器 console error **0**、pageerror **0**、4xx/5xx **0**。
+4. 内联事件回归：点「刷新」等按钮（`MN.refreshDashboard()`）正常触发；
+   设置页仍能加载 49 个配置控件，音乐库 3 首歌/2 位歌手/2 张专辑正常渲染。
+
+> 沙箱无小爱音箱、无小米账号、无法访问酷我/网易云 CDN：真机出声、在线搜索与下载
+> 仍按既有版本回归；本次为纯前端物理搬迁，函数体与请求参数未改动。
 
 ---
 

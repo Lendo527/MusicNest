@@ -7,6 +7,18 @@ app/main.py 和 build_oci.py 也从本文件读取；
 每次发版只需修改本文件的 __version__ 和下方版本历史注释。
 
 版本历史：
+  0.1.0 - 第七轮第三批 B(立项级, 行为不变): R6-A11 前端单文件拆分为原生 ESM
+            app/static/js/app.js 6406 行 → 入口 74 行, 拆出 16 个模块:
+              core/(api 请求与错误条, ui 通用UI/提示, events SSE, views 视图注册表),
+              views/(dashboard, devices, music, player, lyrics, playlist,
+                     download, voice, settings, nav, index 注册表),
+              bridge.js(window.MN 内联事件桥接, 键集合与拆分前逐项一致);
+            导航改由注册表 {id,title,icon,init} 驱动, 切页刷新顺序不变;
+            跨模块可变状态(songsCache/filteredCache/favoritePaths 等)由所属
+            模块导出 setter 写入, 读侧走 ESM live binding, 无两份状态;
+            新增 tests/test_frontend_modules.py 5 条护栏(MN 桥接完整/视图注册
+            一致/入口行数/import 可解析/逐模块 node ESM 语法);
+            CI 的 node --check 改为逐模块 --input-type=module 解析;
   0.0.99 - 第七轮第三批 A(立项级, 单独做): R6-A10 core.py 按职责拆分(行为不变)
              core.py 4421 行 → 758 行, 拆出 11 个模块:
                core_proxy(在线代理/URL 白名单), core_tasks(后台任务/原生压制),
@@ -1219,4 +1231,4 @@ app/main.py 和 build_oci.py 也从本文件读取；
 # F14: 语音指令自然语言增强 — "这是什么歌"(播报当前歌曲)、"快进30秒"/"后退10秒"(seek)、
 #   "回到开头"(重播)、"播放XX的歌"(按歌手搜索本地库播放)。
 
-__version__ = "0.0.99"
+__version__ = "0.1.0"

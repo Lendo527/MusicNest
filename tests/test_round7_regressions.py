@@ -428,10 +428,11 @@ def test_duck_and_restore_skip_while_sleep_fading(monkeypatch):
     assert fake.calls == [], "淡出期间 duck/恢复都不得写音量"
 
 
-# ===== R6-11/14/15 + C1: 前端源码护栏（单文件前端无构建链） =====
+# ===== R6-11/14/15 + C1: 前端源码护栏（无构建链；R6-A11 后扫全部 ESM 模块） =====
 
 def test_frontend_round7_guards():
-    src = (ROOT / "app" / "static" / "js" / "app.js").read_text(encoding="utf-8")
+    js_dir = ROOT / "app" / "static" / "js"
+    src = "\n".join(p.read_text(encoding="utf-8") for p in sorted(js_dir.rglob("*.js")))
     # R6-11: 错误条按 URL 前缀清除 + 用户操作 30s 保留
     assert "_maybeClearApiFailState" in src
     assert "30000" in src

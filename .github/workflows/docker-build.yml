@@ -52,8 +52,12 @@ jobs:
             exit 1
           fi
 
-      - name: "JS syntax check (A11: 单文件前端无构建链，用 node --check 兜底)"
-        run: node --check app/static/js/app.js
+      - name: "JS syntax check (A11: 前端 ESM 无构建链，逐模块按 module 解析)"
+        run: |
+          for f in $(find app/static/js -name '*.js' | sort); do
+            echo "check $f"
+            node --input-type=module --check < "$f"
+          done
 
       - name: Pytest (A6 探针入库 / A11 覆盖率 / R6-A12 覆盖率下限)
         run: python -m pytest -q tests --cov=app --cov-report=term-missing:skip-covered --cov-fail-under=30

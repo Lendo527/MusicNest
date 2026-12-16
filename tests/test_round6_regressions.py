@@ -533,6 +533,8 @@ def test_critical_routes_registered():
 # ===== R6-03(优化): 健康度前端三态（源码护栏）=====
 
 def test_health_ui_has_all_stale_and_disabled_states():
-    src = (ROOT / "app" / "static" / "js" / "app.js").read_text(encoding="utf-8")
+    # R6-A11: 前端拆成 ESM 模块后，源码护栏扫全部模块
+    js_dir = ROOT / "app" / "static" / "js"
+    src = "\n".join(p.read_text(encoding="utf-8") for p in sorted(js_dir.rglob("*.js")))
     assert "allStale" in src, "健康度需要区分'全部未验证'与'全部不可用'"
     assert "已停用" in src, "netease.enabled=false 时前端要显示已停用"
