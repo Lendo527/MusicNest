@@ -141,7 +141,9 @@ function _maybeClearApiFailState(url) {
 
 function _showRetryBar(url, options, msg) {
     const now = Date.now();
-    const isBg = _API_BG_POLL_RE.test(url || '');
+    // 后台轮询 = GET + 已知轮询端点；POST /api/config、/api/devices 属用户操作
+    const isBg = (!options.method || options.method.toUpperCase() === 'GET') &&
+        _API_BG_POLL_RE.test(url || '');
     if (isBg) {
         _apiBgFails += 1;
         // R6-11: 后台轮询首次失败不弹条，连续 2 次才提示，避免瞬时抖动刷屏
